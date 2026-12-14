@@ -118,7 +118,7 @@ VR page in the host application was removed per AGENTS.md, so nothing on site
 can press that button. `--ctl` fills the gap (`up.sh` uses it too):
 
 ```bash
-python3 -m litearm_vr_bridge --ctl up       # teleop.start: enable forwarding and start follow_server/teleop
+python3 -m litearm_vr_bridge --ctl up       # teleop.start: enable forwarding and start follow_server/status_aggregator/teleop
 python3 -m litearm_vr_bridge --ctl status   # print the interpreted fields of one snapshot
 python3 -m litearm_vr_bridge --ctl down     # teleop.stop (latch) -> process.stop one by one
 ```
@@ -240,6 +240,7 @@ them as optional (`litearm-studio` already types them as optional).
 | `litearm-vr` (Godot) | Headset side; the upstream data source of this service |
 | `litearm-server` | Arm controller daemon (ws 7449), normally connected directly by the host application |
 
-> Process names in the status snapshot remain `teleop` and `follow_server` to
-> match the `TELEOP_*` configuration entries and the host application fields;
-> `teleop` means the `litearm-vr-teleop` component.
+> Process names in the status snapshot are `teleop`, `follow_server` and
+> `status_aggregator`, to match the `TELEOP_*` configuration entries and the
+> host application fields; `teleop` means the `litearm-vr-teleop` component and
+> `status_aggregator` is the read-only state publisher (see DESIGN 4.4).

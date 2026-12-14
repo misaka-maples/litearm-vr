@@ -350,7 +350,12 @@ class Publisher(threading.Thread):
 
 # ---------------------------------------------------------------- Zenoh 配置
 def build_config(args):
-    """照搬 `litegrip` 的 `_base_config()`：peer + 关发现 + 显式端点。"""
+    """照搬 `litegrip` 的 `_base_config()`：peer + 关发现 + 显式端点。
+
+    `client` 模式**不监听** —— 它只连 `--zenoh-connect` 给的对端。默认起 17449
+    是给"手动起一台汇总、让订阅端连进来"那条路用的；桥托管时用的是 client 直连
+    桥的 7447，不该在 0.0.0.0 上再多开一个 zenoh 口。
+    """
     import zenoh
 
     if args.zenoh_config:
@@ -361,9 +366,10 @@ def build_config(args):
     if not args.zenoh_scouting:
         c.insert_json5("scouting/multicast/enabled", "false")
         c.insert_json5("scouting/gossip/enabled", "false")
-    listens = args.zenoh_listen if args.zenoh_listen else [
-        f"tcp/0.0.0.0:{args.zenoh_listen_port}"]
-    c.insert_json5("listen/endpoints", json.dumps(listens))
+    if args.zenoh_mode != "client":
+        listens = args.zenoh_listen if args.zenoh_listen else [
+            f"tcp/0.0.0.0:{args.zenoh_listen_port}"]
+        c.insert_json5("listen/endpoints", json.dumps(listens))
     c.insert_json5("connect/endpoints", json.dumps(args.zenoh_connect))
     return c
 
@@ -434,7 +440,8 @@ def parse_args(argv=None):
     p.add_argument("--request-timeout-s", type=float, default=1.0)
     p.add_argument("--zenoh-mode", default="peer", choices=("peer", "client"))
     p.add_argument("--zenoh-listen", action="append", default=None,
-                   help="listen 端点（可重复；默认 tcp/0.0.0.0:17449）")
+                   help="listen 端点（可重复；peer 模式默认 tcp/0.0.0.0:17449；"
+                        "client 模式不监听）")
     p.add_argument("--zenoh-listen-port", type=int, default=17449)
     p.add_argument("--zenoh-connect", action="append", default=[],
                    help="connect 端点（可重复）")

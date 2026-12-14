@@ -6,7 +6,9 @@
 # 只读：绝不发 start/q/movej/home/close/open，也绝不开串口/CAN。可与遥操发送端并行跑。
 #
 # zenoh 是 pip 装的（`pip install eclipse-zenoh`），无需 SDK PYTHONPATH；缺 zenoh 时
-# 本脚本给出清晰报错。默认监听 tcp/0.0.0.0:17449（17447/17448 已被臂/夹爪遥操占用）。
+# 本脚本给出清晰报错。默认按 follow.yaml：client 模式连**桥**的监听端点
+# （tcp/127.0.0.1:7447），不另开端口；要单独跑一台让订阅端连进来的汇总，用
+# `--zenoh-mode peer`（默认 listen tcp/0.0.0.0:17449；17447/17448 已被臂/夹爪遥操占用）。
 #
 # 配置：读同目录 follow.yaml 的 aggregator 段（FOLLOW_CONFIG 可换一份），命令行给的参数
 # 覆盖它 —— **命令行 > follow.yaml > 出厂常量**。日常改 follow.yaml 即可：

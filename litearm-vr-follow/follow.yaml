@@ -111,10 +111,10 @@ aggregator:
   stale_ms: 1000.0        # 实测数据超过这个 ms 视为断链（connected=false）
   connect_timeout_s: 2.0
   request_timeout_s: 1.0
-  zenoh_mode: peer        # peer | client
-  zenoh_listen: ~         # 监听端点列表；~ = [tcp/0.0.0.0:<zenoh_listen_port>]
+  zenoh_mode: client      # peer | client；默认 client = 只连桥的端点，不另开端口
+  zenoh_listen: []        # 监听端点列表；client 模式不用，peer 时才用
   zenoh_listen_port: 17449
-  zenoh_connect: []       # 要连的 zenoh 端点列表
+  zenoh_connect: [tcp/127.0.0.1:7447]  # 桥的 zenoh 监听端点（桥默认 7447）
   zenoh_scouting: false   # true = 启用 zenoh 自动发现
   zenoh_config: ~         # zenoh 配置文件路径；~ = 用上面这些参数拼配置
   quiet: false

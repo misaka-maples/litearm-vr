@@ -25,7 +25,7 @@ from litearm_vr_bridge.bridge import Bridge
 from litearm_vr_bridge.config import Config, ProcessSpec
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import FakeFollowServer, free_port  # noqa: E402
+from helpers import FakeFollowServer, free_port, zenoh_endpoint  # noqa: E402
 
 # 模拟真机：先"连 STM32"几秒，再 listen；把收到的命令追加到文件供断言
 SLOW_FOLLOW = """
@@ -61,6 +61,9 @@ async def running_bridge(**over: Any) -> AsyncIterator[tuple[Bridge, FakeFollowS
     params: dict[str, Any] = dict(
         bridge_host="127.0.0.1",
         bridge_port=free_port(),
+        # 听在一个临时端点：`_ctl` 子进程按配置连过来，不能落到本机 7447 上
+        # 那条正在跑的桥上（否则用例会把动作发给别人）。
+        zenoh_listen_endpoints=(zenoh_endpoint(free_port()),),
         teleop_host="127.0.0.1",
         teleop_port=free_port(),
         follow_host="127.0.0.1",
@@ -168,12 +171,55 @@ class TeleopWrapperLifecycleTest(unittest.IsolatedAsyncioTestCase):
         except (OSError, ValueError):
             return 0
 
+    async def _ctl(self, action: str, bridge: Bridge) -> ctl.Result:
+        """在**子进程**里跑真实的 `--ctl`。
+
+        为什么要出进程：zenoh-python 在同一个进程里开过许多会话之后，**新建的客户端
+        会话**收不到本进程里桥的发布（桥那边 `subscribed=True`，客户端回调却一次也
+        不触发；换一个进程就正常）。这是测试进程独有的现象 —— 现场的上位机 daemon
+        与 `--ctl` 本来就是独立进程，不会走到这条路。出进程还顺带更贴近操作员的
+        用法：跑的就是 `python -m litearm_vr_bridge --ctl ...`。
+
+        环境变量只给 `ctl` 自己拼 Config 用：受管进程里有个 `teleop`（名字要对上，
+        `ctl` 靠它判"起没起来"），follow / 汇总都显式关掉，真正的命令由桥那边决定。
+        """
+        env = dict(os.environ)
+        env.update(
+            {
+                "ZENOH_LISTEN_ENDPOINTS": ",".join(bridge.cfg.zenoh_listen_endpoints),
+                "FOLLOW_SERVER_ENDPOINT": bridge.cfg.follow_endpoint,
+                "ZENOH_ARM_ID": bridge.cfg.zenoh_arm_id,
+                "TELEOP_CMD": "true",
+                "FOLLOW_SERVER_CMD": "",
+                "STATUS_AGGREGATOR_CMD": "",
+                # 别读开发机 ~/.config 里的覆盖层 / 臂映射记录
+                "BRIDGE_OVERRIDES_FILE": str(self.dir / "overrides.json"),
+                "BRIDGE_MANIFEST_FILE": str(self.dir / "arms.json"),
+                "LOG_LEVEL": "WARNING",
+            }
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "litearm_vr_bridge",
+            "--ctl", action, "--ctl-timeout", "10",
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raise
+        text = out.decode("utf-8", "replace")
+        return ctl.Result(int(proc.returncode or 0), text.splitlines())
+
     async def test_wrapper_tree_starts_reaps_and_restarts(self) -> None:
         port = free_port()
         async with running_bridge(teleop_port=port, processes={"teleop": self.spec(port)}) \
                 as (bridge, _follow):
             # 起：bash 在跑，子进程也在，并且在 listen
-            result = await asyncio.wait_for(ctl.ctl_up(bridge.cfg, 10.0), timeout=20.0)
+            result = await self._ctl("up", bridge)
             self.assertEqual(result.code, 0, "\n".join(result.lines))
             self.assertTrue(await self._wait(lambda: self.pidfile.exists()))
             pid = self._pid()
@@ -187,7 +233,7 @@ class TeleopWrapperLifecycleTest(unittest.IsolatedAsyncioTestCase):
             )
 
             # 停：连根收掉 —— 子进程不能留下
-            result = await asyncio.wait_for(ctl.ctl_down(bridge.cfg, 10.0), timeout=20.0)
+            result = await self._ctl("down", bridge)
             self.assertEqual(result.code, 0, "\n".join(result.lines))
             self.assertTrue(
                 await self._wait(lambda: not _child_alive(pid, "fake_teleop_child")),
@@ -196,7 +242,7 @@ class TeleopWrapperLifecycleTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bridge.snapshot()["processes"]["teleop"], "stopped")
 
             # 再起：端口没被孤儿占住，所以第二次照样能起来
-            result = await asyncio.wait_for(ctl.ctl_up(bridge.cfg, 10.0), timeout=20.0)
+            result = await self._ctl("up", bridge)
             self.assertEqual(result.code, 0, "\n".join(result.lines))
             self.assertTrue(
                 await self._wait(lambda: 0 < self._pid() != pid),
@@ -212,7 +258,7 @@ class TeleopWrapperLifecycleTest(unittest.IsolatedAsyncioTestCase):
         port = free_port()
         async with running_bridge(teleop_port=port, processes={"teleop": self.spec(port)}) \
                 as (bridge, _follow):
-            result = await asyncio.wait_for(ctl.ctl_up(bridge.cfg, 10.0), timeout=20.0)
+            result = await self._ctl("up", bridge)
             self.assertEqual(result.code, 0, "\n".join(result.lines))
             self.assertTrue(await self._wait(lambda: self._pid() > 1))
 
@@ -224,7 +270,7 @@ class TeleopWrapperLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 f"没报 crashed：{bridge.snapshot()['processes']}",
             )
 
-            result = await asyncio.wait_for(ctl.ctl_up(bridge.cfg, 10.0), timeout=20.0)
+            result = await self._ctl("up", bridge)
             self.assertEqual(result.code, 0, "\n".join(result.lines))
             self.assertEqual(bridge.snapshot()["processes"]["teleop"], "running")
 
@@ -250,7 +296,12 @@ class CtlTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("latch", follow.commands)
 
     async def test_bridge_not_running_exits_2(self) -> None:
-        cfg = Config(bridge_host="127.0.0.1", bridge_port=free_port())
+        # 连一个没人听的临时端点；默认 7447 可能正躺着本机那条桥
+        cfg = Config(
+            bridge_host="127.0.0.1",
+            bridge_port=free_port(),
+            zenoh_listen_endpoints=(zenoh_endpoint(free_port()),),
+        )
         result = await ctl.ctl_status(cfg, 1.0)
         self.assertEqual(result.code, 2)
         self.assertIn("没连上桥", "\n".join(result.lines))

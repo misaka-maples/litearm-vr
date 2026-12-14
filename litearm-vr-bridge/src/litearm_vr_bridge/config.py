@@ -22,7 +22,8 @@ import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .protocol import DEFAULT_ARM_ID
+from . import settings
+from .protocol import DEFAULT_ARM_ID, PREFIX
 
 __all__ = [
     "Config",
@@ -34,6 +35,7 @@ __all__ = [
     "KIND_TELEOP",
     "KIND_FOLLOW_STM32",
     "KIND_FOLLOW_SDK",
+    "KIND_AGGREGATOR",
     "KIND_CUSTOM",
     "repo_root",
     "parse_endpoint",
@@ -101,7 +103,14 @@ SUBMODULES: tuple[str, ...] = (TELEOP_DIR, FOLLOW_DIR)
 KIND_TELEOP = "teleop"
 KIND_FOLLOW_STM32 = "follow-stm32"
 KIND_FOLLOW_SDK = "follow-sdk"
+KIND_AGGREGATOR = "aggregator"
 KIND_CUSTOM = "custom"
+
+#: 状态汇总服务（`litearm-vr-follow/status_aggregator.py`）的默认发布频率由
+#: follow.yaml 的 `aggregator.publish_hz` 决定；这里只在显式设了
+#: `AGGREGATOR_PUBLISH_HZ` 时才覆盖它。0 = 不传，交给 follow.yaml。
+DEFAULT_AGGREGATOR_LAUNCHER = "run_status_aggregator.sh"
+DEFAULT_AGGREGATOR_SCRIPT = "status_aggregator.py"
 
 # 上游 follow_server 的 --mode 默认是 jf；桥这边一直显式传 js（免调增益跟随）。
 # 现场要换控制律用 FOLLOW_SERVER_CTRL_MODE 覆盖，别改代码。
@@ -227,16 +236,62 @@ class Config:
     log_file: Path | None = None
     stop_processes_on_exit: bool = True
 
+    # ── 这台机器的构型（config.schema 与快照的 `arm` 段读它们） ──────────────
+    #
+    # 这些是从环境变量折出来的**生效值**，不再单独存在于某处；`real_arm` 与
+    # `processes` 是"最终会怎么做"，这里是"操作员怎么说的"。两者不一致时（比如
+    # 没托管 teleop），页面上的配置面仍要能如实显示意图。
+    teleop_real: bool = True
+    teleop_side: bool = True          # 默认单臂水平侧装（origin/main 起的构型）
+    teleop_viewer: str = "gui"
+    teleop_hand: bool = False
+    teleop_gripper: bool = False
+    follow_mode: str = "stm32"
+    follow_ctrl_mode: str = DEFAULT_FOLLOW_CTRL_MODE
+    follow_serial: str = "/dev/ttyACM0"
+    follow_can: str = "can0"
+    #: 这条臂那个夹爪的 CAN 口（空 = 这条臂没有夹爪）
+    gripper_can: str = ""
+    #: 夹爪服务端点（`host:port`）；空 = 没有夹爪
+    gripper_endpoint: str = ""
+    #: 单臂落在哪个槽（`left` / `right`）；双臂时空串（一条记录只能报一条臂）
+    arm_side: str = "left"
+    #: 显式指定的汇总发布频率；0 = 用 follow.yaml 的 aggregator.publish_hz
+    aggregator_publish_hz: float = 0.0
+    #: 汇总服务的 zenoh 端点（client 模式连桥的监听端点）
+    aggregator_zenoh_endpoint: str = "tcp/127.0.0.1:7447"
+
     # 受管进程（M3）
     processes: dict[str, ProcessSpec] = field(default_factory=dict)
     process_log_dir: Path = Path("logs")
 
     # 桥自己所在的仓库根（上游 submodule 在它下面）；推不出来时为 None
     repo_root: Path | None = None
+    #: 上游仓库根（`config.schema` 的只读项 / 排障用）；没托管就是空串
+    teleop_repo: str = ""
+    follow_repo: str = ""
 
     # 这次从环境里认出来的遗留变量名（`METAVR_*`）；空 = 已迁干净。
     # 启动日志与 `--doctor` 靠它提示迁移，见 LEGACY_ENV_PREFIX 那段注释。
     legacy_env: tuple[str, ...] = ()
+
+    # ── 配置覆盖层 / 臂映射记录（config.schema / arms.set） ──────────────────
+    #
+    # `overrides` 是**启动时已经套上**的覆盖层；`base_env` 是没折覆盖层之前的
+    # 环境（运行中改 live 项时要从它重新算默认）。`*_path` 为 None = 这一版桥
+    # 没有可写的配置文件（以非源码 / 非 systemd 方式起的时候）。
+    overrides: dict[str, Any] = field(default_factory=dict)
+    overrides_path: Path | None = None
+    manifest_path: Path | None = None
+    base_env: dict[str, str] | None = None
+
+    @property
+    def zenoh_listen(self) -> str:
+        return ",".join(self.zenoh_listen_endpoints)
+
+    @property
+    def zenoh_connect(self) -> str:
+        return ",".join(self.zenoh_connect_endpoints)
 
     @property
     def teleop_endpoint(self) -> str:
@@ -275,8 +330,45 @@ class Config:
         return replace(self, **clean)  # type: ignore[arg-type]
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> "Config":
-        e, legacy = _absorb_legacy_env(os.environ if env is None else env)
+    def from_env(
+        cls,
+        env: dict[str, str] | None = None,
+        *,
+        overrides: dict[str, Any] | None = None,
+        overrides_path: Path | None = None,
+        manifest_path: Path | None = None,
+    ) -> "Config":
+        """环境变量为底，再压上覆盖层（`overrides.json`）。
+
+        **显式传 `env` 时不读用户机器上的覆盖层** —— 用例与 `--print-config` 这类
+        调用不该被某台开发机 `~/.config` 里的东西影响。生产入口（`env=None`）才
+        默认读 `$XDG_CONFIG_HOME/litearm-vr-bridge/overrides.json`；也可以显式给
+        `overrides` / `overrides_path`（运行中重建配置就走这条路）。
+
+        `manifest_path` 同理：显式传的优先；`BRIDGE_MANIFEST_FILE` 在两种入口下都认
+        （那是操作员明确写下的）；只有生产入口才会回落到 XDG 默认路径。
+        """
+        explicit = env is not None
+        raw_env = dict(os.environ if env is None else env)
+
+        if overrides is None:
+            if overrides_path is None:
+                # 显式设了 `BRIDGE_OVERRIDES_FILE` 就是"读这一份"（即便传了 env）；
+                # 生产入口（env=None）才回落到 XDG 默认路径 —— 用例与 --print-config
+                # 这类调用不该被某台开发机 ~/.config 里的东西影响。
+                pointed = (raw_env.get("BRIDGE_OVERRIDES_FILE") or "").strip()
+                if pointed:
+                    overrides_path = Path(os.path.expanduser(pointed))
+                elif not explicit:
+                    overrides_path = settings.default_overrides_path(raw_env)
+            overrides = (
+                settings.load_overrides(overrides_path)
+                if overrides_path is not None else {}
+            )
+        overrides = dict(overrides or {})
+        merged = settings.apply_overrides_to_env(raw_env, overrides)
+
+        e, legacy = _absorb_legacy_env(merged)
 
         host = _str(e, "BRIDGE_HOST", DEFAULT_BRIDGE_HOST)
         port = _int(e, "BRIDGE_PORT", DEFAULT_BRIDGE_PORT)
@@ -288,6 +380,18 @@ class Config:
         follow_host, follow_port = parse_endpoint(
             _str(e, "FOLLOW_SERVER_ENDPOINT", f"127.0.0.1:{DEFAULT_FOLLOW_SERVER_PORT}"),
             DEFAULT_FOLLOW_SERVER_PORT,
+        )
+        follow_endpoint = format_endpoint(follow_host, follow_port)
+
+        dual, single_upright = _mount_kind(e)
+        teleop_gripper = _bool(e, "TELEOP_GRIPPER", False)
+        # 夹爪 CAN 口：显式写了 `GRIPPER_CAN` 就算"这条臂有夹爪"（汇总服务要轮询它，
+        # 臂映射卡要显示它），与 teleop 是否经它下发开合命令是两件事 ——
+        # `machine.gripper` 只开关 teleop 那一侧。
+        explicit_gripper_can = (e.get("GRIPPER_CAN") or "").strip()
+        gripper_can = explicit_gripper_can or ("can0" if teleop_gripper else "")
+        zenoh_listen = _endpoints(
+            e, "ZENOH_LISTEN_ENDPOINTS", ("tcp/0.0.0.0:7447",)
         )
 
         cfg = cls(
@@ -305,6 +409,28 @@ class Config:
             forward_timeout_ms=_float(e, "FORWARD_TIMEOUT_MS", 500.0),
             fallback_enabled=_bool(e, "FALLBACK_ENABLED", True),
             arm_source=_str(e, "ARM_SOURCE", "follow_server"),
+            teleop_real=bool(_arm_host(e, follow_endpoint)),
+            # 侧装 = 单臂且不是正装。不能只读 `TELEOP_SIDE`：`TELEOP_UPRIGHT=1`
+            # 也是"切成正装"的写法，判据必须与 `_mount_kind()` 一致，否则页面上
+            # 显示"水平侧装"、实际命令行却是 `--upright`（改回侧装还会被当成没改动）。
+            teleop_side=(_bool(e, "TELEOP_SIDE", True) if dual else not single_upright),
+            teleop_viewer=_viewer(e),
+            teleop_hand=_bool(e, "TELEOP_HAND", False),
+            teleop_gripper=teleop_gripper,
+            follow_mode=_follow_mode(e),
+            follow_ctrl_mode=_str(
+                e, "FOLLOW_SERVER_CTRL_MODE", DEFAULT_FOLLOW_CTRL_MODE
+            ),
+            follow_serial=_str(e, "FOLLOW_SERVER_SERIAL", "/dev/ttyACM0"),
+            follow_can=_str(e, "FOLLOW_SERVER_CAN", "can0"),
+            gripper_can=gripper_can,
+            gripper_endpoint=(
+                _str(e, "TELEOP_GRIPPER_REMOTE", f"{follow_host}:9003")
+                if gripper_can else ""
+            ),
+            arm_side="" if dual else ("right" if single_upright else "left"),
+            aggregator_publish_hz=_float(e, "AGGREGATOR_PUBLISH_HZ", 0.0),
+            aggregator_zenoh_endpoint=_client_endpoint(zenoh_listen),
             log_level=_str(e, "LOG_LEVEL", "INFO"),
             log_format=_str(e, "LOG_FORMAT", "text"),
             log_file=_opt_path(e.get("LOG_FILE")),
@@ -312,14 +438,70 @@ class Config:
             stop_processes_on_exit=_bool(e, "STOP_PROCESSES_ON_EXIT", True),
             zenoh_arm_id=_str(e, "ZENOH_ARM_ID", DEFAULT_ARM_ID),
             zenoh_mode=_zenoh_mode(e),
-            zenoh_listen_endpoints=_endpoints(e, "ZENOH_LISTEN_ENDPOINTS",
-                                              ("tcp/0.0.0.0:7447",)),
+            zenoh_listen_endpoints=zenoh_listen,
             zenoh_connect_endpoints=_endpoints(e, "ZENOH_CONNECT_ENDPOINTS", ()),
             zenoh_reply_timeout_s=_float(e, "ZENOH_REPLY_TIMEOUT_S", 20.0),
             repo_root=_bridge_root(e),
+            teleop_repo=str(_repo_dir(e, "TELEOP_REPO", TELEOP_DIR) or ""),
+            follow_repo=str(_repo_dir(e, "FOLLOW_REPO", FOLLOW_DIR) or ""),
             legacy_env=legacy,
+            overrides=overrides,
+            overrides_path=overrides_path,
+            manifest_path=_manifest_path(raw_env, explicit, manifest_path),
+            base_env=raw_env,
         )
         return cfg.with_overrides(processes=_build_processes(e, cfg))
+
+
+def _manifest_path(
+    env: dict[str, str], explicit_env: bool, given: Path | None
+) -> Path | None:
+    if given is not None:
+        return given
+    raw = (env.get("BRIDGE_MANIFEST_FILE") or "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    # 显式传 env（用例 / --print-config）不碰用户家目录
+    return None if explicit_env else settings.default_manifest_path(env)
+
+
+def _mount_kind(env: dict[str, str]) -> tuple[bool, bool]:
+    """`(dual, single_upright)` —— 构型判据只在 `_launcher_argv` 与 `from_env` 一处。"""
+    dual = _bool(env, "TELEOP_DUAL", False)
+    upright = _bool(env, "TELEOP_UPRIGHT", False)
+    single_upright = not dual and (upright or not _bool(env, "TELEOP_SIDE", True))
+    return dual, single_upright
+
+
+def _client_endpoint(listen_endpoints: tuple[str, ...]) -> str:
+    """汇总服务该连的端点：桥的监听端点，换成回环地址。
+
+    `tcp/0.0.0.0:7447` 是监听地址，不能拿来 connect；同机汇总服务连
+    `tcp/127.0.0.1:7447`。**保留监听端点的协议**（`udp/`、`tls/` 等）：写成
+    `tcp/...` 会让汇总服务连一个没人听的口。桥没监听任何可用端口时按默认端口
+    给一个 —— 用户可以用 `ZENOH_CONNECT_ENDPOINTS` 或 `STATUS_AGGREGATOR_CMD`
+    自己指路。
+    """
+    hostport_schemes = ("tcp", "udp", "tls", "quic", "ws", "wss")
+    for endpoint in listen_endpoints:
+        raw = endpoint.strip()
+        if not raw:
+            continue
+        scheme, sep, hostport = raw.partition("/")
+        if not sep:
+            scheme, hostport = "tcp", raw
+        if scheme not in hostport_schemes:
+            # 不是 host:port 形式的监听（如 unixsock-stream）：换不出可连的地址，
+            # 看下一个；别硬拼一个 tcp 端点出来。
+            continue
+        host, _, port = hostport.rpartition(":")
+        if not host:
+            host, port = hostport, "7447"
+        if host in ("0.0.0.0", "::", "[::]", "*"):
+            host = "127.0.0.1"
+        return f"{scheme}/{host}:{port}"
+    return "tcp/127.0.0.1:7447"
+
 
 
 def _absorb_legacy_env(env: dict[str, str]) -> tuple[dict[str, str], tuple[str, ...]]:
@@ -359,9 +541,16 @@ def _build_processes(env: dict[str, str], cfg: Config) -> dict[str, ProcessSpec]
     teleop = _teleop_spec(env, cfg, _repo_dir(env, "TELEOP_REPO", TELEOP_DIR))
     if teleop is not None:
         specs["teleop"] = teleop
-    follow = _follow_spec(env, cfg, _repo_dir(env, "FOLLOW_REPO", FOLLOW_DIR))
+    follow_dir = _repo_dir(env, "FOLLOW_REPO", FOLLOW_DIR)
+    follow = _follow_spec(env, cfg, follow_dir)
     if follow is not None:
         specs["follow_server"] = follow
+    # 状态汇总跟着 follow 一起托管：它是 `vr_arm` / `vr_grip` 的唯一来源，而这两条
+    # 正是上位机负载 / 温度 / 夹爪面板的数据。**它不驱硬件**（只读轮询），所以默认
+    # 托管是安全的；`STATUS_AGGREGATOR_CMD=` 显式留空 = 不要它。
+    aggregator = _aggregator_spec(env, cfg, follow_dir)
+    if aggregator is not None:
+        specs["status_aggregator"] = aggregator
     return specs
 
 
@@ -434,13 +623,10 @@ def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[s
     # 构型：默认单臂水平侧装（左臂，左手柄驱动）；
     # 设 TELEOP_UPRIGHT=1 或 TELEOP_SIDE=0 切到单臂正装（右臂，右手柄驱动）；
     # 设 TELEOP_DUAL=1 切到双臂（配 TELEOP_UPRIGHT=1 或 TELEOP_DUAL_UPRIGHT=1 为双臂正装）。
-    dual = _bool(env, "TELEOP_DUAL", False)
-    upright = _bool(env, "TELEOP_UPRIGHT", False)
-    dual_upright = upright or _bool(env, "TELEOP_DUAL_UPRIGHT", False)
-    single_upright = not dual and (upright or not _bool(env, "TELEOP_SIDE", True))
+    dual, single_upright = _mount_kind(env)
     if dual:
         argv.append("--dual")
-        if dual_upright:
+        if _bool(env, "TELEOP_UPRIGHT", False) or _bool(env, "TELEOP_DUAL_UPRIGHT", False):
             argv.append("--upright")
     elif single_upright:
         argv.append("--upright")
@@ -454,7 +640,7 @@ def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[s
         argv += ["--ik", ik]
 
     # 真机桥接：显式留空 TELEOP_ARM_HOST = 只跑仿真；未设置 = 默认接本服务的 follow_server
-    arm_host = _arm_host(env, cfg)
+    arm_host = _arm_host(env, cfg.follow_endpoint)
     real_left = (env.get("TELEOP_REAL_LEFT") or "").strip()
     if arm_host:
         if not dual and not single_upright:
@@ -515,6 +701,57 @@ def _follow_spec(
     )
 
 
+def _aggregator_spec(
+    env: dict[str, str], cfg: Config, follow_dir: Path | None
+) -> ProcessSpec | None:
+    """状态汇总服务：把各 follow 服务的状态只读轮询下来，按臂发 `vr_arm` / `vr_grip`。
+
+    连的是**桥的 zenoh 监听端点**（client 模式，不另开 17449 端口）：这样上位机从桥
+    那一条会话就能同时订到 `vr_status` 与设备状态，不需要再知道第二个端点。
+
+    `--arm` / `--gripper` 的默认值来自环境变量；臂映射记录（`arms.set`）会在进程
+    启动前把它们换成操作员确认过的口（见 `manifest.Manifest.apply_to_processes`）。
+    `AGGREGATOR_PUBLISH_HZ` 显式给了才传 `--publish-hz`，否则用 follow.yaml 的
+    `aggregator.publish_hz`。
+
+    自定义命令（`STATUS_AGGREGATOR_CMD`）原样用；显式留空 = 这个进程桥不托管。
+    """
+    custom = _split_cmd(env.get("STATUS_AGGREGATOR_CMD"))
+    if custom:
+        return ProcessSpec(name="status_aggregator", argv=tuple(custom))
+    if env.get("STATUS_AGGREGATOR_CMD") is not None or follow_dir is None:
+        return None
+    launcher = follow_dir / DEFAULT_AGGREGATOR_LAUNCHER
+    if not launcher.exists():
+        return None
+
+    device = cfg.follow_serial if cfg.follow_mode == "stm32" else cfg.follow_can
+    arm_spec = (
+        f"{cfg.zenoh_arm_id}={device}@{cfg.follow_endpoint}"
+        if device else f"{cfg.zenoh_arm_id}={cfg.follow_endpoint}"
+    )
+    gripper_spec = (
+        f"{cfg.zenoh_arm_id}={cfg.gripper_can}@{cfg.gripper_endpoint}"
+        if cfg.gripper_can and cfg.gripper_endpoint else "none"
+    )
+    argv = [
+        "bash", str(launcher),
+        "--prefix", PREFIX,
+        "--zenoh-mode", "client",
+        "--zenoh-connect", cfg.aggregator_zenoh_endpoint,
+        "--arm", arm_spec,
+        "--gripper", gripper_spec,
+    ]
+    if cfg.aggregator_publish_hz > 0:
+        argv += ["--publish-hz", f"{cfg.aggregator_publish_hz:g}"]
+    return ProcessSpec(
+        name="status_aggregator",
+        argv=tuple(argv),
+        kind=KIND_AGGREGATOR,
+        probe_script=str(follow_dir / DEFAULT_AGGREGATOR_SCRIPT),
+    )
+
+
 def _child_env(env: dict[str, str], *extra_paths: str) -> dict[str, str]:
     """透传给受管进程的额外环境变量（PYTHONPATH 之类）。
 
@@ -538,11 +775,22 @@ def _follow_mode(env: dict[str, str]) -> str:
     return mode if mode in FOLLOW_LAUNCHERS else "stm32"
 
 
-def _arm_host(env: dict[str, str], cfg: Config) -> str:
-    """真机 follow_server 的地址。显式留空 `TELEOP_ARM_HOST=` = 只跑仿真。"""
+def _arm_host(env: dict[str, str], follow_endpoint: str) -> str:
+    """真机 follow_server 的地址。空串 = 只跑仿真。
+
+    三种写法，优先级从高到低：
+
+    * `TELEOP_REAL=1/0` —— 配置面板写的就是它（`machine.real`）。`1` 接到本服务的
+      follow_server，`0` 只跑仿真；
+    * `TELEOP_ARM_HOST=<host:port>` —— 老写法；显式留空（`TELEOP_ARM_HOST=`）
+      表示只跑仿真（这是**缺席会变危险**的那类键，见 LEGACY_ENV_PREFIX）；
+    * 都没写 = 默认接本服务的 follow_server。
+    """
+    if "TELEOP_REAL" in env:
+        return follow_endpoint if _bool(env, "TELEOP_REAL", True) else ""
     if "TELEOP_ARM_HOST" in env:
         return (env.get("TELEOP_ARM_HOST") or "").strip()
-    return cfg.follow_endpoint
+    return follow_endpoint
 
 
 def _viewer(env: dict[str, str]) -> str:

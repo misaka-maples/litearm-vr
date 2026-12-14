@@ -23,7 +23,7 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
 from litearm_vr_bridge.bridge import Bridge
-from litearm_vr_bridge.config import Config
+from litearm_vr_bridge.config import Config, KIND_FOLLOW_STM32, ProcessSpec
 from litearm_vr_bridge.protocol import frame_topic, rpc_topic, status_topic
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -190,7 +190,10 @@ class SnapshotContractTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(arm["state"], ("holding", "following"))
                 self.assertEqual(arm["fault"], [])
 
-                self.assertEqual(set(snap["processes"]), {"teleop", "follow_server"})
+                self.assertEqual(
+                    set(snap["processes"]),
+                    {"teleop", "follow_server", "status_aggregator"},
+                )
                 self.assertEqual(snap["processes"]["teleop"], "unknown")
                 self.assertEqual(snap["owner"], "vr")
                 self.assertFalse(snap["fallback"]["active"])
@@ -472,6 +475,364 @@ class FallbackTest(unittest.IsolatedAsyncioTestCase):
                 await read_snapshot(status, lambda s: s["fallback"]["active"], timeout=3.0)
                 # 首次失败后每 1s 重试；这里只验证"确实重试了"
                 await wait_for(lambda: stack.follow.count("hold") >= 2, timeout=8.0)
+
+
+class ConsoleActionTest(unittest.IsolatedAsyncioTestCase):
+    """上位机 VR 页的五条动作：ports.list / arms.set / config.*。
+
+    形状（请求、回执、`config.schema`）照 `litearm-studio` 的 `vrDaemonClient`
+    与 `--fake` 的桥件；判据（忙、自定义命令、同名口）在**桥**这边一处。
+    """
+
+    async def test_ports_list_matches_console_shape(self) -> None:
+        async with running_bridge() as stack:
+            reply = await stack.status.call({"action": "ports.list"})
+            self.assertIsNotNone(reply)
+            assert reply is not None
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["code"], "ports_listed")
+            result = reply["result"]
+            self.assertIn(result["mode"], ("stm32", "sdk"))
+            self.assertIsInstance(result["ports"], list)
+            for item in result["ports"]:
+                self.assertIsInstance(item["path"], str)
+                self.assertIn(item["kind"], ("by-id", "serial", "can"))
+
+    async def test_single_right_slot_arm_reports_side_right(self) -> None:
+        """单臂正装占 right 槽时，快照必须报 `arm.side="right"`（issue #26）。
+
+        上位机的负载卡和 3D 预览按这个字段选槽；缺席时它们会退回第一个空槽，
+        把右槽的臂画到左臂下面。
+        """
+        async with running_bridge(arm_side="right") as stack:
+            snap = await read_snapshot(stack.status, lambda s: True)
+            self.assertEqual(snap["arm"]["side"], "right")
+
+    async def test_arms_set_persists_and_updates_the_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = Path(tmp) / "arms.json"
+            async with running_bridge(manifest_path=manifest_path) as stack:
+                before = await read_snapshot(stack.status, lambda s: True)
+                self.assertEqual(before["arm"]["device"], "/dev/ttyACM0")
+                self.assertEqual(before["arm"]["device_source"], "config")
+                self.assertEqual(before["arm"]["side"], "left")
+
+                reply = await stack.status.call(
+                    {
+                        "action": "arms.set",
+                        "devices": {"armA": "/dev/ttyFAKE"},
+                        "grippers": {"armA": "can9"},
+                    }
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["applied"], ["armA"])
+                self.assertEqual(
+                    reply["result"]["arms"][0]["device"], "/dev/ttyFAKE"
+                )
+                self.assertTrue(manifest_path.is_file())
+
+                snap = await read_snapshot(
+                    stack.status, lambda s: s["arm"]["device"] == "/dev/ttyFAKE"
+                )
+                self.assertEqual(snap["arm"]["gripper"], "can9")
+                self.assertEqual(snap["arm"]["device_source"], "record")
+                self.assertIsNotNone(snap["arm"]["device_confirmed_at"])
+
+                # 同样的保存再来一次：没有改动，不重写确认时间
+                reply = await stack.status.call(
+                    {
+                        "action": "arms.set",
+                        "devices": {"armA": "/dev/ttyFAKE"},
+                        "grippers": {"armA": "can9"},
+                    }
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"])
+                self.assertEqual(reply["result"]["applied"], [])
+
+    async def test_arms_set_rejections_are_human_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async with running_bridge(
+                manifest_path=Path(tmp) / "arms.json"
+            ) as stack:
+                for payload, needle in (
+                    ({"action": "arms.set"}, "devices"),
+                    ({"action": "arms.set", "devices": {"armB": "/dev/x"}}, "armB"),
+                    ({"action": "arms.set", "devices": {"armA": "  "}}, "空值"),
+                ):
+                    reply = await stack.status.call(payload)
+                    assert reply is not None
+                    self.assertFalse(reply["ok"], reply)
+                    self.assertEqual(reply["code"], "BadRequest")
+                    self.assertIn(needle, reply["error"]["message"])
+
+    async def test_arms_set_refuses_custom_follow_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async with running_bridge(
+                manifest_path=Path(tmp) / "arms.json",
+                processes={
+                    "follow_server": ProcessSpec(
+                        name="follow_server", argv=("my-follow", "--serial", "/dev/x")
+                    )
+                },
+            ) as stack:
+                reply = await stack.status.call(
+                    {"action": "arms.set", "devices": {"armA": "/dev/ttyFAKE"}}
+                )
+                assert reply is not None
+                self.assertFalse(reply["ok"], reply)
+                self.assertEqual(reply["code"], "Unsupported")
+                self.assertIn("自定义", reply["error"]["message"])
+
+    async def test_arms_set_refuses_custom_aggregator_command(self) -> None:
+        """自定义汇总命令里的口桥也改不了：必须拒绝，不能落一份界面自嗨的记录。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            async with running_bridge(
+                manifest_path=Path(tmp) / "arms.json",
+                processes={
+                    "status_aggregator": ProcessSpec(
+                        name="status_aggregator",
+                        argv=("my-aggregator", "--arm", "armA=/dev/x"),
+                    )
+                },
+            ) as stack:
+                reply = await stack.status.call(
+                    {"action": "arms.set", "devices": {"armA": "/dev/ttyFAKE"}}
+                )
+                assert reply is not None
+                self.assertFalse(reply["ok"], reply)
+                self.assertEqual(reply["code"], "Unsupported")
+                self.assertIn("STATUS_AGGREGATOR_CMD", reply["error"]["message"])
+
+    async def test_arms_set_busy_while_follow_is_running(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async with running_bridge(
+                manifest_path=Path(tmp) / "arms.json",
+                follow_serial="",
+                processes={
+                    "follow_server": ProcessSpec(
+                        name="follow_server", argv=("sleep", "300"),
+                        kind=KIND_FOLLOW_STM32,
+                    )
+                },
+            ) as stack:
+                started = await stack.status.call(
+                    {"action": "process.start", "name": "follow_server"}
+                )
+                assert started is not None
+                self.assertTrue(started["ok"], started)
+                try:
+                    reply = await stack.status.call(
+                        {"action": "arms.set", "devices": {"armA": "/dev/ttyFAKE"}}
+                    )
+                    assert reply is not None
+                    self.assertFalse(reply["ok"], reply)
+                    self.assertEqual(reply["code"], "Busy")
+                    self.assertIn("follow_server", reply["error"]["message"])
+                finally:
+                    await stack.status.call(
+                        {"action": "process.stop", "name": "follow_server"}
+                    )
+
+    async def test_config_schema_and_live_set(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            async with running_bridge(overrides_path=overrides) as stack:
+                reply = await stack.status.call({"action": "config.schema"})
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                result = reply["result"]
+                self.assertEqual(result["overrides_file"], str(overrides))
+                entries = {entry["path"]: entry for entry in result["entries"]}
+                self.assertEqual(entries["bridge.log_level"]["value"], "INFO")
+                self.assertEqual(entries["bridge.log_level"]["source"], "default")
+                self.assertEqual(entries["bridge.log_level"]["apply"], "live")
+                self.assertFalse(entries["bridge.host"]["writable"])
+                self.assertTrue(entries["bridge.host"]["locked_why"])
+
+                reply = await stack.status.call(
+                    {"action": "config.set", "config": {"bridge": {"log_level": "DEBUG"}}}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["applied"], ["bridge.log_level"])
+                self.assertEqual(stack.bridge.cfg.log_level, "DEBUG")
+
+                reply = await stack.status.call({"action": "config.schema"})
+                assert reply is not None
+                entries = {entry["path"]: entry for entry in reply["result"]["entries"]}
+                self.assertEqual(entries["bridge.log_level"]["value"], "DEBUG")
+                self.assertEqual(entries["bridge.log_level"]["source"], "override")
+
+                reply = await stack.status.call(
+                    {"action": "config.reset", "paths": ["bridge.log_level"]}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["applied"], ["bridge.log_level"])
+                self.assertEqual(stack.bridge.cfg.log_level, "INFO")
+
+    async def test_config_restart_key_is_stored_but_not_applied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            async with running_bridge(
+                overrides_path=overrides, frame_warn_ms=100.0
+            ) as stack:
+                reply = await stack.status.call(
+                    {"action": "config.set",
+                     "config": {"safety": {"frame_warn_ms": 120}}}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["applied"], [])
+                self.assertIn("safety.frame_warn_ms", reply["result"]["pending_restart"])
+                # 存了但**还没生效**：运行中的值保持旧值
+                self.assertEqual(stack.bridge.cfg.frame_warn_ms, 100.0)
+                entry = next(
+                    item for item in reply["result"]["config"]
+                    if item["path"] == "safety.frame_warn_ms"
+                )
+                self.assertEqual(entry["value"], 100.0)
+                self.assertTrue(entry["pending_restart"])
+                snap = await read_snapshot(stack.status, lambda s: True)
+                self.assertEqual(snap["link"]["warn_ms"], 100.0)
+
+                reply = await stack.status.call(
+                    {"action": "config.reset", "paths": ["safety.frame_warn_ms"]}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["applied"], [])
+                self.assertEqual(reply["result"]["pending_restart"], [])
+
+    async def test_config_set_persists_only_changed_paths(self) -> None:
+        """补丁里没改的值不写进覆盖层，否则会把环境变量永久压住。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            async with running_bridge(overrides_path=overrides) as stack:
+                reply = await stack.status.call(
+                    {"action": "config.set",
+                     "config": {"bridge": {"log_level": "INFO"},
+                                "safety": {"frame_warn_ms": 120}}}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["changed"], ["safety.frame_warn_ms"])
+                payload = json.loads(overrides.read_text(encoding="utf-8"))
+                self.assertEqual(payload, {"safety.frame_warn_ms": 120})
+
+    async def test_config_set_back_to_active_cancels_a_pending_override(self) -> None:
+        """把重启档改回运行中的值 = 撤掉旧覆盖，别让它在下次重启时突然生效。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            async with running_bridge(
+                overrides_path=overrides, frame_warn_ms=200.0
+            ) as stack:
+                reply = await stack.status.call(
+                    {"action": "config.set",
+                     "config": {"safety": {"frame_warn_ms": 120}}}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertIn(
+                    "safety.frame_warn_ms", reply["result"]["pending_restart"]
+                )
+
+                reply = await stack.status.call(
+                    {"action": "config.set",
+                     "config": {"safety": {"frame_warn_ms": 200}}}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["pending_restart"], [])
+                self.assertEqual(
+                    json.loads(overrides.read_text(encoding="utf-8")), {}
+                )
+
+    async def test_config_set_same_value_keeps_an_applied_restart_override(self) -> None:
+        """已生效的覆盖再存同值：不能删，否则重启后回退到 EnvironmentFile。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            overrides.write_text(
+                json.dumps({"safety.frame_warn_ms": 120}) + "\n", encoding="utf-8"
+            )
+            cfg = Config.from_env({
+                "FRAME_WARN_MS": "200",
+                "BRIDGE_OVERRIDES_FILE": str(overrides),
+                "BRIDGE_MANIFEST_FILE": str(Path(tmp) / "arms.json"),
+                "TELEOP_CMD": "",
+                "FOLLOW_SERVER_CMD": "",
+                "STATUS_AGGREGATOR_CMD": "",
+            })
+            bridge = Bridge(cfg)
+            self.assertEqual(bridge.cfg.frame_warn_ms, 120.0)
+
+            reply = await bridge.handle_action(
+                {"action": "config.set",
+                 "config": {"safety": {"frame_warn_ms": 120}}}
+            )
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["result"]["applied"], [])
+            self.assertEqual(reply["result"]["pending_restart"], [])
+            self.assertEqual(
+                json.loads(overrides.read_text(encoding="utf-8")),
+                {"safety.frame_warn_ms": 120},
+            )
+
+    async def test_config_set_same_value_keeps_an_applied_live_override(self) -> None:
+        """live 档同理：保存同值不能当场把 DEBUG 掉回环境变量的 INFO。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            overrides.write_text(
+                json.dumps({"bridge.log_level": "DEBUG"}) + "\n", encoding="utf-8"
+            )
+            cfg = Config.from_env({
+                "LOG_LEVEL": "INFO",
+                "BRIDGE_OVERRIDES_FILE": str(overrides),
+                "BRIDGE_MANIFEST_FILE": str(Path(tmp) / "arms.json"),
+                "TELEOP_CMD": "",
+                "FOLLOW_SERVER_CMD": "",
+                "STATUS_AGGREGATOR_CMD": "",
+            })
+            bridge = Bridge(cfg)
+            self.assertEqual(bridge.cfg.log_level, "DEBUG")
+
+            reply = await bridge.handle_action(
+                {"action": "config.set",
+                 "config": {"bridge": {"log_level": "DEBUG"}}}
+            )
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["result"]["applied"], [])
+            self.assertEqual(bridge.cfg.log_level, "DEBUG")
+            self.assertEqual(
+                json.loads(overrides.read_text(encoding="utf-8")),
+                {"bridge.log_level": "DEBUG"},
+            )
+
+    async def test_config_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async with running_bridge(
+                overrides_path=Path(tmp) / "overrides.json"
+            ) as stack:
+                cases = (
+                    ({"action": "config.set"}, "config"),
+                    ({"action": "config.set", "config": {}}, "config"),
+                    ({"action": "config.set",
+                      "config": {"nope": {"x": 1}}}, "不认识的配置项"),
+                    ({"action": "config.set",
+                      "config": {"bridge": {"host": "1.2.3.4"}}}, "不从页面上改"),
+                    ({"action": "config.set",
+                      "config": {"bridge": {"log_level": "TRACE"}}}, "只认"),
+                    ({"action": "config.reset", "paths": ["nope.key"]}, "不认识的配置项"),
+                    ({"action": "config.reset", "paths": []}, "paths"),
+                )
+                for payload, needle in cases:
+                    reply = await stack.status.call(payload)
+                    assert reply is not None
+                    self.assertFalse(reply["ok"], reply)
+                    self.assertEqual(reply["code"], "BadRequest")
+                    self.assertIn(needle, reply["error"]["message"])
 
 
 class ShutdownTest(unittest.IsolatedAsyncioTestCase):

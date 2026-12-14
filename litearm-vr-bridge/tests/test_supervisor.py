@@ -90,7 +90,10 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
 
     async def test_unconfigured_names_listed(self) -> None:
-        self.assertEqual(sorted(self.sup.unconfigured()), ["follow_server", "teleop"])
+        self.assertEqual(
+            sorted(self.sup.unconfigured()),
+            ["follow_server", "status_aggregator", "teleop"],
+        )
 
     async def test_stop_all_ignores_unknown(self) -> None:
         await self.sup.start("sleeper")

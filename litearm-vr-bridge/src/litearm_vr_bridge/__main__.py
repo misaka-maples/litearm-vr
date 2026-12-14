@@ -19,6 +19,7 @@ from .bridge import Bridge
 from .config import Config, parse_endpoint
 from .ctl import run_ctl
 from .logging_setup import setup_logging
+from .manifest import Manifest
 from .preflight import format_report, has_failures, run_checks
 
 log = logging.getLogger("litearm_vr_bridge")
@@ -101,7 +102,8 @@ def _port_part(endpoint: str | None, default: int) -> int | None:
     return port if port > 0 else None
 
 
-def _config_summary(cfg: Config) -> dict[str, Any]:
+def _config_summary(cfg: Config, manifest: Manifest | None = None) -> dict[str, Any]:
+    manifest_record = manifest.record(cfg.zenoh_arm_id) if manifest is not None else None
     return {
         "bridge": f"{cfg.bridge_host}:{cfg.bridge_port}",
         "zenoh_arm_id": cfg.zenoh_arm_id,
@@ -120,17 +122,22 @@ def _config_summary(cfg: Config) -> dict[str, Any]:
         "arm_source": cfg.arm_source,
         # up.sh 靠它分档：接真机就不自动拉起上游，要先让人确认
         "real_arm": cfg.real_arm,
+        "arm_side": cfg.arm_side,
+        "arm_device": (manifest_record.device if manifest_record else ""),
+        "arm_gripper": (manifest_record.gripper if manifest_record else ""),
         "log_level": cfg.log_level,
         "log_format": cfg.log_format,
         "log_file": str(cfg.log_file) if cfg.log_file else None,
         "stop_processes_on_exit": cfg.stop_processes_on_exit,
         "process_log_dir": str(cfg.process_log_dir),
         "processes": {name: spec.label() for name, spec in cfg.processes.items()},
+        "overrides_file": str(cfg.overrides_path) if cfg.overrides_path else None,
+        "manifest_file": str(cfg.manifest_path) if cfg.manifest_path else None,
     }
 
 
-async def _run(cfg: Config) -> None:
-    bridge = Bridge(cfg)
+async def _run(cfg: Config, manifest: Manifest) -> None:
+    bridge = Bridge(cfg, manifest)
     loop = asyncio.get_running_loop()
     stop = loop.create_future()
 
@@ -163,6 +170,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"配置错误：{exc}")
         return 2
 
+    # 臂映射记录（操作员在界面上确认过的串口 / CAN 口）要套进受管进程的命令行：
+    # `--doctor` 检查的、真正拉起的都得是同一个口。`arms.set` 之后 Bridge 会在
+    # 运行中重建这份命令行，不需要重启。
+    manifest = Manifest.load(cfg)
+    specs = manifest.apply_to_processes(cfg)
+    if specs != cfg.processes:
+        cfg = cfg.with_overrides(processes=specs)
+
     # --doctor / --ctl 是给人看的（也常被 up.sh 拿去判读），输出只走 stdout：
     # 不配日志，免得 INFO 行混进报告里。
     if args.doctor:
@@ -178,11 +193,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     setup_logging(cfg.log_level, cfg.log_format, cfg.log_file)
 
     if args.print_config:
-        print(json.dumps(_config_summary(cfg), ensure_ascii=False, indent=2))
+        print(json.dumps(_config_summary(cfg, manifest), ensure_ascii=False, indent=2))
         return 0
 
     try:
-        asyncio.run(_run(cfg))
+        asyncio.run(_run(cfg, manifest))
     except KeyboardInterrupt:
         log.info("已中断")
     return 0

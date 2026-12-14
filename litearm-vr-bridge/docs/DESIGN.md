@@ -57,7 +57,9 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 1. **收帧与分流**：监听 8765 收头显原始帧，逐帧转发给 teleop。
 2. **状态汇总**：把头显侧、真机侧、进程侧的信息合成一条状态流给上位机界面。
 3. **掉线兜底**：无帧超时后主动让机械臂就地持位，并告警。
-4. **进程启停**：一键拉起/停止 teleop、arm_follow_server 等进程。
+4. **进程启停**：一键拉起/停止 teleop、arm_follow_server、状态汇总等进程。
+5. **硬件口与配置面**：向页面提供候选串口 / CAN 口、臂映射记录与配置覆盖层
+   （见 4.3 / 4.5），让"哪条口接哪条臂、这台机器怎么配"在界面上改得动、记得住。
 
 ### 2.2 不做什么
 
@@ -103,7 +105,8 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 ```json
 {
   "ts": 1787641468151,
-  "bridge": { "online": true, "forward_cost_ms": 0.3 },
+  "arm_id": "armA",
+  "bridge": { "online": true, "forward_cost_ms": 0.3, "real": true },
   "headset": {
     "online": true,
     "fps": 90.2,
@@ -113,12 +116,15 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
     "frames": 128450
   },
   "arm": {
-    "source": "follow_server",
-    "q": [0, -0.07, -0.09, -1.7, -1.46, -0.03, -0.79],
-    "state": "following",
-    "fault": []
+    "side": "left",
+    "device": "/dev/serial/by-id/usb-STMicroelectronics_STM32_...-if00",
+    "gripper": "can0",
+    "device_source": "record",
+    "device_confirmed_at": "2026-11-30T08:00:00+00:00",
+    "follow": "127.0.0.1:9001",
+    "commands": { "requests": 912, "failures": 0, "last_ok_age_ms": 120, "error": null }
   },
-  "processes": { "teleop": "running", "follow_server": "running" },
+  "processes": { "teleop": "running", "follow_server": "running", "status_aggregator": "running" },
   "owner": "vr",
   "fallback": { "active": false, "reason": null },
   "events": []
@@ -129,15 +135,23 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 
 | 字段 | 含义 |
 | --- | --- |
+| `arm_id` | 臂身份（话题中段）。上位机按它把快照分到对应那条臂，不从话题自己猜 |
 | `bridge.forward_cost_ms` | 本服务"收帧→转发"自身耗时，正常应 < 1ms；变大即说明本服务卡了 |
+| `bridge.real` | 这台机器**配置成**接真机（`true`）还是只跑仿真（`false`） |
 | `headset.online` | 最近一帧是否在阈值内（见 6.3） |
 | `headset.latency_ms` | 端到端延迟 = 收到帧时刻 − 帧内 `timestamp`（无线段） |
 | `headset.following` | 是否处于跟随（由 grip 语义推断） |
-| `arm.source` | 真机状态来源：`follow_server` / `controller`（见第 8 节待实测） |
-| `arm.q` | 真机 7 关节角（rad），供 3D 预览 |
-| `owner` | 谁在控臂：`vr` / `console` / `none` |
+| `arm.side` | 这条臂装在哪一侧：`left` / `right`（决定由哪只手柄驱动） |
+| `arm.device` / `arm.gripper` | 桥认的臂硬件口 / 该臂夹爪的 CAN 口；`device_source` = `config`（装机写的）或 `record`（操作员确认的） |
+| `arm.commands` | 控制通道自述：桥发出去的命令有没有被接住（**不是**下游状态） |
+| `owner` | 谁在控臂：`vr` / `console` / `none`（DESIGN 6.5） |
 | `fallback` | 是否处于兜底持位态及原因 |
 | `events` | 一次性事件（告警、动作回执），消费后清空 |
+
+> **真机状态不在这条快照里。** 连接、状态、故障、关节角、力矩/温度由上游那台
+> **状态汇总服务**按臂发在 `vr_arm` / `vr_grip` 上（见 4.4）。快照里的 `arm`
+> 只回答"这条臂是谁、接在哪、follow 在哪"。老版本桥曾在这里照下游的
+> `source`/`q`/`state`/`fault`/`connected`，现在只剩兼容用的旧字段，新页面不读。
 
 ### 4.2 动作接口
 
@@ -148,7 +162,11 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 | `teleop.start` | 开始 VR 遥操（拉起数据链路 / 通知跟随服务 `start`） |
 | `teleop.stop` | 停止遥操（`latch` 就地持位） |
 | `estop` | 急停（转发 `stop`） |
-| `process.start` / `process.stop` | 启停 teleop、arm_follow_server 等进程 |
+| `process.start` / `process.stop` | 启停 teleop、follow_server、status_aggregator |
+| `ports.list` | 列出**桥那台机器**上的串口 / CAN 候选口及其占用（见 4.3） |
+| `arms.set` | 确认「哪条串口接在哪条臂、夹爪在哪个 CAN 口」并落盘（见 4.3） |
+| `config.schema` | 桥的配置面：能改哪些键、各自取值、改完怎么生效（见 4.5） |
+| `config.set` / `config.reset` | 写覆盖层 / 退回环境变量与出厂默认（见 4.5） |
 | `ping` / `status` / `snapshot` | 判活；回执里附当前快照 |
 
 **为什么用 query 而不是 pub。** 它是唯一能区分「命令没送到」和「整条链路断了」的手段：
@@ -169,7 +187,126 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 
 动作结果**同时**照旧写进 `events`：那是持久的、谁都能看见的；回执是即时的、只给发起方。
 
-### 4.3 与 studio 的边界
+### 4.3 硬件口与臂映射（`ports.list` / `arms.set`）
+
+上位机为什么问桥：默认同机、允许跨机 —— 上位机那台机器上枚举出来的 `/dev/ttyACM*`
+与真正插着臂的那台毫无关系。候选口与"谁占着它"都在桥这台上算。
+
+**`ports.list`** 请求 `{"action": "ports.list"}`，回执：
+
+```json
+{"ok": true, "code": "ports_listed",
+ "result": {
+   "mode": "stm32",
+   "ports": [
+     {"path": "/dev/serial/by-id/usb-STMicroelectronics_...-if00",
+      "kind": "by-id", "stable": true, "owner": "follow_server", "pid": 4411,
+      "used_by": "armA"},
+     {"path": "/dev/ttyACM1", "kind": "serial", "stable": false, "owner": null, "pid": null},
+     {"path": "can0", "kind": "can", "stable": true, "owner": null, "pid": null,
+      "used_by": "armA.gripper"}
+   ]}}
+```
+
+* `kind`：`by-id`（稳定名，现场首选）/ `serial`（会漂的裸设备名）/ `can`。
+  上位机按类型分列：臂只认前两类，夹爪只认 `can`。
+* `owner` / `pid`：扫 `/proc/<pid>/fd` 得到的**实际占用者**（只有同一用户能读的进程
+  看得见；CAN 口没有可扫的 fd，恒为 `null`）。
+* `used_by`：来自臂映射记录（不是占用），`armA` = 这条臂的串口，
+  `armA.gripper` = 这条臂那个夹爪的 CAN 口。
+
+**`arms.set`** 请求（两张表都是**部分更新**，只放这次改动过的那几条臂）：
+
+```json
+{"action": "arms.set",
+ "devices": {"armA": "/dev/serial/by-id/usb-...-if00"},
+ "grippers": {"armA": "can0"}}
+```
+
+成功回执：
+
+```json
+{"ok": true, "code": "arms_set",
+ "result": {"applied": ["armA"], "arms": [
+   {"arm_id": "armA", "side": "left", "device": "/dev/serial/by-id/usb-...-if00",
+    "gripper": "can0", "device_source": "record",
+    "device_confirmed_at": "2026-11-30T08:00:00+00:00", "follow": "127.0.0.1:9001"}]}}
+```
+
+规则（判据在桥这一处，界面只显示原话）：
+
+* 记录落盘在 `~/.config/litearm-vr-bridge/arms.json`（`BRIDGE_MANIFEST_FILE` 可改）；
+  换台上位机、桥重启看到的都是同一份。
+* 跟随服务 / teleop / 汇总服务**还在跑**时拒绝（`code: Busy`）：受管进程的命令行是
+  启动那一刻冻下来的，现在改只会让界面和真机说的不一样。先 `process.stop`（或
+  `--ctl down`）再改 —— `teleop.stop` 只停转发，受管进程还在跑。
+* 跟随服务是自定义命令（`FOLLOW_SERVER_CMD`）时拒绝：桥改不了那条命令里的口。
+* 汇总服务是自定义命令（`STATUS_AGGREGATOR_CMD`）时拒绝：桥改不了它的
+  `--arm` / `--gripper`。
+* 同一个串口指给两条臂、同一个 CAN 口指给两个夹爪 → 拒绝并点名。
+* 落盘成功后才重建 `follow_server` / `status_aggregator` 的命令行 —— 下一次
+  `teleop.start` 拉起的就是新口。确认时间只写给真正改动过的那几条臂。
+
+### 4.4 设备状态（`vr_arm` / `vr_grip`）
+
+真机状态**不由桥产生**，也不由桥转发：上游的**状态汇总服务**（
+`litearm-vr-follow/status_aggregator.py`）经 TCP **只读**轮询各 follow 服务，按臂发：
+
+| 通道 | 载荷 | 用途 |
+| --- | --- | --- |
+| `litearm/v4/{arm}/vr_arm` | `ArmStatus`（`status_msgs.py`） | 关节角、逐轴力矩 `joints.tau`、MOS / 线圈温度 `joints.t_mos` / `t_coil`、故障 |
+| `litearm/v4/{arm}/vr_grip` | `GripperStatus` | 夹爪开合、力矩、位置 |
+
+桥把汇总服务作为**第三个受管进程**（`status_aggregator`）与 follow 一起拉起，
+默认用 `client` 模式连桥自己的监听端点（`tcp/127.0.0.1:7447`），**不另开 17449**。
+发布频率默认由 `follow.yaml` 的 `aggregator.publish_hz` 决定，
+`AGGREGATOR_PUBLISH_HZ` 可覆盖。上位机经 daemon 订 `litearm/v4/*/vr_arm|vr_grip`，
+不需要知道第二个端点。
+
+### 4.5 配置面（`config.schema` / `config.set` / `config.reset`）
+
+桥的配置底是**环境变量**（systemd EnvironmentFile）。上位机页面上改的值落在
+**覆盖层** `~/.config/litearm-vr-bridge/overrides.json`：
+
+    覆盖层（页面改的） > 环境变量（装机时写的） > 出厂默认
+
+**`config.schema`** 请求 `{"action": "config.schema"}`，回执：
+
+```json
+{"ok": true, "code": "config_schema",
+ "result": {
+   "config_file": null,
+   "overrides_file": "/home/op/.config/litearm-vr-bridge/overrides.json",
+   "pending_restart": [],
+   "entries": [
+     {"path": "machine.real", "section": "machine", "key": "real",
+      "kind": "bool", "values": [], "apply": "restart", "value": true,
+      "source": "config", "writable": true, "locked_why": null,
+      "pending_restart": false, "doc": "true = 接真机（teleop 带 --real）；..."},
+     {"path": "bridge.log_level", "section": "bridge", "key": "log_level",
+      "kind": "enum", "values": ["DEBUG", "INFO", "WARNING", "ERROR"],
+      "apply": "live", "value": "INFO", "source": "default",
+      "writable": true, "locked_why": null, "pending_restart": false,
+      "doc": "修改后立即生效"}
+   ]}}
+```
+
+* `kind`：`bool` / `int` / `enum` / `text` —— 上位机按它选控件，**不写死键名**。
+* `apply`：`live`（当场生效，今天只有 `bridge.log_level`）/ `restart`（写进覆盖层，
+  重启桥后生效）/ `locked`（不从页面上改）。
+* `source`：`default` / `config`（环境变量里有）/ `override`（覆盖层里有）。
+* `pending_restart`：存了但**还没生效**（值仍是运行中的旧值，别显示成已生效）。
+
+**`config.set`** 请求 `{"action": "config.set", "config": {"machine": {"real": false}}}`，
+回执 `result` 里 `changed` / `applied` / `pending_restart` / `overrides_file` / `config`
+（改完后的完整 `entries`）。整份 patch **先校验、后一次原子落盘**；任何一项不合规都
+整份拒绝（`code: BadRequest` 或 `ConfigWriteFailed`），不会出现半份生效。
+
+**`config.reset`** 请求 `{"action": "config.reset", "paths": ["machine.real"]}`，
+把这几项从覆盖层清掉（退回环境变量 / 出厂默认），回执同样带
+`applied` / `pending_restart` / `config`。
+
+### 4.6 与 studio 的边界
 
 - 平时（上位机自己控臂）：studio 直连 7449，本服务不参与。
 - VR 场景：studio 订阅本服务；`owner` 字段用于做"二选一"互斥提示。
@@ -184,6 +321,7 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 | 头显（litearm-vr） | WebSocket 服务端，监听 8765 | 收手柄帧；帧格式见 `litearm-vr/docs/PROTOCOL.md` |
 | teleop | **zenoh pub** `litearm/v4/{arm}/vr_frame` | 逐帧转发原始帧（teleop 订阅） |
 | arm_follow_server | TCP 9001，每行一条 JSON | 发 `start` / `hold` / `latch` / `stop`；`ping` 读 `q`/`state`/`fault` |
+| 状态汇总（status_aggregator） | zenoh **client** 连本服务监听端点 | 只读轮询各 follow 服务，按臂发 `vr_arm` / `vr_grip`（见 4.4） |
 | litearm-server | ws 7449 | 暂不接入（见第 8 节） |
 
 注意：9001 同时是控制口（谁连上谁能发 `q` 控臂，且无鉴权）。本服务对它的使用
@@ -256,9 +394,15 @@ IDLE ──帧到达──▶ FOLLOWING ──grip 松开──▶ LATCHED
 | `FRAME_WARN_MS` | `200` | 帧流异常告警阈值 |
 | `FRAME_FALLBACK_MS` | `500` | 兜底持位阈值 |
 | `STATUS_HZ` | `10` | 状态摘要推送频率 |
-| `LOG_LEVEL` | `INFO` | 日志级别 |
+| `LOG_LEVEL` | `INFO` | 日志级别（`config.set` 的 `live` 档） |
+| `TELEOP_REAL` | 未设 = 接真机 | 覆盖层 `machine.real` 写的就是它；`0` = 只跑仿真（优先于 `TELEOP_ARM_HOST`） |
+| `GRIPPER_CAN` | `can0`（`TELEOP_GRIPPER=1` 时） | 这条臂那个夹爪的 CAN 口；显式写了就视为"这条臂有夹爪"（汇总轮询 + 映射卡显示），与 teleop 是否经它下发开合无关 |
+| `AGGREGATOR_PUBLISH_HZ` | 未设 = follow.yaml 的 `aggregator.publish_hz` | 汇总服务发布频率覆盖 |
+| `STATUS_AGGREGATOR_CMD` | 未设 = `run_status_aggregator.sh` | 汇总服务自定义命令；显式留空 = 不托管 |
+| `BRIDGE_OVERRIDES_FILE` | `~/.config/litearm-vr-bridge/overrides.json` | 上位机改的配置写在这；优先级最高 |
+| `BRIDGE_MANIFEST_FILE` | `~/.config/litearm-vr-bridge/arms.json` | 臂映射记录（`arms.set` 落盘） |
 | 上游位置 | `submodules/` 下的两个 submodule | 从仓库布局推出；上游在 submodule 之外才用 `TELEOP_REPO` / `FOLLOW_REPO` |
-| 受管进程 | 两个上游都托管 | 起的是上游自己的启动脚本；`TELEOP_CMD` / `FOLLOW_SERVER_CMD` 可整体替换，显式留空 = 不托管 |
+| 受管进程 | 两个上游 + 状态汇总都托管 | 起的是上游自己的启动脚本；`*_CMD` 可整体替换，显式留空 = 不托管 |
 | 机器特性 | 见 `deploy/bridge.env.example` | 串口 / CAN 口、正装 / 侧装、真机 / 仿真、灵巧手 / 夹爪 |
 
 > 上游的运行环境（conda、`arm_console`、ROS2、SDK 路径）不在本服务的配置里：那是上游

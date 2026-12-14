@@ -122,7 +122,9 @@ async def ctl_down(cfg: Config, timeout_s: float) -> Result:
                 ws, events, {"latch_done", "latch_failed"}, min(budget, _LATCH_TIMEOUT_S)
             )
 
-            for name in ("teleop", "follow_server"):
+            # 停的顺序：先 teleop（停止发帧），再跟随服务（持位后关闭），最后汇总
+            # （只读轮询；它早停晚停都不影响机械臂，但留着会让页面上还挂着"连接中"）。
+            for name in ("teleop", "follow_server", "status_aggregator"):
                 if name not in cfg.processes:
                     continue
                 await ws.send(

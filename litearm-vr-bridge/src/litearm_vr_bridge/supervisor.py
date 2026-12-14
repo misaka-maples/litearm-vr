@@ -111,8 +111,23 @@ class ProcessSupervisor:
 
     def unconfigured(self) -> list[str]:
         """期望有、但没配命令的进程名（status 里报 unknown）。"""
-        known = ("teleop", "follow_server")
+        known = ("teleop", "follow_server", "status_aggregator")
         return [name for name in known if name not in self._specs]
+
+    def respec(self, specs: dict[str, ProcessSpec]) -> None:
+        """换一份命令行（臂映射确认后重建受管进程的命令）。
+
+        调用方（`Bridge` 的 `arms.set`）已经拒掉了"teleop / follow_server 还在跑"
+        的情况。汇总服务可能还在跑 —— 换的只是它 `--arm` 里的接口名（对拍用），
+        下一次拉起才真正生效。没提到的进程保持原样。
+        """
+        for name, spec in specs.items():
+            rt = self._runtime.get(name)
+            if rt is None:
+                self._runtime[name] = ProcessRuntime(spec=spec)
+            else:
+                rt.spec = spec
+            self._specs[name] = spec
 
     def refresh(self) -> list[tuple[str, int | None, bool]]:
         """收割已退出的子进程；返回 [(name, exit_code, expected), ...]。"""

@@ -196,6 +196,7 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertNotIn("--dual", argv)
         self.assertEqual(argv[argv.index("--viewer") + 1], "rviz")
         self.assertEqual(argv[argv.index("--ik") + 1], "pybullet")
+        self.assertTrue(cfg.teleop_side)
 
     def test_empty_teleop_arm_host_keeps_sim_only(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_ARM_HOST=""))
@@ -212,6 +213,11 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertNotIn("--dual", argv)
         self.assertEqual(argv[argv.index("--real-right") + 1], "127.0.0.1:9001")
         self.assertNotIn("--real-left", argv)
+        # 正装单臂占 right 槽：快照的 arm.side 必须跟着报 "right"（issue #26），
+        # 否则上位机的负载卡和 3D 预览会把它放到左臂。
+        self.assertEqual(cfg.arm_side, "right")
+        # `TELEOP_UPRIGHT=1` 也是"切成正装"，配置面不能还报水平侧装
+        self.assertFalse(cfg.teleop_side)
 
     def test_teleop_side_zero_switches_to_upright(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_SIDE="0"))
@@ -219,6 +225,8 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertIn("--upright", argv)
         self.assertNotIn("--side", argv)
         self.assertEqual(argv[argv.index("--real-right") + 1], "127.0.0.1:9001")
+        self.assertEqual(cfg.arm_side, "right")
+        self.assertFalse(cfg.teleop_side)
 
     def test_teleop_dual_with_teleop_upright(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_DUAL="1", TELEOP_UPRIGHT="1"))

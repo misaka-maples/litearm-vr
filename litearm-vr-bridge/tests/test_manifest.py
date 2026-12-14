@@ -1,0 +1,249 @@
+"""臂映射记录（`manifest.py`）：校验、落盘、重建命令行。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from litearm_vr_bridge.config import (
+    KIND_AGGREGATOR,
+    KIND_CUSTOM,
+    KIND_FOLLOW_SDK,
+    KIND_FOLLOW_STM32,
+    Config,
+    ProcessSpec,
+)
+from litearm_vr_bridge.manifest import Manifest, ManifestError
+
+
+def follow_spec(device: str = "/dev/ttyACM0") -> ProcessSpec:
+    return ProcessSpec(
+        name="follow_server",
+        argv=("bash", "run_stm32_server.sh", "--host", "127.0.0.1",
+              "--tcp-port", "9001", "--mode", "js", "--port", device),
+        kind=KIND_FOLLOW_STM32,
+    )
+
+
+def aggregator_spec(device: str = "/dev/ttyACM0", gripper: str = "none") -> ProcessSpec:
+    return ProcessSpec(
+        name="status_aggregator",
+        argv=("bash", "run_status_aggregator.sh", "--prefix", "litearm/v4",
+              "--zenoh-mode", "client", "--zenoh-connect", "tcp/127.0.0.1:7447",
+              "--arm", f"armA={device}@127.0.0.1:9001", "--gripper", gripper),
+        kind=KIND_AGGREGATOR,
+    )
+
+
+class ManifestTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "arms.json"
+        self.cfg = Config(
+            zenoh_arm_id="armA",
+            follow_mode="stm32",
+            follow_serial="/dev/ttyACM0",
+            gripper_can="can0",
+            gripper_endpoint="127.0.0.1:9003",
+            arm_side="left",
+            manifest_path=self.path,
+            processes={
+                "follow_server": follow_spec(),
+                "status_aggregator": aggregator_spec(),
+            },
+        )
+
+    def test_defaults_come_from_config(self) -> None:
+        manifest = Manifest.load(self.cfg)
+        record = manifest.record("armA")
+        assert record is not None
+        self.assertEqual(record.device, "/dev/ttyACM0")
+        self.assertEqual(record.gripper, "can0")
+        self.assertEqual(record.side, "left")
+        self.assertEqual(record.source, "config")
+        self.assertIsNone(record.confirmed_at)
+
+    def test_prepare_confirms_only_changed_arms(self) -> None:
+        manifest = Manifest.load(self.cfg)
+        changed, records = manifest.prepare({"armA": "/dev/ttyUSB0"}, {})
+        self.assertEqual(changed, ["armA"])
+        record = records["armA"]
+        self.assertEqual(record.device, "/dev/ttyUSB0")
+        self.assertEqual(record.source, "record")
+        self.assertIsNotNone(record.confirmed_at)
+        # 没改到的字段保持原样
+        self.assertEqual(record.gripper, "can0")
+
+    def test_no_change(self) -> None:
+        manifest = Manifest.load(self.cfg)
+        changed, _ = manifest.prepare({"armA": "/dev/ttyACM0"}, {})
+        self.assertEqual(changed, [])
+
+    def test_invalid_inputs(self) -> None:
+        manifest = Manifest.load(self.cfg)
+        with self.assertRaises(ManifestError):
+            manifest.prepare({}, {})
+        with self.assertRaises(ManifestError):
+            manifest.prepare({"armB": "/dev/ttyACM1"}, {})
+        with self.assertRaises(ManifestError):
+            manifest.prepare({"armA": "  "}, {})
+        with self.assertRaises(ManifestError):
+            manifest.prepare({}, {"armA": ""})
+
+    def test_duplicate_ports_rejected_across_the_whole_set(self) -> None:
+        # 文件格式本来就按多臂写（今天桥只认一条臂）
+        from litearm_vr_bridge.manifest import ArmRecord
+
+        manifest = Manifest(
+            self.path,
+            {
+                "armA": ArmRecord("armA", "left", "/dev/ttyACM0"),
+                "armB": ArmRecord("armB", "right", "/dev/ttyACM1"),
+            },
+        )
+        with self.assertRaises(ManifestError) as ctx:
+            manifest.prepare({"armB": "/dev/ttyACM0"}, {})
+        self.assertIn("同一个口", str(ctx.exception))
+
+    def test_empty_ports_are_not_duplicates(self) -> None:
+        """两条都还没配口的臂不算"抢同一个口"—— 空值不是口。"""
+        from litearm_vr_bridge.manifest import ArmRecord
+
+        manifest = Manifest(
+            self.path,
+            {
+                "armA": ArmRecord("armA", "left", ""),
+                "armB": ArmRecord("armB", "right", ""),
+            },
+        )
+        changed, records = manifest.prepare({"armB": "/dev/ttyUSB1"}, {})
+        self.assertEqual(changed, ["armB"])
+        self.assertEqual(records["armB"].device, "/dev/ttyUSB1")
+
+    def test_view_reports_the_device_the_current_mode_uses(self) -> None:
+        """切了 follow.mode，回执里的 device 要跟命令行一致，不能报旧写法。"""
+        from litearm_vr_bridge.manifest import ArmRecord
+
+        manifest = Manifest(
+            self.path, {"armA": ArmRecord("armA", "left", "/dev/ttyUSB0", "can0")}
+        )
+        sdk_cfg = replace(self.cfg, follow_mode="sdk", follow_can="can0")
+        view = manifest.view(sdk_cfg)
+        self.assertEqual(view[0]["device"], "can0")
+        self.assertEqual(view[0]["gripper"], "can0")
+        self.assertEqual(view[0]["follow"], sdk_cfg.follow_endpoint)
+
+    def test_save_and_reload_roundtrip(self) -> None:
+        manifest = Manifest.load(self.cfg)
+        _, records = manifest.prepare({"armA": "/dev/ttyUSB0"}, {"armA": "can7"})
+        manifest.save(records)
+        manifest.commit(records)
+        payload = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["arms"]["armA"]["device"], "/dev/ttyUSB0")
+
+        reloaded = Manifest.load(self.cfg)
+        record = reloaded.record("armA")
+        assert record is not None
+        self.assertEqual(record.device, "/dev/ttyUSB0")
+        self.assertEqual(record.gripper, "can7")
+        self.assertEqual(record.source, "record")
+
+    def test_unknown_arms_in_file_are_ignored(self) -> None:
+        self.path.write_text(
+            json.dumps({"arms": {"armZ": {"device": "/dev/x"}}}), encoding="utf-8"
+        )
+        manifest = Manifest.load(self.cfg)
+        self.assertEqual(manifest.arm_ids, ("armA",))
+        self.assertEqual(manifest.record("armA").device, "/dev/ttyACM0")
+
+    def test_apply_rewrites_follow_and_aggregator(self) -> None:
+        manifest = Manifest.load(self.cfg)
+        _, records = manifest.prepare({"armA": "/dev/ttyUSB0"}, {"armA": "can7"})
+        manifest.commit(records)
+        specs = manifest.apply_to_processes(self.cfg)
+
+        follow = specs["follow_server"].argv
+        self.assertEqual(follow[follow.index("--port") + 1], "/dev/ttyUSB0")
+        # 同段里的 `--tcp-port` 不能被顺手改掉
+        self.assertEqual(follow[follow.index("--tcp-port") + 1], "9001")
+
+        agg = specs["status_aggregator"].argv
+        self.assertEqual(
+            agg[agg.index("--arm") + 1], "armA=/dev/ttyUSB0@127.0.0.1:9001"
+        )
+        self.assertEqual(agg[agg.index("--gripper") + 1], "armA=can7@127.0.0.1:9003")
+
+    def test_apply_uses_iface_for_sdk(self) -> None:
+        cfg = replace(
+            self.cfg,
+            follow_mode="sdk",
+            follow_can="can0",
+            processes={
+                "follow_server": ProcessSpec(
+                    name="follow_server",
+                    argv=("bash", "run_sdk_server.sh", "--host", "127.0.0.1",
+                          "--tcp-port", "9001", "--iface", "can0"),
+                    kind=KIND_FOLLOW_SDK,
+                )
+            },
+        )
+        manifest = Manifest.load(cfg)
+        _, records = manifest.prepare({"armA": "can1"}, {})
+        manifest.commit(records)
+        specs = manifest.apply_to_processes(cfg)
+        argv = specs["follow_server"].argv
+        self.assertEqual(argv[argv.index("--iface") + 1], "can1")
+
+    def test_serial_record_is_not_passed_to_sdk_mode(self) -> None:
+        """换了 follow.mode 之后，stm32 记录里的串口不能塞进 --iface。"""
+        from litearm_vr_bridge.manifest import ArmRecord
+
+        cfg = replace(
+            self.cfg,
+            follow_mode="sdk",
+            follow_can="can0",
+            processes={
+                "follow_server": ProcessSpec(
+                    name="follow_server",
+                    argv=("bash", "run_sdk_server.sh", "--iface", "can0"),
+                    kind=KIND_FOLLOW_SDK,
+                )
+            },
+        )
+        manifest = Manifest(
+            None, {"armA": ArmRecord("armA", "left", "/dev/ttyACM0", "can0")}
+        )
+        specs = manifest.apply_to_processes(cfg)
+        argv = specs["follow_server"].argv
+        self.assertEqual(argv[argv.index("--iface") + 1], "can0")
+
+    def test_custom_commands_are_left_alone(self) -> None:
+        cfg = replace(
+            self.cfg,
+            processes={
+                "follow_server": ProcessSpec(
+                    name="follow_server", argv=("my-follow", "--serial", "/dev/x"),
+                    kind=KIND_CUSTOM,
+                )
+            },
+        )
+        manifest = Manifest.load(cfg)
+        _, records = manifest.prepare({"armA": "/dev/ttyUSB0"}, {})
+        manifest.commit(records)
+        specs = manifest.apply_to_processes(cfg)
+        self.assertEqual(specs["follow_server"].argv, ("my-follow", "--serial", "/dev/x"))
+
+    def test_save_without_path_fails(self) -> None:
+        cfg = replace(self.cfg, manifest_path=None)
+        manifest = Manifest.load(cfg)
+        with self.assertRaises(ManifestError):
+            manifest.save()
+
+
+if __name__ == "__main__":
+    unittest.main()

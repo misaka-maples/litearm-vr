@@ -266,11 +266,13 @@ connections).
 - **Timeouts**: when a device has not updated for `--stale-ms` (default 1000),
   its published state sets `connected=false`, but **publishing continues**;
   a broken link reconnects with a 1 s backoff.
-- **Zenoh**: uses the same `_base_config()` as `litegrip` — `mode=peer`, no
-  multicast scouting/gossip, explicit `listen`/`connect`. Default
-  `listen tcp/0.0.0.0:17449` (17447/17448 are already used by arm/gripper
-  teleoperation). Subscribers must know this port (`--zenoh-listen` /
-  `--zenoh-connect` can change it).
+- **Zenoh**: same `_base_config()` as `litegrip` — no multicast scouting/gossip,
+  explicit endpoints. The shipped `follow.yaml` uses **`mode=client` connecting to
+  the bridge** at `tcp/127.0.0.1:7447` (the bridge's zenoh listener); `client`
+  mode does not listen at all. Running it standalone as a peer that others
+  connect to is still possible with `--zenoh-mode peer` (default listen
+  `tcp/0.0.0.0:17449`; 17447/17448 are already used by arm/gripper
+  teleoperation).
 
 Depends on `zenoh` (pip `eclipse-zenoh`; the script exits with an error if it is
 missing).

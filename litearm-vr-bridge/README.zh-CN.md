@@ -91,7 +91,7 @@ sudo ./scripts/install.sh     # 一次性：建 venv、装 systemd、生成 /etc
 现场没有任何东西能按这个按钮。`--ctl` 补的就是这个（`up.sh` 用的也是它）：
 
 ```bash
-python3 -m litearm_vr_bridge --ctl up       # teleop.start：开转发 + 拉起 follow_server/teleop
+python3 -m litearm_vr_bridge --ctl up       # teleop.start：开转发 + 拉起 follow_server/status_aggregator/teleop
 python3 -m litearm_vr_bridge --ctl status   # 打印一帧快照的判读字段
 python3 -m litearm_vr_bridge --ctl down     # teleop.stop（latch）→ process.stop 逐个收掉
 ```
@@ -195,5 +195,6 @@ FOLLOW_SERVER_ENDPOINT=127.0.0.1:9001
 | `litearm-vr`（Godot） | 头显端，本服务的上游数据源 |
 | `litearm-server` | 机械臂控制器守护进程（ws 7449），平时由上位机直连 |
 
-> 状态快照里的进程名仍是 `teleop` / `follow_server`（跟 `TELEOP_*` 配置项、上位机的字段
-> 对齐），`teleop` 指的就是 `litearm-vr-teleop` 这个组件。
+> 状态快照里的进程名是 `teleop` / `follow_server` / `status_aggregator`（跟 `TELEOP_*`
+> 配置项、上位机的字段一致）；`teleop` 指 `litearm-vr-teleop`，`status_aggregator`
+> 是只读的状态汇总发布者（见 DESIGN 4.4）。

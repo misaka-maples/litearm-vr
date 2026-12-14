@@ -194,9 +194,10 @@ python3 status_listen.py                                        # 通配订阅�
   夹爪走 `status` 缓存（零 CAN I/O），故 20Hz 无压力；臂 ping 读的是 SDK 缓存帧，很便宜。
 - **超时**：某设备超 `--stale-ms`（默认 1000）未更新 ⇒ 发布态置 `connected=false`，但**发布不停**；
   链路断则 1s 内退避重连。
-- **Zenoh**：照搬 `litegrip` 的 `_base_config()`——`mode=peer` + 关多播 scouting/gossip + 显式
-  `listen`/`connect`。默认 `listen tcp/0.0.0.0:17449`（17447/17448 已被臂/夹爪遥操占用）。
-  订阅端必须知道这个端口（`--zenoh-listen/--zenoh-connect` 可改）。
+- **Zenoh**：照搬 `litegrip` 的 `_base_config()`——关多播 scouting/gossip + 显式端点。随包的
+  `follow.yaml` 用 **`mode=client` 连桥**（`tcp/127.0.0.1:7447`，桥的 zenoh 监听端点）；
+  `client` 模式不监听任何端口。要单独跑一台"别人连进来"的汇总，仍可用
+  `--zenoh-mode peer`（默认 `listen tcp/0.0.0.0:17449`；17447/17448 已被臂/夹爪遥操占用）。
 
 依赖 `zenoh`（pip `eclipse-zenoh`；脚本缺它会报错退出）。
 

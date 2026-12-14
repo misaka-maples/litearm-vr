@@ -204,10 +204,12 @@ branch of `bridge.handle_action`):
    connections** before continuing (on real hardware it waits for an STM32
    status frame, which takes seconds; doing this out of order sends `start` to a
    port with no listener and loses it).
-2. Start `teleop` (8766) — with the real arm (`--real`) it first emits a yellow
+2. Start `status_aggregator` (read-only polling → `vr_arm` / `vr_grip` on the
+   bridge's zenoh endpoint; see DESIGN 4.4).
+3. Start `teleop` (8766) — with the real arm (`--real`) it first emits a yellow
    warning event; teleop **does not home automatically** at startup, and only
    the first grip press sends `movej` back to `q_home` before following.
-3. Open frame forwarding and send `start` to the follow service.
+4. Open frame forwarding and send `start` to the follow service.
 4. The operator puts on the headset and presses the right grip to start
    following.
 

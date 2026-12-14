@@ -16,15 +16,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 from . import __version__
-from .config import Config
+from . import ports
+from . import settings
+from .config import Config, KIND_CUSTOM
 from .events import EventLog
 from .follow import FollowClient
 from .frames import parse_frame
 from .governor import Command, TeleopGovernor
 from .headset import HeadsetServer
+from .manifest import Manifest, ManifestError
 from .metrics import HeadsetMetrics, LatencyEstimator
 from . import protocol
 from .session import close_session, describe, open_session
@@ -36,16 +40,35 @@ log = logging.getLogger("litearm_vr_bridge")
 
 __all__ = ["Bridge"]
 
-PROCESS_NAMES = ("teleop", "follow_server")
+PROCESS_NAMES = ("teleop", "follow_server", "status_aggregator")
 # "following" = SDK 版 ArmState；"MOVE_JS"/"MOVE_MIT"/"MIT_ALL" = stm32 版逐帧跟随的 mode_name
 MANAGED_ARM_STATES = ("following", "MOVE_JS", "MOVE_MIT", "MIT_ALL")
 
+#: 这些配置项的改动可以留在运行中的桥里（其余都是 restart 档，见 settings）。
+_LIVE_ATTRS = ("log_level",)
+
 
 class Bridge:
-    def __init__(self, cfg: Config) -> None:
+    def __init__(self, cfg: Config, manifest: Manifest | None = None) -> None:
         self.cfg = cfg
         self.started_mono = time.monotonic()
         self.started_wall_ms = int(time.time() * 1000)
+
+        # 臂映射记录（哪条串口接在哪条臂）：启动时套进受管进程的命令行，
+        # `arms.set` 之后重建。没有记录文件时是内存里的 config 默认值。
+        self.manifest = manifest if manifest is not None else Manifest.load(cfg)
+        spec_overrides = self.manifest.apply_to_processes(cfg)
+        if spec_overrides != cfg.processes:
+            self.cfg = replace(cfg, processes=spec_overrides)
+        # 下面装配的组件都以"套过臂映射"的那份为准
+        cfg = self.cfg
+
+        # 配置覆盖层：`_file_overrides` 是落盘的那一份，`_effective_overrides` 是
+        # **已经套进运行中 cfg** 的那一份。两者在 restart 档改动后会分叉 ——
+        # 差值就是 `pending_restart`（存了但还没生效），不是"已经生效"。
+        self._file_overrides: dict[str, Any] = dict(cfg.overrides)
+        self._effective_overrides: dict[str, Any] = dict(cfg.overrides)
+        self._base_env: dict[str, str] = dict(cfg.base_env or {})
 
         self.events = EventLog(ttl_ms=cfg.event_ttl_ms)
         self.metrics = HeadsetMetrics(latency=LatencyEstimator())
@@ -381,6 +404,22 @@ class Bridge:
             self._add_event("info", "events_cleared", f"已清空 {removed} 条事件")
             return _receipt("events_cleared", [], {"removed": removed})
 
+        # ── 上位机 VR 页的硬件与配置面（桥的臂映射 / 配置面板） ──────────────
+        if action == "ports.list":
+            return self._action_ports_list()
+
+        if action == "arms.set":
+            return self._action_arms_set(message)
+
+        if action == "config.schema":
+            return self._action_config_schema()
+
+        if action == "config.set":
+            return self._action_config_set(message)
+
+        if action == "config.reset":
+            return self._action_config_reset(message)
+
         if action in ("ping", "status", "snapshot"):
             self._add_event("info", "pong", "桥在线", {"bridge_version": __version__})
             # 顺手把当前快照回过去：动作通道通不通，不用等下一拍状态就能确认
@@ -405,12 +444,362 @@ class Bridge:
                 names.append(item)
         return names
 
+    # ── 硬件与配置面（上位机 VR 页的臂映射卡 / 配置弹窗） ────────────────────
+    def _action_ports_list(self) -> dict[str, Any]:
+        return _receipt("ports_listed", [], ports.describe(
+            self.cfg, self.supervisor, self.manifest
+        ))
+
+    def _action_arms_set(self, message: dict[str, Any]) -> dict[str, Any]:
+        devices = message.get("devices")
+        grippers = message.get("grippers")
+        devices = {} if devices is None else devices
+        grippers = {} if grippers is None else grippers
+        if not isinstance(devices, dict) or not isinstance(grippers, dict):
+            return self._action_refused(
+                "BadRequest",
+                "arms.set 的参数是两张表：devices（{臂身份: 串口}）与 "
+                "grippers（{臂身份: CAN 口}）",
+            )
+        if not devices and not grippers:
+            return self._action_refused(
+                "BadRequest", "arms.set 需要 devices 参数：{臂身份: 串口}"
+            )
+
+        follow = self.cfg.processes.get("follow_server")
+        if follow is not None and follow.kind == KIND_CUSTOM:
+            return self._action_refused(
+                "Unsupported",
+                "跟随服务的命令是自定义的（FOLLOW_SERVER_CMD）：桥改不了它的串口。"
+                "请把口写进那条命令，或去掉 FOLLOW_SERVER_CMD 让桥托管",
+            )
+        aggregator = self.cfg.processes.get("status_aggregator")
+        if aggregator is not None and aggregator.kind == KIND_CUSTOM:
+            return self._action_refused(
+                "Unsupported",
+                "汇总服务的命令是自定义的（STATUS_AGGREGATOR_CMD）：桥改不了它的 "
+                "--arm / --gripper。请把口写进那条命令，或去掉 STATUS_AGGREGATOR_CMD "
+                "让桥托管",
+            )
+
+        busy = self._link_busy()
+        if busy is not None:
+            return self._action_refused(
+                "Busy",
+                f"{busy} 正在运行：命令行里的串口是**启动那一刻冻下来的**，"
+                "现在改只会让界面和真机说的不一样。先停掉它们（process.stop 或 "
+                "--ctl down）再改",
+            )
+
+        try:
+            changed, records = self.manifest.prepare(devices, grippers)
+        except ManifestError as exc:
+            return self._action_refused("BadRequest", str(exc))
+
+        if not changed:
+            return _receipt(
+                "arms_set", [],
+                {
+                    "arms": self.manifest.view(self.cfg),
+                    "applied": [],
+                    "note": "与当前一致，没有改动",
+                },
+            )
+        if self.manifest.path is None:
+            return self._action_refused(
+                "ConfigUnavailable",
+                "这台桥没有可写的臂映射记录文件（BRIDGE_MANIFEST_FILE 未设置）",
+            )
+        try:
+            self.manifest.save(records)
+        except OSError as exc:
+            return self._action_refused(
+                "ConfigWriteFailed",
+                f"臂映射记录写不进去（{self.manifest.path}）：{exc}",
+            )
+
+        # 落盘成功才改内存 —— 写失败时界面与记录都不能动
+        self.manifest.commit(records)
+        view = self.manifest.view(self.cfg)
+        specs = self.manifest.apply_to_processes(self.cfg)
+        self.cfg = replace(self.cfg, processes=specs)
+        self.supervisor.respec(specs)
+        self._add_event(
+            "info", "arms_set",
+            f"臂映射已确认并写入 {self.manifest.path}：{'、'.join(changed)}",
+            {"applied": changed, "arms": view},
+        )
+        return _receipt("arms_set", [], {"arms": view, "applied": changed})
+
+    def _action_config_schema(self) -> dict[str, Any]:
+        return _receipt(
+            "config_schema", [],
+            settings.schema(
+                self.cfg,
+                file_overrides=self._file_overrides,
+                effective=self._effective_overrides,
+                base_env=self._base_env,
+                pending_restart=self._pending_restart(),
+                overrides_path=self.cfg.overrides_path,
+            ),
+        )
+
+    def _action_config_set(self, message: dict[str, Any]) -> dict[str, Any]:
+        patch = message.get("config")
+        if not isinstance(patch, dict) or not patch:
+            return self._action_refused(
+                "BadRequest",
+                'config.set 需要 config 参数：{段: {键: 值}}，'
+                '如 {"machine": {"real": false}}',
+            )
+        coerced: dict[str, Any] = {}
+        for section, table in patch.items():
+            if not isinstance(table, dict):
+                return self._action_refused(
+                    "BadRequest", f"config.set 的 [{section}] 得是一张表（{{键: 值}}）"
+                )
+            for key, value in table.items():
+                path = f"{section}.{key}"
+                spec = settings.BY_PATH.get(path)
+                if spec is None:
+                    return self._action_refused(
+                        "BadRequest", f"不认识的配置项 {path}（认得的见 config.schema）"
+                    )
+                if not spec.writable:
+                    return self._action_refused(
+                        "BadRequest", f"{path} 不从页面上改 —— {spec.locked_why}"
+                    )
+                try:
+                    coerced[path] = settings.coerce(spec, value)
+                except settings.SettingsError as exc:
+                    return self._action_refused("BadRequest", str(exc))
+
+        if not coerced:
+            return self._action_refused("BadRequest", "config.set 没有给任何配置项")
+        if self.cfg.overrides_path is None:
+            return self._action_refused(
+                "ConfigUnavailable",
+                "这台桥没有可写的配置覆盖文件（不是从 EnvironmentFile 启动的？）",
+            )
+
+        # 覆盖层要写成什么样：值等于**运行中**的值 = 不该有覆盖（把旧覆盖撤掉，
+        # 别让它在下一次重启时突然生效）；值不同才写进去。拿这份"目标覆盖层"
+        # 与落盘那份比，才分得清"真的改了"和"与当前一致"。
+        targets: dict[str, Any] = {}
+        for path, value in coerced.items():
+            stored = self._file_overrides.get(path, settings.MISSING)
+            active = getattr(self.cfg, settings.BY_PATH[path].attr, None)
+            if stored == value:
+                # 覆盖层里已经是这个值（可能已生效，也可能还在 pending）：
+                # 保存同值不能把它撤掉，否则重启后会回退到 EnvironmentFile。
+                targets[path] = stored
+            elif value == active:
+                # 旧覆盖与当前生效值冲突：撤掉它，别让它下次重启时突然生效。
+                targets[path] = settings.MISSING
+            else:
+                targets[path] = value
+        changed = sorted(
+            path for path in coerced
+            if targets[path] != self._file_overrides.get(path, settings.MISSING)
+        )
+        if not changed:
+            return _receipt(
+                "config_set", [],
+                {
+                    "applied": [],
+                    "pending_restart": self._pending_restart(),
+                    "overrides_file": str(self.cfg.overrides_path),
+                    "config": self._config_entries(),
+                    "note": "与当前一致，没有改动",
+                },
+            )
+
+        previous_pending = set(self._pending_restart())
+        live_changed = [
+            path for path in changed
+            if settings.BY_PATH[path].apply == settings.APPLY_LIVE
+        ]
+        # 只写改动过的那几项：没改的项不进覆盖层，否则以后改环境变量就压不动它了
+        new_file = dict(self._file_overrides)
+        for path in changed:
+            if targets[path] is settings.MISSING:
+                new_file.pop(path, None)
+            else:
+                new_file[path] = targets[path]
+        try:
+            settings.save_overrides(self.cfg.overrides_path, new_file)
+        except OSError as exc:
+            return self._action_refused(
+                "ConfigWriteFailed",
+                f"配置覆盖文件写不进去（{self.cfg.overrides_path}）：{exc}",
+            )
+
+        # 落盘成功后才改内存：live 档当场生效，restart 档只进覆盖层（等重启）
+        self._file_overrides = new_file
+        if live_changed:
+            for path in live_changed:
+                if targets[path] is settings.MISSING:
+                    self._effective_overrides.pop(path, None)
+                else:
+                    self._effective_overrides[path] = targets[path]
+            self._apply_live()
+        pending = self._pending_restart()
+        newly_pending = [path for path in pending if path not in previous_pending]
+
+        message_text = f"配置已保存：{'、'.join(changed)}"
+        if pending:
+            message_text += f"；{len(pending)} 项要重启桥才生效"
+        self._add_event(
+            "info", "config_set", message_text,
+            {
+                "changed": changed,
+                "applied": live_changed,
+                "pending_restart": pending,
+                **({"newly_pending": newly_pending} if newly_pending else {}),
+            },
+        )
+        return _receipt(
+            "config_set", [],
+            {
+                "changed": changed,
+                "applied": live_changed,
+                "pending_restart": pending,
+                "overrides_file": str(self.cfg.overrides_path),
+                "config": self._config_entries(),
+            },
+        )
+
+    def _action_config_reset(self, message: dict[str, Any]) -> dict[str, Any]:
+        paths = message.get("paths")
+        if not isinstance(paths, list) or not paths:
+            return self._action_refused(
+                "BadRequest", "config.reset 需要 paths：要退回配置文件的那几项"
+            )
+        cleaned: list[str] = []
+        for path in paths:
+            if not isinstance(path, str) or path not in settings.BY_PATH:
+                return self._action_refused(
+                    "BadRequest",
+                    f"不认识的配置项 {path!r}（认得的见 config.schema）",
+                )
+            spec = settings.BY_PATH[path]
+            if not spec.writable:
+                return self._action_refused(
+                    "BadRequest", f"{path} 不从页面上改 —— {spec.locked_why}"
+                )
+            if path not in cleaned:
+                cleaned.append(path)
+        if self.cfg.overrides_path is None:
+            return self._action_refused(
+                "ConfigUnavailable",
+                "这台桥没有可写的配置覆盖文件（不是从 EnvironmentFile 启动的？）",
+            )
+
+        # 只清**还在覆盖层里**的那几项；清一个本来就没覆盖过的键不算改动
+        removed = [path for path in cleaned if path in self._overrides_anywhere()]
+        new_file = {
+            key: value for key, value in self._file_overrides.items()
+            if key not in cleaned
+        }
+        new_effective = {
+            key: value for key, value in self._effective_overrides.items()
+            if key not in cleaned
+        }
+        applied = [
+            path for path in removed
+            if settings.BY_PATH[path].apply == settings.APPLY_LIVE
+        ]
+        try:
+            settings.save_overrides(self.cfg.overrides_path, new_file)
+        except OSError as exc:
+            return self._action_refused(
+                "ConfigWriteFailed",
+                f"配置覆盖文件写不进去（{self.cfg.overrides_path}）：{exc}",
+            )
+
+        self._file_overrides = new_file
+        self._effective_overrides = new_effective
+        if applied:
+            self._apply_live()
+        pending = self._pending_restart()
+        self._add_event(
+            "info", "config_reset",
+            (f"配置已退回环境变量 / 出厂默认：{'、'.join(removed)}"
+             if removed else "没有需要退回的覆盖项"),
+            {"paths": removed, "applied": applied, "pending_restart": pending},
+        )
+        return _receipt(
+            "config_reset", [],
+            {
+                "applied": applied,
+                "pending_restart": pending,
+                "overrides_file": str(self.cfg.overrides_path),
+                "config": self._config_entries(),
+            },
+        )
+
+    def _overrides_anywhere(self) -> set[str]:
+        return set(self._file_overrides) | set(self._effective_overrides)
+
+    def _pending_restart(self) -> list[str]:
+        """存了但**还没生效**的项：落盘那份与运行中那份不一致的 restart 档。"""
+        pending: list[str] = []
+        for spec in settings.SETTINGS:
+            if spec.apply != settings.APPLY_RESTART:
+                continue
+            on_disk = self._file_overrides.get(spec.path, settings.MISSING)
+            running = self._effective_overrides.get(spec.path, settings.MISSING)
+            if on_disk != running:
+                pending.append(spec.path)
+        return sorted(pending)
+
+    def _config_entries(self) -> list[dict[str, Any]]:
+        return settings.entries(
+            self.cfg,
+            self._file_overrides,
+            self._effective_overrides,
+            self._base_env,
+            self._pending_restart(),
+        )
+
+    def _apply_live(self) -> None:
+        """把 live 档的值套进运行中的 cfg（今天只有 `log_level`）。"""
+        reference = Config.from_env(
+            self._base_env, overrides=self._effective_overrides
+        )
+        self.cfg = replace(
+            self.cfg,
+            **{attr: getattr(reference, attr) for attr in _LIVE_ATTRS},
+        )
+        level = getattr(logging, str(self.cfg.log_level).strip().upper(), logging.INFO)
+        logging.getLogger().setLevel(level)
+
+    def _link_busy(self) -> str | None:
+        """改臂映射前的忙判据：跟随中，或**占着串口 / 命令行走真机**的进程还在跑。
+
+        只问 `teleop` 与 `follow_server`：它们的命令行里有串口（启动那一刻冻下来的）。
+        汇总服务只读轮询、不碰硬件，它那把 `--arm` 里的接口名只用于对拍；让它继续跑，
+        下一次拉起时用新映射即可，不该因为它把整张卡锁成不可改。
+        """
+        if self.governor.following:
+            return "遥操"
+        for name in ("teleop", "follow_server"):
+            if self.supervisor.running(name):
+                return f"受管进程 {name}"
+        return None
+
+    def _action_refused(self, code: str, message: str) -> dict[str, Any]:
+        self._add_event("warn", "action_failed", message)
+        return _receipt_error(code, message)
+
     async def _ensure_processes(self) -> list[str]:
         """teleop.start 时把链路需要的进程拉起来（只在配了命令时生效）。"""
         started: list[str] = []
-        # 先跟随服务，后 teleop：teleop 首次按 grip 会 movej 回 q_home 再跟随真机，
-        # 而它的真机客户端一启动就去连 9001 —— 所以要等 9001 真的在听了再拉 teleop。
-        for name in ("follow_server", "teleop"):
+        # 先跟随服务，再状态汇总，最后 teleop：teleop 首次按 grip 会 movej 回 q_home
+        # 再跟随真机，而它的真机客户端一启动就去连 9001 —— 所以要等 9001 真的在听了
+        # 再拉 teleop。汇总服务只读轮询，晚一点/早一点都能自己重连，但它报的是
+        # `vr_arm` / `vr_grip`（负载、温度、夹爪面板的数据），跟着一起起来最省事。
+        for name in ("follow_server", "status_aggregator", "teleop"):
             if not self.supervisor.configured(name) or self.supervisor.running(name):
                 continue
             reply = await self._start_process(name)
@@ -535,8 +924,12 @@ class Bridge:
             else:
                 processes[name] = "unknown"
 
+        record = self.manifest.record_for(self.cfg)
         return {
             "ts": now_wall_ms,
+            # 话题中段就是臂身份；上位机按它把一份快照分到对应那条臂（双臂时一条订阅
+            # 收多条流）。单臂部署也要发 —— 上位机不从话题自己猜。
+            "arm_id": self.cfg.zenoh_arm_id,
             "bridge": {
                 "online": True,
                 "version": __version__,
@@ -549,6 +942,11 @@ class Bridge:
                     "status": self.hub.clients,
                 },
                 "teleop_connected": self.forwarder.subscribed,
+                # 桥这一侧的事实：这台机器接真机还是只跑仿真。页面用它把"真机 / 仿真"
+                # 说成一件确定的事，而不是从"臂连上了"猜。用配置**意图**
+                # （`teleop_real`）而不是受管进程的 argv：没托管 teleop 时（外部起的）
+                # 也要说得出来。
+                "real": self.cfg.teleop_real,
             },
             "headset": {
                 "online": online,
@@ -572,6 +970,26 @@ class Bridge:
                 ),
             },
             "arm": {
+                # ── 身份与去处（上位机 VR 页的臂映射卡读这一段） ──────────────
+                "side": record.side if record is not None else "",
+                "device": record.device if record is not None else "",
+                "gripper": record.gripper if record is not None else "",
+                "device_source": record.source if record is not None else "",
+                "device_confirmed_at": (
+                    record.confirmed_at if record is not None else None
+                ),
+                "follow": self.cfg.follow_endpoint,
+                # 控制通道自述：桥发出去的命令有没有被接住（**不是**下游的状态 ——
+                # 真机状态走上游汇总服务的 `vr_arm` / `vr_grip`）。
+                "commands": {
+                    "requests": self.follow.requests,
+                    "failures": self.follow.failures,
+                    "last_ok_age_ms": _round(
+                        self.follow.last_ok_age_ms(now_mono), ndigits=1
+                    ),
+                    "error": self.follow.last_error,
+                },
+                # ── 旧字段（老版本上位机读；新页面不再从快照读真机状态） ──────
                 "source": self.cfg.arm_source,
                 "q": self.follow.q,
                 "state": arm_state,
