@@ -27,7 +27,7 @@
   python scripts/ws_echo_server.py [--source zenoh|ws] [--host 0.0.0.0] [--port 8765]
       [--arm-id armA] [--zenoh-mode client|peer|router]
       [--zenoh-connect tcp/127.0.0.1:7447] [--zenoh-listen tcp/0.0.0.0:7447]
-      [--dual] [--upright] [--side] [--viewer gui|rviz] [--ik pin|pybullet]
+      [--dual] [--upright] [--side] [--viewer gui|rviz|none] [--ik pin|pybullet]
       [--tcp-offset X Y Z]
       [--real] [--hand --hand-remote HOST:PORT] [--gripper --gripper-remote HOST:PORT]
 """
@@ -765,8 +765,9 @@ def _build_parser():
                     default=argparse.SUPPRESS,
                     help="单臂侧装 = 单左臂（默认开启；左手柄驱动、home/映射取双臂侧装左臂，"
                          "真机走 :9001；传 --no-side 或 --upright 切单臂正装）")
-    ap.add_argument("--viewer", choices=["gui", "rviz"], default=argparse.SUPPRESS,
-                    help="显示后端：gui=pybullet 窗口（默认）/ rviz=RViz2")
+    ap.add_argument("--viewer", choices=["gui", "rviz", "none"], default=argparse.SUPPRESS,
+                    help="显示后端：gui=pybullet 窗口（默认）/ rviz=RViz2 / "
+                         "none=无窗口（DIRECT，不起 RViz2）")
     ap.add_argument("--ik", choices=["pin", "pybullet", "exact"],
                     default=argparse.SUPPRESS,
                     help="IK 后端：pybullet=calculateInverseKinematics（出厂）/ "

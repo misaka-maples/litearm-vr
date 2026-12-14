@@ -14,7 +14,7 @@ import logging
 import os
 import signal
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, IO
 
@@ -33,6 +33,9 @@ STATUS_UNKNOWN = "unknown"
 @dataclass
 class ProcessRuntime:
     spec: ProcessSpec
+    #: 实际启动用的命令行。与 spec.argv 不同只发生在**按次覆盖**时（`teleop.start`
+    #: 的 `viewer`），状态页要如实报告跑的是哪一条，而不是配置里那条。
+    argv: tuple[str, ...] | None = None
     proc: asyncio.subprocess.Process | None = None
     log_path: Path | None = None
     log_handle: IO[bytes] | None = None
@@ -100,7 +103,7 @@ class ProcessSupervisor:
             uptime_end = rt.exited_at if rt.exited_at is not None else now
             out[name] = {
                 "status": rt.status(),
-                "command": rt.spec.label(),
+                "command": " ".join(rt.argv) if rt.argv else rt.spec.label(),
                 "pid": proc.pid if proc is not None and proc.returncode is None else None,
                 "uptime_s": round(uptime_end - rt.started_at, 1) if rt.started_at else None,
                 "exit_code": rt.exit_code,
@@ -151,7 +154,10 @@ class ProcessSupervisor:
         return exits
 
     # ── 启停 ────────────────────────────────────────────────────────────────
-    async def start(self, name: str) -> dict[str, Any]:
+    async def start(
+        self, name: str, *, argv: tuple[str, ...] | None = None
+    ) -> dict[str, Any]:
+        """启动一个受管进程。`argv` 只覆盖**这一次**启动的命令行（配置不变）。"""
         spec = self._specs.get(name)
         if spec is None:
             return {
@@ -162,7 +168,8 @@ class ProcessSupervisor:
             rt = self._runtime[name]
             if rt.proc is not None and rt.proc.returncode is None:
                 return {"ok": True, "already_running": True, "pid": rt.proc.pid}
-            if not spec.argv:
+            command = tuple(argv) if argv is not None else spec.argv
+            if not command:
                 return {"ok": False, "error": f"进程 {name} 命令为空"}
 
             log_path = self._log_dir / f"{name}.log"
@@ -177,7 +184,7 @@ class ProcessSupervisor:
             env.update(spec.env)
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    *spec.argv,
+                    *command,
                     cwd=spec.cwd or None,
                     env=env,
                     stdin=asyncio.subprocess.DEVNULL,
@@ -191,6 +198,7 @@ class ProcessSupervisor:
                 return {"ok": False, "error": rt.last_error}
 
             rt.proc = proc
+            rt.argv = command
             rt.log_handle = handle
             rt.log_path = log_path
             rt.started_at = time.time()
@@ -200,7 +208,8 @@ class ProcessSupervisor:
             rt.stopping = False
             rt.stopped_by_us = False
             rt.starts += 1
-            log.info("已启动 %s (pid=%s)：%s", name, proc.pid, spec.label())
+            log.info("已启动 %s (pid=%s)：%s", name, proc.pid,
+                     replace(spec, argv=command).label())
             return {"ok": True, "pid": proc.pid, "log": str(log_path)}
 
     async def stop(self, name: str, *, timeout_s: float | None = None) -> dict[str, Any]:

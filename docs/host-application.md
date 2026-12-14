@@ -358,6 +358,11 @@ Precedence: **`overrides.json` > `config.toml` > factory defaults**.
 > The current single-arm gripper uses `[arms.A].grip = "can0@127.0.0.1:9003"`.
 > `machine.gripper` / `gripper_remote` are upstream-level switches and usually should **not** duplicate `[arms.A].grip`.
 
+> **No pybullet window when teleoperation starts from Studio.** Studio passes
+> `viewer = "none"` on each `teleop.start` (it has its own 3D preview). That only affects
+> the teleop launched for that call; `machine.viewer` still decides the display backend for
+> teleop started by other callers (for example `--ctl up`).
+
 ### 5.4 `[follow]` — how the follow service runs
 
 | Key | Type / values | Default | Apply | Editable in UI | Description |

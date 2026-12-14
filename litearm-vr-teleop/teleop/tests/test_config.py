@@ -295,6 +295,9 @@ def test_launcher_argv_accepted_by_server(launcher):
         (["--upright"], False, False),
         (["--no-side"], False, False),
         (["--dual", "--viewer", "rviz", "--ik", "exact"], True, True),
+        # 无窗口档：Studio 自己有 3D 预览时按次传它（服务端必须原样收到，别被
+        # 配置文件里的 robot.viewer=gui 覆盖）
+        (["--viewer", "none"], False, False),
         (["--dual", "--upright"], False, False),
         (["--real", "--hand", "--hand-remote", "10.0.0.5:9004",
           "--gripper", "--gripper-remote", "10.0.0.5:9003",

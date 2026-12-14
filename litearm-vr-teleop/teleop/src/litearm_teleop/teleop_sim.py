@@ -18,7 +18,7 @@ mount_joint 的 rpy——左臂 X 轴朝上、右臂 X 轴朝下（镜像背靠�
 所有 IK 后端使用同一输入映射。
 
 用法:
-  python -m litearm_teleop.teleop_sim [--dual] [--no-viewer] [--tcp-offset X Y Z]
+  python -m litearm_teleop.teleop_sim [--dual] [--viewer gui|rviz|none] [--tcp-offset X Y Z]
 """
 import argparse
 import os
@@ -1665,7 +1665,9 @@ class LiteArmTeleopSim:
                  tcp_offset=None, tuning=None, probe=None, sim_config=None,
                  upright=False):
         """viewer 选择显示后端："gui" = pybullet 自带 3D 窗口（默认，不依赖 ROS2）；
-        "rviz" = pybullet DIRECT 无窗口，显示交给 RViz2（需 ROS2 发 /joint_states）。
+        "rviz" = pybullet DIRECT 无窗口，显示交给 RViz2（需 ROS2 发 /joint_states）；
+        "none" = pybullet DIRECT 无窗口、也不起 RViz2 —— 调用方自己另有视图
+        （Studio 的 3D 预览就是这种场景）。
 
         side=True 时单臂加载 litearm_side.urdf（水平侧装，mount roll=-90°），
         仅影响 world→base 朝向，不改变单臂关节名/限位。
@@ -1692,7 +1694,9 @@ class LiteArmTeleopSim:
         # 单臂模式下 upright=True 显式选择单臂正装（覆盖 side=True）
         effective_side = bool(side) and not bool(upright)
         is_side_mount = (dual and not upright) or (not dual and effective_side)
-        if viewer == "rviz":
+        if viewer != "gui":
+            # rviz：显示交给 RViz2；none：调用方自己画（如 Studio 的 3D 预览）。
+            # 两者都只要一个 DIRECT 的逆解场景，不开 pybullet 窗口。
             self._cid = p.connect(p.DIRECT)
         else:
             # pybullet GUI 窗口：相机朝向按构型与臂伸展方向对齐
@@ -1814,7 +1818,7 @@ class LiteArmTeleopSim:
 
     def poll_keyboard(self):
         """处理 GUI 输入事件，并在启用时处理 A 键回零。"""
-        if self._viewer == "rviz":
+        if self._viewer != "gui":
             return
         now = time.monotonic()
         if now >= self._next_gui_event_step:
@@ -1970,8 +1974,9 @@ def main():
                     default=argparse.SUPPRESS,
                     help="单臂侧装 = 单左臂（默认开启；左手柄驱动、真机走 :9001；"
                          "传 --no-side 或 --upright 切单臂正装）")
-    ap.add_argument("--viewer", choices=["gui", "rviz"], default=argparse.SUPPRESS,
-                    help="显示后端：gui=pybullet 窗口（默认）/ rviz=RViz2")
+    ap.add_argument("--viewer", choices=["gui", "rviz", "none"], default=argparse.SUPPRESS,
+                    help="显示后端：gui=pybullet 窗口（默认）/ rviz=RViz2 / "
+                         "none=无窗口（DIRECT，不起 RViz2）")
     ap.add_argument("--ik", choices=["pin", "pybullet", "exact"],
                     default=argparse.SUPPRESS,
                     help="IK 后端：pybullet=calculateInverseKinematics（出厂）/ "

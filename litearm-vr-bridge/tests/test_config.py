@@ -12,6 +12,7 @@ from litearm_vr_bridge.config import (
     KIND_TELEOP,
     Config,
     parse_endpoint,
+    replace_viewer,
     repo_root,
 )
 
@@ -21,6 +22,26 @@ FOLLOW_LAUNCHER = "submodules/litearm-vr-follow/run_stm32_server.sh"
 FOLLOW_SDK_LAUNCHER = "submodules/litearm-vr-follow/run_sdk_server.sh"
 FOLLOW_SCRIPT = "submodules/litearm-vr-follow/arm_follow_server_stm32.py"
 FOLLOW_SDK_SCRIPT = "submodules/litearm-vr-follow/arm_follow_server_sdk.py"
+
+
+class ReplaceViewerTest(unittest.TestCase):
+    """`teleop.start` 的按次 viewer 只换值，不动别的参数，也不替自定义命令加参数。"""
+
+    def test_replaces_separate_token(self) -> None:
+        self.assertEqual(
+            replace_viewer(("python3", "launch.py", "--viewer", "gui", "--side"), "none"),
+            ("python3", "launch.py", "--viewer", "none", "--side"),
+        )
+
+    def test_replaces_equals_form(self) -> None:
+        self.assertEqual(
+            replace_viewer(("python3", "launch.py", "--viewer=gui"), "none"),
+            ("python3", "launch.py", "--viewer=none"),
+        )
+
+    def test_custom_command_without_the_flag_is_untouched(self) -> None:
+        argv = ("bash", "run_fake_teleop.sh")
+        self.assertEqual(replace_viewer(argv, "none"), argv)
 
 
 class ParseEndpointTest(unittest.TestCase):

@@ -22,7 +22,7 @@ from typing import Any, Callable
 from . import __version__
 from . import ports
 from . import settings
-from .config import Config, KIND_CUSTOM
+from .config import Config, KIND_CUSTOM, VIEWERS, replace_viewer
 from .events import EventLog
 from .follow import FollowClient
 from .frames import parse_frame
@@ -339,13 +339,24 @@ class Bridge:
             return _receipt_error("ShuttingDown", "桥正在退出，不接受新动作")
 
         if action == "teleop.start":
+            # 按次的显示选择：Studio 自己有 3D 预览，开始遥操时传 `viewer=none`，
+            # 只为**本次拉起**的 teleop 换掉 `--viewer` —— 不改配置、不影响别的调用方。
+            # 老版本上位机不传这个参数，行为与以前完全一样。
+            viewer = message.get("viewer")
+            if viewer is not None:
+                viewer = str(viewer)
+                if viewer not in VIEWERS:
+                    return _receipt_error(
+                        "BadRequest",
+                        f"viewer={viewer!r} 不认（只能是 {'/'.join(VIEWERS)}）",
+                    )
             self._forward_enabled = True
             # 先把进程拉起来，再让 governor 产生 start 命令 —— 顺序不能反：
             # on_teleop_start 会把 start 排进命令队列，而看门狗（旁路，50ms 一轮）会在
             # 下面还在 await 的时候就把命令抽走发出去。真机上 follow_server 要等 STM32
             # 状态帧、几秒后才 listen，那条 start 会直接打在没监听的端口上丢掉
             # （实测过：start_failed，跟随服务日志里从头到尾没有 start）。
-            started = await self._ensure_processes()
+            started = await self._ensure_processes(viewer=viewer)
             self.governor.on_teleop_start(now_mono)
             # 状态与事件先一起落地，别让中间的快照出现"已开始但没事件"
             self._flush_alarms()
@@ -792,8 +803,13 @@ class Bridge:
         self._add_event("warn", "action_failed", message)
         return _receipt_error(code, message)
 
-    async def _ensure_processes(self) -> list[str]:
-        """teleop.start 时把链路需要的进程拉起来（只在配了命令时生效）。"""
+    async def _ensure_processes(self, *, viewer: str | None = None) -> list[str]:
+        """teleop.start 时把链路需要的进程拉起来（只在配了命令时生效）。
+
+        `viewer` 只作用于**本次拉起**的 teleop：把命令行里 `--viewer` 的值换掉
+        （见 `replace_viewer`），不改配置里的那份。进程已经在跑时不重启它 ——
+        窗口是启动那一刻决定的。
+        """
         started: list[str] = []
         # 先跟随服务，再状态汇总，最后 teleop：teleop 首次按 grip 会 movej 回 q_home
         # 再跟随真机，而它的真机客户端一启动就去连 9001 —— 所以要等 9001 真的在听了
@@ -802,7 +818,12 @@ class Bridge:
         for name in ("follow_server", "status_aggregator", "teleop"):
             if not self.supervisor.configured(name) or self.supervisor.running(name):
                 continue
-            reply = await self._start_process(name)
+            argv = None
+            if name == "teleop" and viewer is not None:
+                spec = self.cfg.processes.get(name)
+                if spec is not None:
+                    argv = replace_viewer(spec.argv, viewer)
+            reply = await self._start_process(name, argv=argv)
             if not reply.get("ok"):
                 continue
             started.append(name)
@@ -852,7 +873,9 @@ class Bridge:
                     host, port, timeout_s)
         return False
 
-    async def _start_process(self, name: str) -> dict[str, Any]:
+    async def _start_process(
+        self, name: str, *, argv: tuple[str, ...] | None = None
+    ) -> dict[str, Any]:
         spec = self.cfg.processes.get(name)
         if spec is not None and "--real" in spec.argv:
             self._add_event(
@@ -861,7 +884,7 @@ class Bridge:
                 "请确认机械臂已上电、工作区无人、急停在手",
                 {"process": name},
             )
-        reply = await self.supervisor.start(name)
+        reply = await self.supervisor.start(name, argv=argv)
         ok = bool(reply.get("ok"))
         self._add_event(
             "info" if ok else "danger",

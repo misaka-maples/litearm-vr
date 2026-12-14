@@ -58,6 +58,14 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.sup.refresh()
         self.assertEqual(self.exits, [])  # 主动停止由 stop() 自己收割，不算"意外退出"
 
+    async def test_start_uses_per_call_argv(self) -> None:
+        """`teleop.start` 的按次覆盖：跑的是这一条，状态页也如实报这一条。"""
+        reply = await self.sup.start("sleeper", argv=SLEEPER.argv + ("--viewer", "none"))
+        self.assertTrue(reply["ok"])
+        self.assertTrue(self.sup.running("sleeper"))
+        self.assertIn("--viewer none", self.sup.details()["sleeper"]["command"])
+        self.assertNotIn("--viewer", SLEEPER.label())
+
     async def test_second_stop_is_noop(self) -> None:
         await self.sup.start("sleeper")
         await self.sup.stop("sleeper")

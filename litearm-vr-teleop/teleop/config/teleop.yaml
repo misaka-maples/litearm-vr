@@ -83,6 +83,7 @@ robot:
   #   dual=true  + upright=false → 双臂侧装立柱
   upright: false
   viewer: gui            # gui = pybullet 3D 窗口（不依赖 ROS2） | rviz = RViz2（需 ROS2 humble）
+                         # none = 无窗口：pybullet 走 DIRECT、也不起 RViz2（调用方自己显示时才用）
   # 数据探针：把每帧各阶段的量写成 JSONL（诊断关节跳变/死区/奇异用，见 scripts/probe.py）。
   # 正常遥操**别开** —— 它写盘且会在热路径上算雅可比。留 ~ 关闭。
   probe: ~

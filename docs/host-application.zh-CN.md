@@ -353,6 +353,10 @@ systemctl --user restart litearm-vr-bridge
 > 当前单臂夹爪使用 `[arms.A].grip = "can0@127.0.0.1:9003"`。
 > `machine.gripper` / `gripper_remote` 是上游级开关，通常**不要**和 `[arms.A].grip` 重复配。
 
+> **Studio 发起遥操时不弹 pybullet 窗口。** Studio 在 `teleop.start` 里按次传
+> `viewer = "none"`（它自己有 3D 预览），这只影响**本次拉起**的 teleop；`machine.viewer`
+> 仍决定其他调用方（例如 `--ctl up`）拉起的 teleop 用哪个显示后端。
+
 ### 5.4 `[follow]` —— 跟随服务怎么跑
 
 | 键 | 类型 / 取值 | 默认 | 生效 | 页面可改 | 说明 |

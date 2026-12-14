@@ -234,6 +234,7 @@ reachable joint step => equivalent to disabling). Note three prerequisites:
 |---|---|---|---|
 | **pybullet GUI** (default) | `--viewer gui` | Python environment only | Own 3D window; drag to rotate, scroll to zoom |
 | RViz2 | `--viewer rviz` | + ROS2 Humble | Shows RobotModel + TF and can overlay more visualisations |
+| Headless | `--viewer none` | Python environment only | pybullet runs in DIRECT mode; no pybullet window and no RViz2 |
 
 ### Real arm / dexterous hand / gripper
 
@@ -270,7 +271,7 @@ it; it finds the metavr-arm environment itself. The complete table is in
 | `--dual` | off | Dual arm (default single-arm upright); with `--upright` dual-arm upright, otherwise dual-arm side-mount column |
 | `--upright` | off | With `--dual`: dual-arm upright (two independent vertical arms, no column); only meaningful with `--dual` |
 | `--side` | off | Single-arm side mount = single left arm (left controller, real arm on `:9001`; when combined with `--dual`, dual-arm wins) |
-| `--viewer` | `gui` | `gui` = pybullet window, `rviz` = RViz2 (needs ROS2) |
+| `--viewer` | `gui` | `gui` = pybullet window, `rviz` = RViz2 (needs ROS2), `none` = headless (DIRECT, no RViz2) |
 | `--ik` | `pybullet` | `pybullet` (factory, = metavr's `IK_BACKEND`) / `pin` / `exact` |
 | `--tcp-offset X Y Z` | `0 0 0` | Tool offset in metres in the tool frame along the tool +z axis: offset of the controlled tool point from the tip link. **Factory `0 0 0` = control the flange directly**; with a gripper or dexterous hand set e.g. `0 0 0.18` to reach the grasp point |
 | `--deadband-scale` | `1.0` | Rest deadband threshold multiplier; `0` = off (**lets tracking noise through**). The factory value at 60 Hz equals 1.8 cm/s / 0.18 rad/s |

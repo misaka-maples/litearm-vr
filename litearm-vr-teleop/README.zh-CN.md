@@ -192,6 +192,7 @@ cp teleop/config/teleop.yaml teleop/config/my_arm.yaml
 |---|---|---|---|
 | **pybullet GUI**（默认） | `--viewer gui` | 仅 Python 环境 | 自带 3D 窗口，鼠标拖拽旋转/滚轮缩放 |
 | RViz2 | `--viewer rviz` | + ROS2 humble | 显示 RobotModel + TF，可叠加更多可视化 |
+| 无窗口 | `--viewer none` | 仅 Python 环境 | pybullet 走 DIRECT；既不开 pybullet 窗口也不起 RViz2 |
 
 ### 真机 / 灵巧手 / 夹爪
 
@@ -226,7 +227,7 @@ cp teleop/config/teleop.yaml teleop/config/my_arm.yaml
 | `--dual` | 关 | 双臂（默认单臂正装）；配 `--upright` 为双臂正装，否则双臂侧装立柱 |
 | `--upright` | 关 | 与 `--dual` 同用：双臂正装（两只独立竖直臂、无立柱）；仅 `--dual` 时生效 |
 | `--side` | 关 | 单臂侧装 = 单左臂（左手柄驱动、真机走 `:9001`；与 `--dual` 同给时按双臂） |
-| `--viewer` | `gui` | `gui`=pybullet 窗口，`rviz`=RViz2（需 ROS2） |
+| `--viewer` | `gui` | `gui`=pybullet 窗口，`rviz`=RViz2（需 ROS2），`none`=无窗口（DIRECT，不起 RViz2） |
 | `--ik` | `pybullet` | `pybullet`（出厂，= metavr 的 `IK_BACKEND`）/ `pin` / `exact` |
 | `--tcp-offset X Y Z` | `0 0 0` | 末端偏移量（米，本体系，沿工具轴 +z）：控制的工具点相对 tip link 的偏移。**出厂 `0 0 0` = 直接控法兰**；装夹爪/灵巧手时设为如 `0 0 0.18` 延伸到抓取点 |
 | `--deadband-scale` | `1.0` | 静止死区阈值乘数；`0`=关掉（**会放行追踪噪声**）。出厂值在 60Hz 下等于 1.8cm/s / 0.18rad/s |

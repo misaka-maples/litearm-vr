@@ -118,6 +118,13 @@ python3 "{child}" "{port}" "{pidfile}" &
 wait $!
 """
 
+# 把收到的参数写进文件后挂着：用来断言 `teleop.start` 的 viewer 覆盖真的落到了命令行。
+ARGV_RECORDER = """
+import pathlib, sys, time
+pathlib.Path(sys.argv[1]).write_text("\\n".join(sys.argv[2:]), encoding="utf-8")
+time.sleep(60)
+"""
+
 
 def _child_alive(pid: int, marker: str) -> bool:
     """pid 还在、而且确实是那个子进程（照 cmdline 认，防 pid 复用）。"""
@@ -273,6 +280,41 @@ class TeleopWrapperLifecycleTest(unittest.IsolatedAsyncioTestCase):
             result = await self._ctl("up", bridge)
             self.assertEqual(result.code, 0, "\n".join(result.lines))
             self.assertEqual(bridge.snapshot()["processes"]["teleop"], "running")
+
+
+    async def test_teleop_start_viewer_override_reaches_the_command_line(self) -> None:
+        """Studio 的 `viewer=none` 只对本次拉起生效，配置里那份 gui 不被改。"""
+        out = self.dir / "teleop_argv.txt"
+        spec = ProcessSpec(
+            name="teleop",
+            argv=(sys.executable, "-c", ARGV_RECORDER, str(out),
+                  "--viewer", "gui"),
+        )
+        async with running_bridge(teleop_port=free_port(),
+                                  processes={"teleop": spec}) as (bridge, _follow):
+            reply = await bridge.handle_action(
+                {"action": "teleop.start", "viewer": "none"}
+            )
+            self.assertTrue(reply.get("ok"), reply)
+            self.assertTrue(await self._wait(out.exists), "假 teleop 没把 argv 写出来")
+            argv = out.read_text(encoding="utf-8").split("\n")
+            self.assertEqual(argv[argv.index("--viewer") + 1], "none")
+            # 按次覆盖不写回配置：下一次不带 viewer 的调用方仍按 gui 起
+            configured = bridge.cfg.processes["teleop"].argv
+            self.assertEqual(configured[configured.index("--viewer") + 1], "gui")
+
+    async def test_teleop_start_rejects_unknown_viewer_without_starting_anything(
+        self,
+    ) -> None:
+        port = free_port()
+        async with running_bridge(teleop_port=port, processes={"teleop": self.spec(port)}) \
+                as (bridge, _follow):
+            reply = await bridge.handle_action(
+                {"action": "teleop.start", "viewer": "bogus"}
+            )
+            self.assertFalse(reply.get("ok"))
+            self.assertEqual(reply.get("code"), "BadRequest")
+            self.assertFalse(bridge.supervisor.running("teleop"))
 
 
 class CtlTest(unittest.IsolatedAsyncioTestCase):

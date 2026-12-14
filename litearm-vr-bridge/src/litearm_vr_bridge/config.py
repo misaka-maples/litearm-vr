@@ -41,6 +41,8 @@ __all__ = [
     "parse_endpoint",
     "format_endpoint",
     "LEGACY_ENV_PREFIX",
+    "VIEWERS",
+    "replace_viewer",
 ]
 
 # ── 环境变量的旧名字（metavr → teleop 改名留下的） ──────────────────────────
@@ -796,6 +798,29 @@ def _arm_host(env: dict[str, str], follow_endpoint: str) -> str:
 def _viewer(env: dict[str, str]) -> str:
     viewer = _str(env, "TELEOP_VIEWER", "gui")
     return viewer if viewer in ("gui", "rviz") else "gui"
+
+
+#: `teleop.start` 按次覆盖 `--viewer` 的允许值。`none` = 无窗口（pybullet DIRECT，
+#: 也不起 RViz2）—— 调用方自己已有视图时才用（Studio 的 3D 预览就是）。部署配置
+#: `TELEOP_VIEWER` 仍只认 gui/rviz：无头是**这次会话**的选择，不是这台机器的事实。
+VIEWERS = ("gui", "rviz", "none")
+
+
+def replace_viewer(argv: tuple[str, ...], viewer: str) -> tuple[str, ...]:
+    """返回把 `--viewer` 的值换掉的 argv；没有这个参数就原样返回。
+
+    只换值、不追加：自定义 `TELEOP_CMD` 认不认 `--viewer` 是操作员的事，替它加一个
+    不认识的参数只会把"进程起不来"变成更难查的错。
+    """
+    args = list(argv)
+    for index, token in enumerate(args):
+        if token == "--viewer" and index + 1 < len(args):
+            args[index + 1] = viewer
+            break
+        if token.startswith("--viewer="):
+            args[index] = f"--viewer={viewer}"
+            break
+    return tuple(args)
 
 
 def _split_cmd(value: str | None) -> list[str] | None:

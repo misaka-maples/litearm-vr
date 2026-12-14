@@ -11,7 +11,8 @@
 它做五件事，然后前台跑 `scripts/ws_echo_server.py`：
   1. 解析配置与 metavr-arm 解释器
   2. 备环境：source ROS2 humble（有就 source）
-  3. 起显示后端（`--viewer rviz` 时：robot_state_publisher + rviz2）
+  3. 起显示后端（`--viewer rviz` 时：robot_state_publisher + rviz2；
+     `--viewer none` 时什么都不起，只跑 DIRECT 模式的逆解）
   4. 清残留进程、查端口
   5. 打印操作提示，前台启动服务；退出时收拾干净（含临时 URDF/YAML）
 
@@ -369,8 +370,9 @@ def parse_args(argv=None):
     shape.add_argument("--side", action=argparse.BooleanOptionalAction,
                        help="单臂侧装 = 单左臂（默认开启；左手柄驱动、home/映射取双臂侧装左臂，"
                             "真机走 :9001；传 --no-side 或 --upright 切单臂正装；--dual 时忽略）")
-    shape.add_argument("--viewer", choices=["gui", "rviz"],
-                       help="gui=pybullet 窗口 / rviz=RViz2（需 ROS2）")
+    shape.add_argument("--viewer", choices=["gui", "rviz", "none"],
+                       help="gui=pybullet 窗口 / rviz=RViz2（需 ROS2）/ "
+                            "none=无窗口（DIRECT，也不起 RViz2）")
     shape.add_argument("--probe", metavar="JSONL",
                        help="数据探针：把每帧各阶段的量写成 JSONL（诊断关节跳变用，"
                             "见 scripts/probe.py；正常遥操别开）")
@@ -634,9 +636,10 @@ def main(argv=None):
         _log("  IK: %s" % {"pin": "pinocchio + pink 微分 IK（抗奇异/防关节跳变）",
                            "pybullet": "pybullet calculateInverseKinematics（回退）",
                            "exact": "精确任务速度（无阻尼，增益恒为 1 或 0）"}[args.ik])
-        _log("  显示: %s" % ("RViz2（RobotModel + TF，/joint_states）"
-                            if args.viewer == "rviz"
-                            else "pybullet GUI 窗口（鼠标拖拽旋转/滚轮缩放）"))
+        _log("  显示: %s" % {"rviz": "RViz2（RobotModel + TF，/joint_states）",
+                            "none": "无窗口（DIRECT；由调用方自己显示）",
+                            }.get(args.viewer,
+                                  "pybullet GUI 窗口（鼠标拖拽旋转/滚轮缩放）"))
         if args.tcp_offset is not None:
             _log("  末端偏移: %s m（本体系：控制该工具点而非法兰）"
                  % " ".join(str(v) for v in args.tcp_offset))

@@ -85,6 +85,21 @@ class AnchoredTrackingTests(unittest.TestCase):
             sim.poll_keyboard()
         step.assert_not_called()
 
+    def test_none_viewer_connects_direct_without_any_gui(self):
+        """`none` = 调用方自己显示：pybullet 只开 DIRECT，不碰 GUI 的同步 IPC。"""
+        connect = p.connect
+        with (
+            patch.object(p, "connect", side_effect=lambda mode: connect(p.DIRECT)) as conn,
+            patch.object(p, "configureDebugVisualizer", wraps=p.configureDebugVisualizer) as gui,
+        ):
+            sim = LiteArmTeleopSim(viewer="none", side=True)
+        self.sims.append(sim)
+        conn.assert_called_once_with(p.DIRECT)
+        gui.assert_not_called()
+        with patch.object(p, "stepSimulation") as step:
+            sim.poll_keyboard()
+        step.assert_not_called()
+
     def test_pin_backend_tracks_persistent_pose(self):
         try:
             import pink
