@@ -27,8 +27,19 @@ Applies to: the on-machine VR teleoperation environment. The current machine is 
 Delivery is one directory: the **bundle deb** (the bridge and the CAN driver `litearm-can-dkms` in one package), plus the **host application** `litearm-studio` deb. See the [Releases](https://github.com/nexform-tech/litearm-vr/releases) page.
 
 ```bash
-sudo apt install ./litearm-vr-bundle_0.2.2_amd64.deb
+# Use the latest release from the Releases page; this guide is verified with 0.3.6.
+version=0.3.6
+sudo apt install "./litearm-vr-bundle_${version}_amd64.deb"
 ```
+
+> **Install the latest bundle.** The bundle carries the frozen teleop, so an older
+> bundle ships older teleop code. 0.2.2 predates the PyBullet preview memory bound,
+> the A-button homing fix, and the wrist-limit behavior, all of which are in **0.3.6
+> or newer** ([litearm-vr-studio#13](https://github.com/nexform-tech/litearm-vr-studio/issues/13)).
+> Check the installed version with
+> `dpkg-query -W -f='${Version}\n' litearm-vr-bundle`;
+> `/opt/litearm/litearm-vr-bridge/build-info.json` records `built_at` and the
+> component commits.
 
 - The bundle is built from the **litearm-vr main repository** (bridge + teleop + follow) and ships a **frozen teleop**: it carries its own Python and dependencies, so the target machine does not need conda or the `metavr-arm` environment.
 - Needs network access for `dkms` and matching kernel headers (`linux-headers-$(uname -r)`). **No git, no source checkout required.**
@@ -36,7 +47,7 @@ sudo apt install ./litearm-vr-bundle_0.2.2_amd64.deb
 - `postinst` configures the DKMS module and installs the bridge as a **user-level** systemd service for the user who ran the install, then starts it.
   When it cannot tell which user that is (nobody logged in, no terminal `sudo`) it does not guess — it prints the one command to run as yourself:
   `/opt/litearm/litearm-vr-bridge/scripts/install.sh --user`.
-- Upgrade: the same command; the bridge restarts itself and an existing `config.toml` is **not** overwritten.
+- Upgrade: install the latest bundle and host application; the bridge restarts itself and an existing `config.toml` is **not** overwritten.
 
 The host application (the UI) is a separate package — install it from [the litearm-studio releases](https://github.com/nexform-tech/litearm-studio/releases):
 

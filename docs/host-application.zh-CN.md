@@ -27,8 +27,16 @@
 安装：**一体化 bundle deb**（桥 + CAN 驱动 `litearm-can-dkms`），外加**VR专用上位机** `litearm-studio` 的 deb。发布页见 [Releases](https://github.com/nexform-tech/litearm-vr/releases)。
 
 ```bash
-sudo apt install ./litearm-vr-bundle_0.2.2_amd64.deb
+# 用 Releases 页上的最新版本；本文以 0.3.6 验证。
+version=0.3.6
+sudo apt install "./litearm-vr-bundle_${version}_amd64.deb"
 ```
+
+> **装最新版 bundle。** bundle 里带的是冻结版 teleop，旧 bundle 就是旧 teleop：
+> 0.2.2 还没有 PyBullet 预览内存上界、A 键回零和腕部限位这几项修复，它们从
+> **0.3.6 起**可用（见 [litearm-vr-studio#13](https://github.com/nexform-tech/litearm-vr-studio/issues/13)）。
+> 用 `dpkg-query -W -f='${Version}\n' litearm-vr-bundle` 查已装版本；
+> `/opt/litearm/litearm-vr-bridge/build-info.json` 记录了 `built_at` 与各组件 commit。
 
 - bundle 由 **litearm-vr 主仓**构建（bridge + teleop + follow），并内置**冻结版 teleop**：自带 Python 与依赖，目标机不需要 conda 或 `metavr-arm` 环境。
 - 需要联网装 `dkms` 与匹配的内核头文件（`linux-headers-$(uname -r)`）。**不需要 git，不需要拉代码。**
@@ -36,7 +44,7 @@ sudo apt install ./litearm-vr-bundle_0.2.2_amd64.deb
 - `postinst` 会配置 DKMS 模块，并把桥装成**装它的那个用户**的用户级 systemd 服务、随即启动。
   认不出该装给谁（没人登录、也没在终端里 sudo）时它不猜，只打印那条命令：
   用你自己的账号跑一次 `/opt/litearm/litearm-vr-bridge/scripts/install.sh --user`。
-- 升级：同样一条命令，桥会自动重启；**已有的 `config.toml` 不会被覆盖**。
+- 升级：装最新版 bundle 与上位机；桥会自动重启；**已有的 `config.toml` 不会被覆盖**。
 
 上位机（界面）是单独的包，按 [litearm-studio 的发布页](https://github.com/nexform-tech/litearm-studio/releases) 装：
 
