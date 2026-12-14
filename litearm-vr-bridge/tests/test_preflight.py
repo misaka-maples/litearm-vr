@@ -65,8 +65,8 @@ FOLLOW_STM32_LAUNCHER_SRC = """
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-LITEARM_TOOLS="${LITEARM_TOOLS:-$(dirname "$PWD")/litearm-stm32/tools}"
-export PYTHONPATH="$LITEARM_TOOLS${PYTHONPATH:+:$PYTHONPATH}"
+LITEARM_PY_SRC="${LITEARM_PY_SRC:-$HOME/github/litearm/litearm-python/src}"
+export PYTHONPATH="$LITEARM_PY_SRC${PYTHONPATH:+:$PYTHONPATH}"
 exec python3 arm_follow_server_stm32.py "$@"
 """
 
@@ -141,8 +141,8 @@ class PreflightTest(unittest.TestCase):
         (self.root / TELEOP_SCRIPTS).mkdir(parents=True)
         (self.root / Path(TELEOP_LAUNCHER).parent).mkdir(parents=True)
         (self.root / FOLLOW_DIR).mkdir(parents=True)
-        (self.root / "tools").mkdir()
-        (self.root / "tools" / "arm_console.py").write_text("", encoding="utf-8")
+        self.sdk = self.root / "sdk" / "litearm-python" / "src"
+        (self.sdk / "litearm").mkdir(parents=True)
         self.device = self.root / "ttyACM0"
         self.device.write_text("", encoding="utf-8")
         self.probes = probes()
@@ -181,7 +181,7 @@ class PreflightTest(unittest.TestCase):
             "TELEOP_SERVER_PY": "/usr/bin/python3",
             "FOLLOW_SERVER_MODE": "stm32",
             "FOLLOW_SERVER_SERIAL": str(self.device),
-            "LITEARM_TOOLS": str(self.root / "tools"),
+            "LITEARM_PY_SRC": str(self.sdk),
         }
         env.update(over)
         return env
@@ -394,19 +394,37 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(check.status, FAIL)
         self.assertIn("can-does-not-exist", check.detail)
 
-    def test_follow_tools_uses_upstream_search_order(self) -> None:
-        """没设 LITEARM_TOOLS 时，按上游顺序退到"follow 仓库同级"。"""
-        sibling = self.root / "submodules" / "litearm-stm32" / "tools"
-        sibling.mkdir(parents=True)
-        (sibling / "arm_console.py").write_text("", encoding="utf-8")
-        check = find(self.run_checks(LITEARM_TOOLS=""), "follow_tools")
+    def test_follow_tools_finds_sdk_in_py_src(self) -> None:
+        """按上游 run_stm32_server.sh 的顺序，LITEARM_PY_SRC 下有 litearm/ 就够。"""
+        check = find(self.run_checks(), "follow_tools")
         self.assertEqual(check.status, OK)
-        self.assertIn("litearm-stm32", check.detail)
+        self.assertIn(str(self.sdk), check.detail)
+
+    def test_follow_tools_falls_back_to_installed_sdk(self) -> None:
+        """源码目录对不上时，退回“python3 已 pip 安装 litearm”那条路。"""
+        with mock.patch(
+            "litearm_vr_bridge.preflight._DEFAULT_LITEARM_PY_SRC",
+            str(self.root / "no-default"),
+        ):
+            check = find(
+                self.run_checks(LITEARM_PY_SRC=str(self.root / "nope")), "follow_tools"
+            )
+        self.assertEqual(check.status, OK)
+        self.assertIn("python3", check.detail)
 
     def test_follow_tools_missing_fails(self) -> None:
-        check = find(self.run_checks(LITEARM_TOOLS=str(self.root / "nope")), "follow_tools")
+        self.probes = probes(
+            import_probe=lambda exe, modules, timeout: (False, "ModuleNotFoundError")
+        )
+        with mock.patch(
+            "litearm_vr_bridge.preflight._DEFAULT_LITEARM_PY_SRC",
+            str(self.root / "no-default"),
+        ):
+            check = find(
+                self.run_checks(LITEARM_PY_SRC=str(self.root / "nope")), "follow_tools"
+            )
         self.assertEqual(check.status, FAIL)
-        self.assertIn("LITEARM_TOOLS", check.hint or "")
+        self.assertIn("LITEARM_PY_SRC", check.hint or "")
 
     def test_follow_tools_not_needed_for_sdk(self) -> None:
         self.write_repo(follow=FOLLOW_SDK_SRC, sdk=True)

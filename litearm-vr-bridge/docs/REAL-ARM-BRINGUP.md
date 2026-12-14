@@ -73,7 +73,7 @@ The upstream scripts resolve their own environment; the bridge only passes it
 down. On this machine export:
 
 ```bash
-export LITEARM_TOOLS=<tools directory of the litearm-stm32 repository>   # where arm_console.py lives
+export LITEARM_PY_SRC=<src directory of the litearm-python repository>   # where the litearm SDK lives
 export TELEOP_SERVER_PY=<envs/metavr-arm/bin/python>            # needed only when conda is not found
 ```
 
@@ -102,7 +102,7 @@ Expected items (explain them, do not necessarily clear them):
 | Item | When it is FAIL/WARN | What to do |
 | --- | --- | --- |
 | `hardware` | Serial port not plugged in / not passed through | Plug in USB; on WSL `usbipd attach --wsl --busid <busid>` |
-| `follow_tools` | `arm_console.py` not found | `export LITEARM_TOOLS=...` (see 1.2) |
+| `follow_tools` | `litearm` SDK not found | `export LITEARM_PY_SRC=...` (see 1.2) |
 | `teleop_python` | No conda environment | `export TELEOP_SERVER_PY=...`, or run the upstream `environments/setup.sh` |
 | `display` | System service has no DISPLAY | Use `install.sh --user`, or `TELEOP_VIEWER=rviz` |
 | `submodules` | Not initialised / modified in place | `git submodule update --init`; make upstream changes in their own repositories |

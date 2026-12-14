@@ -77,7 +77,7 @@ sudo ./scripts/install.sh     # 一次性：建 venv、装 systemd、生成 /etc
 ```
 
 把现场那些"起来了但不知道为什么不动"的问题提前问清楚：端口被占、submodule 没 init、
-上游被就地改过、串口/CAN 不在、conda 里缺 pybullet、`arm_console.py` 找不到、
+上游被就地改过、串口/CAN 不在、conda 里缺 pybullet、`litearm` SDK 找不到、
 没有 DISPLAY 所以 pybullet 窗口起不来……
 
 还有**两种对拍**：命令行还是本服务拼的（follow，参数透传到上游脚本），就拿将要传的参数
@@ -113,8 +113,8 @@ git submodule update --init          # 已经 clone 过、但没带 --recursive 
 路径从仓库布局推出来（`config.py` 的 `repo_root()`），默认不用配；上游确实放在 submodule
 之外时才用 `TELEOP_REPO` / `FOLLOW_REPO` 指到各仓根。
 上游**怎么起**也交给上游自己的启动脚本（teleop 的 `launch/run_teleop_webxr.py`、follow 的
-`run_stm32_server.sh`）—— conda 环境、`arm_console`、ROS2、灵巧手 SDK 的路径由它们自己解析，
-本服务不复制一份。要覆盖这些，就 export 它们认的变量（`TELEOP_SERVER_PY` / `LITEARM_TOOLS` 等），
+`run_stm32_server.sh`）—— conda 环境、`litearm` SDK、ROS2、灵巧手 SDK 的路径由它们自己解析，
+本服务不复制一份。要覆盖这些，就 export 它们认的变量（`TELEOP_SERVER_PY` / `LITEARM_PY_SRC` 等），
 子进程原样继承。
 
 升级上游 = 显式地挪 pin：

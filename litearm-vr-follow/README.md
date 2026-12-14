@@ -35,7 +35,7 @@ TCP, merges the measurements into a `FollowStatus`, and publishes it on Zenoh
 | --- | --- | --- |
 | To the arm | Serial `/dev/ttyACM0` | socketcan `can0` |
 | Where the control law runs | In the STM32 firmware | On the host (`pylitearm`) |
-| Extra dependency | `arm_console.py` (see below) | `pylitearm` |
+| Extra dependency | the `litearm` SDK (see below) | `pylitearm` |
 | Start | `./run_stm32_server.sh` | `./run_sdk_server.sh` |
 | Hardware-free self-test | `./run_stm32_comm_test.sh` | `--dry-run` |
 
@@ -315,27 +315,25 @@ target** (high rate, non-blocking), while **`movej` is a one-shot trajectory**
 Consumers must **accept both**: fall back to `flags` when `fault` is absent.
 Their semantics match — both are empty when healthy and non-empty on a fault.
 
-## Dependency: `arm_console.py`
+## Dependency: `litearm` SDK
 
-The stm32 version imports `from arm_console import (LiteArm, CMD_...)`. That file
-is **not in this repository**; it comes from the `tools/` directory of the
-[`litearm-stm32`](https://gitee.com/yudao_hz_1/litearm-stm32) repository (the
-STM32 0xA5 protocol wrapper plus the `LiteArm` serial class).
+The stm32 version imports `from litearm import Arm` (the STM32 0xA5 protocol
+wrapper lives in the [`litearm-python`](https://github.com/nexform-tech/litearm-python)
+SDK; the old `arm_console.py` from `litearm-stm32/tools` is no longer used).
 
-Imports are resolved **first in the script's own directory, then through
-`PYTHONPATH`**, so either placement works:
+`run_stm32_server.sh` / `run_stm32_comm_test.sh` resolve it in this order:
+
+1. `LITEARM_PY_SRC` — a `litearm-python/src` checkout; defaults to
+   `~/github/litearm/litearm-python/src`.
+2. An already pip-installed `litearm` (`python3` can import it).
 
 ```bash
-# Option 1: PYTHONPATH (what run_stm32_server.sh does)
-export PYTHONPATH=/path/to/litearm-stm32/tools:$PYTHONPATH
+# Option 1: point at a source checkout
+export LITEARM_PY_SRC=/path/to/litearm-python/src
 
-# Option 2: copy arm_console.py next to this directory
+# Option 2: install the SDK once
+python3 -m pip install -e /path/to/litearm-python
 ```
-
-> `run_stm32_server.sh` / `run_stm32_comm_test.sh` look for the `tools`
-> directory in this order: `$LITEARM_TOOLS` -> a sibling `litearm-stm32/tools`
-> -> `~/sl/litearm-stm32/tools`. When none matches, the script exits with an
-> error; point `LITEARM_TOOLS` at it.
 
 The sdk version depends on `pylitearm` (over `can0`). `run_sdk_server.sh`
 contains path handling for cmeel `pin 4.1.0`; the comment explains why: to
@@ -359,7 +357,7 @@ bypass the old pinocchio shipped with ROS Humble and built against numpy 1.x.
 (joint follow, **default**) / `js` / `j` / `mit`.
 
 Note: **the serial port is exclusive**. Do not run `cat /dev/ttyACM0` or leave
-`arm_console` holding the port while the service runs.
+another serial tool holding the port while the service runs.
 
 ## Safety pitfalls (learned the hard way, do not undo)
 

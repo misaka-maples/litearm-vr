@@ -4,7 +4,8 @@ English | [简体中文](README.zh-CN.md)
 
 `packaging/build-bundle.sh` builds the single `.deb` that customers install.
 It contains the bridge, the frozen teleop, the follow services, the pinned
-Python SDKs, the offline wheelhouse, and the vendored CAN DKMS driver.
+Python SDKs and the offline wheelhouse. It **no longer ships a CAN kernel
+driver**.
 
 The host application (`litearm-vr-studio`) is a separate repository and is not
 part of this bundle.
@@ -42,11 +43,11 @@ The `.deb` is the supported Ubuntu/Debian install. The `.tar.gz` carries the
 same payload without the Debian control scripts; extract it at `/` and run
 `/usr/lib/litearm-vr-bundle/portable-install.sh`. It targets glibc 2.35+ Linux
 distributions that do not use apt and is experimental; the target still needs
-`python3`, `python3-venv`, `dkms`, `build-essential`, and matching kernel
-headers.
+`python3` and `python3-venv`. The CAN adapter driver and interface are the
+target machine's responsibility.
 
-`MANIFEST.json` records the source commit, the SDK pins, the DKMS commit, the
-artifact hashes, and the component list. The generated release notes contain
+`MANIFEST.json` records the source commit, the SDK pins, the artifact hashes,
+and the component list. The generated release notes contain
 the install commands; the release workflow attaches this output directory to
 the GitHub release.
 
@@ -57,9 +58,7 @@ the GitHub release.
 2. Fetches the offline wheelhouse pinned in `build-bundle.sh`.
 3. Builds `packaging/work/frozen-src/dist/teleop-frozen/` with
    `build-frozen-teleop.sh` when it is not already present.
-4. Builds the vendored DKMS package from
-   `third_party/litearm-can-dkms/`.
-5. Assembles the bundle, applies the install/runtime patches for the frozen
+4. Assembles the bundle, applies the install/runtime patches for the frozen
    teleop, and writes the `.deb`, the portable `.tar.gz`, their `.sha256`
    sidecars, and `MANIFEST.json`.
 
@@ -69,8 +68,6 @@ the GitHub release.
 | --- | --- |
 | `LITEARM_BUILD_CLEAN=1` | Remove `packaging/work/` before building |
 | `LITEARM_FROZEN_DIR=<dir>` | Reuse an existing `teleop-frozen` directory |
-| `LITEARM_CAN_REPO=<dir>` | Use another `litearm-can-dkms` source tree |
-| `LITEARM_CAN_DEB=<file>` | Use a prebuilt `litearm-can-dkms` `.deb` |
 | `LITEARM_WHEELS_DIR=<dir>` | Use a pre-populated wheelhouse |
 | `LITEARM_SKIP_FROZEN_BUILD=1` | Fail instead of building the frozen teleop |
 
@@ -82,7 +79,6 @@ the GitHub release.
   When that workflow creates a new tag, the `package` job builds the bundle and
   attaches the four output files to the GitHub release.
 
-The DKMS source is vendored under `third_party/litearm-can-dkms/` and is
-GPL-2.0-only. The rest of the repository is Apache-2.0. See
-`THIRD_PARTY_NOTICES.md` and the bundle's `/usr/share/doc/litearm-vr-bundle/`
-directory for the license texts.
+The repository is Apache-2.0. See `THIRD_PARTY_NOTICES.md` and the bundle's
+`/usr/share/doc/litearm-vr-bundle/` directory for the third-party license
+texts.

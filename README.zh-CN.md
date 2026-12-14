@@ -71,7 +71,6 @@ litearm-vr/
 │   ├── gripper_server.py / hand_server.py
 │   ├── status_aggregator.py / status_listen.py
 │   └── follow.yaml                        # 各服务默认值（端口、接口、增益）
-├── third_party/litearm-can-dkms/          # vendored CAN 驱动，GPL-2.0-only（仅发行包）
 ├── packaging/                             # bundle 与冻结 teleop 构建脚本
 ├── scripts/                               # 本地与 CI 检查
 └── docs/                                  # 文档索引

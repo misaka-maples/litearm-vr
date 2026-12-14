@@ -43,7 +43,7 @@
 
 发布包在干净的 Ubuntu 22.04.5 虚拟机中构建并安装：
 
-- 产物：`litearm-vr-bundle_0.2.2_amd64.deb`（110 MB）、`.tar.gz`（151 MB）、SHA-256 文件，以及含源码 commit、SDK pin、DKMS commit 的 `MANIFEST.json`。
+- 产物：`litearm-vr-bundle_0.2.2_amd64.deb`（110 MB）、`.tar.gz`（151 MB）、SHA-256 文件，以及含源码 commit、SDK pin 的 `MANIFEST.json`。
 - `dpkg -i` 成功；bridge 以系统级服务安装（`User=ubuntu`），active 且 enabled。
 - 对主进程 `kill -9` 后，`Restart=always` 在 5 秒内恢复。
 - 升级模拟：从 venv 中删除依赖后重装发布包，依赖从 wheelhouse 恢复，`/etc/litearm-vr-bridge.env` 保持不变。
@@ -53,7 +53,6 @@
 | 缺口 | 状态 | 证据 |
 | --- | --- | --- |
 | 夹爪分片抖动、`open()` 回弹 | 代码已重写为 200 Hz 控制环；待接夹爪做硬件验证 | Issue #11 |
-| DKMS `gs_usb` 模块加载 | 可构建并安装；测试 VM 内核缺 `can-dev`，`modprobe` 失败。模块加载属现场项——见（已关闭的）issue 关闭评论 | Issue #12（已关闭） |
 | 快速运动下的跟随滞后 | follow slew 限速的预期行为，可通过 `max_speed` / `max_accel` 调整 | Issue #10（已关闭） |
 | `litearm-server`（7449）共存 | 设计待实测项 | `litearm-vr-bridge/docs/DESIGN.md` §8 |
 | 上位机与 teleop 的 URDF 统一 | 设计待决策项；以 teleop 的 URDF 为准 | `litearm-vr-bridge/docs/DESIGN.md` §8 |

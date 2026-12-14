@@ -49,7 +49,7 @@ submodules/litearm-vr-follow/run_stm32_server.sh                ← 桥把 --hos
 ```
 
 这样 conda 环境（`TELEOP_SERVER_PY` → 已激活的 metavr-arm → `conda info --base` → 常见根）、
-`arm_console.py`（`LITEARM_TOOLS`）、ROS2、灵巧手/夹爪 SDK 的解析只有上游那一份 —— 现场
+`litearm` SDK（`LITEARM_PY_SRC`）、ROS2、灵巧手/夹爪 SDK 的解析只有上游那一份 —— 现场
 "手工起得来、服务起不来"这类故障因此少掉一大类。要覆盖这些路径，就在 env 文件里
 export 上游认的变量，受管子进程原样继承。
 
@@ -203,7 +203,7 @@ grip**（松 → 按）才会重新锚定并继续跟随。头显掉线兜底后
 
 - **头显连不上**：确认 `BRIDGE_PORT` 没被占用、防火墙放行、头显面板地址是 `<本机IP>:8765`。
 - **上游起不来**：看 `processes_detail` 里的 `exit_code` 和 `PROCESS_LOG_DIR/<name>.log` ——
-  上游启动脚本自己的报错（"未找到 arm_console.py"、"找不到 metavr-arm 环境的 python"）
+  上游启动脚本自己的报错（"未找到 litearm SDK"、"找不到 metavr-arm 环境的 python"）
   就落在那个日志里，照着修即可。
 - **`--doctor` 报 `env:teleop` / `flags:follow_server`**：我们传给上游的参数（或设的环境变量）
   它不认了 —— 多半是 submodule 被就地改过，或上游换了接口；预检会点名是哪几个。

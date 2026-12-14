@@ -62,7 +62,7 @@ FOLLOW_SERVER_CTRL_MODE=jf ./scripts/up.sh --link
 上游脚本自己解析环境，桥只负责把环境传下去。这台机器上要 export 的：
 
 ```bash
-export LITEARM_TOOLS=<litearm-stm32 仓库的 tools 目录>   # arm_console.py 在哪
+export LITEARM_PY_SRC=<litearm-python 仓库的 src 目录>   # litearm SDK 在哪
 export TELEOP_SERVER_PY=<envs/metavr-arm/bin/python>            # 找不到 conda 环境时才要
 ```
 
@@ -89,7 +89,7 @@ export TELEOP_SERVER_PY=<envs/metavr-arm/bin/python>            # 找不到 cond
 | 项 | 什么时候会是 FAIL/WARN | 怎么处理 |
 | --- | --- | --- |
 | `hardware` | 串口没插 / 没直通 | 插上 USB；WSL 里 `usbipd attach --wsl --busid <busid>` |
-| `follow_tools` | 找不到 `arm_console.py` | `export LITEARM_TOOLS=...`（见 1.2） |
+| `follow_tools` | 找不到 `litearm` SDK | `export LITEARM_PY_SRC=...`（见 1.2） |
 | `teleop_python` | 没有 conda 环境 | `export TELEOP_SERVER_PY=...`，或先跑上游 `environments/setup.sh` |
 | `display` | 系统服务里没有 DISPLAY | 用 `install.sh --user`，或 `TELEOP_VIEWER=rviz` |
 | `submodules` | 没 init / 被就地改过 | `git submodule update --init`；改上游请去它自己的仓库 |

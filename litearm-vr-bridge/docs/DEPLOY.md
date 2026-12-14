@@ -52,8 +52,8 @@ submodules/litearm-vr-follow/run_stm32_server.sh                <- the bridge pa
 ```
 
 This keeps the knowledge of the conda environment (`TELEOP_SERVER_PY` ->
-activated metavr-arm -> `conda info --base` -> common roots), `arm_console.py`
-(`LITEARM_TOOLS`), ROS2, and hand/gripper SDKs in one place upstream, removing a
+activated metavr-arm -> `conda info --base` -> common roots), the `litearm`
+SDK (`LITEARM_PY_SRC`), ROS2, and hand/gripper SDKs in one place upstream, removing a
 whole class of "starts by hand but not as a service" failures on site. To
 override those paths, export the variables the upstreams read in the env file;
 managed child processes inherit them unchanged.
@@ -239,7 +239,7 @@ checks, serial/CAN, dependencies, and DISPLAY are all reported at once.
   allows it, and the headset panel address is `<local-IP>:8765`.
 - **An upstream does not start**: check `processes_detail` for `exit_code` and
   `PROCESS_LOG_DIR/<name>.log` — the upstream launch script's own errors
-  ("arm_console.py not found", "cannot find the metavr-arm environment python")
+  ("litearm SDK not found", "cannot find the metavr-arm environment python")
   are in that log; fix them there.
 - **`--doctor` reports `env:teleop` / `flags:follow_server`**: the upstream no
   longer accepts the arguments (or environment variables) we pass — usually a

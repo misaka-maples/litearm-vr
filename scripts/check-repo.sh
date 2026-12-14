@@ -15,8 +15,6 @@ required=(
   QUICKSTART.md
   QUICKSTART.zh-CN.md
   THIRD_PARTY_NOTICES.md
-  third_party/litearm-can-dkms/LICENSE
-  third_party/litearm-can-dkms/SOURCE_COMMIT
 )
 for file in "${required[@]}"; do
   [ -s "$file" ] || fail "missing or empty: $file"
@@ -51,17 +49,7 @@ PY
 while IFS= read -r -d '' script; do
   bash -n "$script"
 done < <(find packaging scripts litearm-vr-bridge litearm-vr-teleop \
-  litearm-vr-follow third_party/litearm-can-dkms -type f -name '*.sh' -print0)
-
-source_commit="$(tr -d '[:space:]' < third_party/litearm-can-dkms/SOURCE_COMMIT)"
-case "$source_commit" in
-  [0-9a-f][0-9a-f]*)
-    [ "${#source_commit}" -eq 40 ] || fail "SOURCE_COMMIT is not a 40-char SHA"
-    ;;
-  *)
-    fail "SOURCE_COMMIT is not a hex SHA"
-    ;;
-esac
+  litearm-vr-follow -type f -name '*.sh' -print0)
 
 python3 - <<'PY'
 import re

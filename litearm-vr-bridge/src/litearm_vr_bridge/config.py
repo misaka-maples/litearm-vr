@@ -10,7 +10,7 @@
   指路，那是部署特性。
 * **上游怎么起** —— 交给上游自己的启动脚本（teleop 的
   `launch/run_teleop_webxr.py`、follow 的 `run_*_server.sh`）。conda 环境、
-  `arm_console`、ROS2、灵巧手 SDK 这些知识在上游那边只有一份，桥复制一份就是
+  `litearm` SDK、ROS2、灵巧手 SDK 这些知识在上游那边只有一份，桥复制一份就是
   "手工能起、服务起不来"这类现场故障的源头。
   桥只管这台机器的特性：监听在哪、串口/CAN 口、正装还是侧装、接不接真机。
 """
@@ -681,7 +681,7 @@ def _follow_spec(
 
     mode = _follow_mode(env)
     # 参数原样透传给上游脚本（它 exec 到真正的 server），所以硬件检查还能从 argv
-    # 里拿到串口 / CAN 口；arm_console 的 PYTHONPATH 由上游脚本自己拼。
+    # 里拿到串口 / CAN 口；litearm SDK 的 PYTHONPATH 由上游脚本自己拼。
     argv = [
         "bash", str(follow_dir / FOLLOW_LAUNCHERS[mode]),
         "--host", _str(env, "FOLLOW_SERVER_BIND_HOST", "127.0.0.1"),
@@ -757,7 +757,7 @@ def _aggregator_spec(
 def _child_env(env: dict[str, str], *extra_paths: str) -> dict[str, str]:
     """透传给受管进程的额外环境变量（PYTHONPATH 之类）。
 
-    上游自己拼环境（conda / ROS2 / arm_console），所以这里默认什么都不加；
+    上游自己拼环境（conda / ROS2 / litearm SDK），所以这里默认什么都不加；
     留着是为了 `TELEOP_PYTHONPATH` 这类逃生口，以及少见的就地调试。
     """
     parts: list[str] = []

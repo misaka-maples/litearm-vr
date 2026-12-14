@@ -24,7 +24,7 @@ Applies to: the on-machine VR teleoperation environment. The current machine is 
 
 ## Download and install
 
-Delivery is one directory: the **bundle deb** (the bridge and the CAN driver `litearm-can-dkms` in one package), plus the **host application** `litearm-studio` deb. See the [Releases](https://github.com/nexform-tech/litearm-vr/releases) page.
+Delivery is one directory: the **bundle deb** (the bridge, frozen teleop and follow SDKs in one package), plus the **host application** `litearm-studio` deb. See the [Releases](https://github.com/nexform-tech/litearm-vr/releases) page.
 
 ```bash
 # Use the latest release from the Releases page; this guide is verified with 0.3.6.
@@ -42,9 +42,8 @@ sudo apt install "./litearm-vr-bundle_${version}_amd64.deb"
 > component commits.
 
 - The bundle is built from the **litearm-vr main repository** (bridge + teleop + follow) and ships a **frozen teleop**: it carries its own Python and dependencies, so the target machine does not need conda or the `metavr-arm` environment.
-- Needs network access for `dkms` and matching kernel headers (`linux-headers-$(uname -r)`). **No git, no source checkout required.**
-- With Secure Boot enabled the system refuses the unsigned CAN driver; disable it or sign the module.
-- `postinst` configures the DKMS module and installs the bridge as a **user-level** systemd service for the user who ran the install, then starts it.
+- **No git, no source checkout required.** The package **no longer ships a CAN kernel driver**: the CAN adapter is recognised by the system/vendor driver, and the interface must be configured as classic CAN at 1 Mbps (`sudo ip link set can0 up type can bitrate 1000000`).
+- `postinst` installs the bridge as a **user-level** systemd service for the user who ran the install, then starts it.
   When it cannot tell which user that is (nobody logged in, no terminal `sudo`) it does not guess — it prints the one command to run as yourself:
   `/opt/litearm/litearm-vr-bridge/scripts/install.sh --user`.
 - Upgrade: install the latest bundle and host application; the bridge restarts itself and an existing `config.toml` is **not** overwritten.
@@ -152,7 +151,8 @@ Notes:
   ip -br link | grep can0
   tail -40 ~/.local/state/litearm-vr-bridge/logs/gripper_server_armA.log
   ```
-  If `can0` is absent, or the log says it is not enabled, check the CAN box / cable first (`dkms status` should list `litearm-can` as `installed`).
+  If `can0` is absent, or the log says it is not enabled, check the CAN box / cable first; make sure the system driver recognises the device, then bring the interface up:
+  `sudo ip link set can0 up type can bitrate 1000000` (the package no longer ships a CAN driver).
 
 ---
 
@@ -511,7 +511,7 @@ page will not come up, read the bridge's own output with `journalctl`.
 | The headset cannot connect to `ws://<IP>:8765` | Confirm the headset and this machine are on the same subnet; `ss -ltnp \| grep 8765`; check whether this machine's IP has changed |
 | The page shows "跟随服务报错: Connection refused" | This is normal before "开始遥操" is clicked; follow only starts listening on 9001 after starting |
 | teleop exits unexpectedly / the page shows "兜底持位" | Click "开始遥操" again; if it keeps exiting, check `teleop.log` (common cause: the teleop pybullet window was closed manually) |
-| The gripper does not move | `ip -br link \| grep can0`; check `gripper_server_armA.log`; confirm that `grip = "can0@..."` is in the configuration; `dkms status` should list `litearm-can` as `installed` |
+| The gripper does not move | `ip -br link \| grep can0`; check `gripper_server_armA.log`; confirm that `grip = "can0@..."` is in the configuration; confirm `can0` is up as classic CAN at 1 Mbps |
 | `ls /dev/serial/by-id/` is empty | The arm is not plugged in properly or was disconnected, or there is a USB cable / power problem; replug and check again |
 | The serial port is occupied and follow will not start | `sudo fuser -v /dev/ttyACM*` shows who holds it; the host application's daemon may have grabbed it too (see §1); the bridge's own account of it is in `journalctl --user -u litearm-vr-bridge -n 100` |
 | `config.toml` changes do not take effect | Check whether `overrides.json` overrides it (see 4.3) |

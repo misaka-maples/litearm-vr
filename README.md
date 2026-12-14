@@ -73,7 +73,6 @@ litearm-vr/
 │   ├── gripper_server.py / hand_server.py
 │   ├── status_aggregator.py / status_listen.py
 │   └── follow.yaml                        # per-service defaults (ports, interfaces, gains)
-├── third_party/litearm-can-dkms/          # vendored CAN driver, GPL-2.0-only (bundle only)
 ├── packaging/                             # bundle + frozen-teleop build scripts
 ├── scripts/                               # local and CI checks
 └── docs/                                  # documentation index

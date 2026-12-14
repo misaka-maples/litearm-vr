@@ -38,10 +38,6 @@ component-level documents. Component documents are authoritative for internals.
 - [Gripper control loop](../litearm-vr-follow/docs/gripper-control-loop-rewrite.md)
 - [Gripper jitter analysis](../litearm-vr-follow/docs/gripper-jitter-analysis.md)
 
-### CAN DKMS
-
-- [Vendored driver](../third_party/litearm-can-dkms/VENDORED.md)
-
 ## Project policies
 
 - [Third-party notices](../THIRD_PARTY_NOTICES.md)

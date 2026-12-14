@@ -69,7 +69,7 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 | 驱动机械臂 | 由 `arm_follow_server`（VR 场景）或 `litearm-server`（平时）负责 |
 | 界面 | 由 `litearm-studio` 负责，本服务无窗口、无 UI |
 | 向前端推原始 90Hz 帧 | 前端只需要状态与关节角结果；推原始流会拖垮界面并引入反压 |
-| 解析上游的运行环境 | conda 环境、`arm_console`、ROS2、灵巧手 SDK 由上游启动脚本自己解析；本服务复制一份就等于制造"手工能起、服务起不来" |
+| 解析上游的运行环境 | conda 环境、`litearm` SDK、ROS2、灵巧手 SDK 由上游启动脚本自己解析；本服务复制一份就等于制造"手工能起、服务起不来" |
 | 修改上游仓库 | `litearm-vr-teleop` / `litearm-vr-follow` 以 submodule pin 在具体 commit 上，只通过它们的启动脚本与端口对接（上游在 submodule 之外时用 `TELEOP_REPO` / `FOLLOW_REPO` 指路） |
 
 ## 3. 部署与拓扑
@@ -405,8 +405,8 @@ IDLE ──帧到达──▶ FOLLOWING ──grip 松开──▶ LATCHED
 | 受管进程 | 两个上游 + 状态汇总都托管 | 起的是上游自己的启动脚本；`*_CMD` 可整体替换，显式留空 = 不托管 |
 | 机器特性 | 见 `deploy/bridge.env.example` | 串口 / CAN 口、正装 / 侧装、真机 / 仿真、灵巧手 / 夹爪 |
 
-> 上游的运行环境（conda、`arm_console`、ROS2、SDK 路径）不在本服务的配置里：那是上游
-> 启动脚本自己解析的，要覆盖就 export 它们认的变量（`TELEOP_SERVER_PY` / `LITEARM_TOOLS` 等）。
+> 上游的运行环境（conda、`litearm` SDK、ROS2、SDK 路径）不在本服务的配置里：那是上游
+> 启动脚本自己解析的，要覆盖就 export 它们认的变量（`TELEOP_SERVER_PY` / `LITEARM_PY_SRC` 等）。
 
 ## 8. 待决策 / 待实测
 

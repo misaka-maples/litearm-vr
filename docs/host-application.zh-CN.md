@@ -24,7 +24,7 @@
 
 ## 下载与安装
 
-安装：**一体化 bundle deb**（桥 + CAN 驱动 `litearm-can-dkms`），外加**VR专用上位机** `litearm-studio` 的 deb。发布页见 [Releases](https://github.com/nexform-tech/litearm-vr/releases)。
+安装：**一体化 bundle deb**（桥 + 冻结 teleop + follow SDK），外加**VR专用上位机** `litearm-studio` 的 deb。发布页见 [Releases](https://github.com/nexform-tech/litearm-vr/releases)。
 
 ```bash
 # 用 Releases 页上的最新版本；本文以 0.3.6 验证。
@@ -39,9 +39,8 @@ sudo apt install "./litearm-vr-bundle_${version}_amd64.deb"
 > `/opt/litearm/litearm-vr-bridge/build-info.json` 记录了 `built_at` 与各组件 commit。
 
 - bundle 由 **litearm-vr 主仓**构建（bridge + teleop + follow），并内置**冻结版 teleop**：自带 Python 与依赖，目标机不需要 conda 或 `metavr-arm` 环境。
-- 需要联网装 `dkms` 与匹配的内核头文件（`linux-headers-$(uname -r)`）。**不需要 git，不需要拉代码。**
-- Secure Boot 开着时系统会拒绝未签名的 CAN 驱动，需要关掉或给模块签名。
-- `postinst` 会配置 DKMS 模块，并把桥装成**装它的那个用户**的用户级 systemd 服务、随即启动。
+- **不需要 git，不需要拉代码。** 安装包**不再提供 CAN 内核驱动**：CAN 盒由系统/厂商驱动识别，接口需自行配成经典 CAN 1 Mbps（`sudo ip link set can0 up type can bitrate 1000000`）。
+- `postinst` 把桥装成**装它的那个用户**的用户级 systemd 服务、随即启动。
   认不出该装给谁（没人登录、也没在终端里 sudo）时它不猜，只打印那条命令：
   用你自己的账号跑一次 `/opt/litearm/litearm-vr-bridge/scripts/install.sh --user`。
 - 升级：装最新版 bundle 与上位机；桥会自动重启；**已有的 `config.toml` 不会被覆盖**。
@@ -148,7 +147,8 @@ echo "ws://$(hostname -I | awk '{print $1}'):8765"
   ip -br link | grep can0
   tail -40 ~/.local/state/litearm-vr-bridge/logs/gripper_server_armA.log
   ```
-  `can0` 不在、或日志里写未使能，就先查 CAN 盒/线（`dkms status` 里 `litearm-can` 应为 `installed`）。
+  `can0` 不在、或日志里写未使能，就先查 CAN 盒/线；确认系统驱动已识别设备，并把接口配起来：
+  `sudo ip link set can0 up type can bitrate 1000000`（安装包不再提供 CAN 驱动）。
 
 ---
 
@@ -500,7 +500,7 @@ tail -f ~/.local/state/litearm-vr-bridge/logs/gripper_server_armA.log
 | 头显连不上 `ws://<IP>:8765` | 确认头显与本机同网段；`ss -ltnp \| grep 8765`；检查本机 IP 是否变了 |
 | 页面显示「跟随服务报错: Connection refused」 | 还没点「开始遥操」时属正常；开始后 follow 才会监听 9001 |
 | teleop 意外退出 / 页面显示“兜底持位” | 再点「开始遥操」；反复退出看 `teleop.log`（常见：手动关掉了 teleop 的 pybullet 窗口） |
-| 夹爪不动 | `ip -br link \| grep can0`；看 `gripper_server_armA.log`；确认配置里有 `grip = "can0@..."`；`dkms status` 里 `litearm-can` 应为 `installed` |
+| 夹爪不动 | `ip -br link \| grep can0`；看 `gripper_server_armA.log`；确认配置里有 `grip = "can0@..."`；确认 `can0` 已 up 且为经典 CAN 1 Mbps |
 | `ls /dev/serial/by-id/` 为空 | 臂没有插好/被拔掉，或 USB 线/供电问题；重新插拔后再看 |
 | 串口被占用、follow 起不来 | `sudo fuser -v /dev/ttyACM*` 看谁占着；也可能是上位机守护进程抢了串口（见 §1）；桥这边的说法在 `journalctl --user -u litearm-vr-bridge -n 100` |
 | 改了 `config.toml` 却不生效 | 看 `overrides.json` 是否压过了它（见 4.3） |

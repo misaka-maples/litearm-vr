@@ -3,7 +3,6 @@
 #
 # The bundle contains:
 #   /opt/litearm/litearm-vr-bridge   bridge + teleop/follow + SDKs + frozen teleop
-#   /usr/src/litearm-can-<ver>       vendored CAN DKMS sources
 #   /usr/lib/litearm-vr-bundle       install hooks
 #
 # The studio .deb is published from litearm-vr-studio and is not part of this bundle.
@@ -13,8 +12,6 @@
 # Environment overrides:
 #   LITEARM_BUILD_CLEAN=1       remove packaging/work before building
 #   LITEARM_FROZEN_DIR=<dir>    reuse a built teleop-frozen directory
-#   LITEARM_CAN_REPO=<dir>      use another litearm-can-dkms source tree
-#   LITEARM_CAN_DEB=<file>      use a prebuilt litearm-can-dkms deb
 #   LITEARM_WHEELS_DIR=<dir>    use a pre-populated wheelhouse
 #   LITEARM_SKIP_FROZEN_BUILD=1 fail instead of building the frozen teleop
 #
@@ -22,7 +19,7 @@
 set -euo pipefail
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 0
 fi
 
@@ -35,23 +32,17 @@ esac
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$(cd -- "$HERE/.." && pwd)"
-CANREPO="${LITEARM_CAN_REPO:-$SRC/third_party/litearm-can-dkms}"
 OUT="$HERE/out/$VERSION"
 WORK="$HERE/work"
 STAGE="$WORK/stage"
 SDKROOT="$WORK/sdks"
-CANSRC="$WORK/can-src"
 FROZEN_SRC="${LITEARM_FROZEN_DIR:-$WORK/frozen-src/dist/teleop-frozen}"
 WHEELS="${LITEARM_WHEELS_DIR:-$HERE/wheels}"
-CAN_DEB="${LITEARM_CAN_DEB:-}"
 PKGNAME="litearm-vr-bundle"
 PKG="$STAGE/opt/litearm/litearm-vr-bridge"
 
 die() { echo "错误：$*" >&2; exit 1; }
 note() { echo "[build] $*"; }
-
-[ -d "$CANREPO" ] || die "缺少 DKMS 源码：$CANREPO"
-[ -f "$CANREPO/build-deb.sh" ] || die "缺少 $CANREPO/build-deb.sh"
 
 if [ "${LITEARM_BUILD_CLEAN:-0}" = 1 ]; then
   rm -rf "$WORK"
@@ -59,7 +50,7 @@ fi
 rm -rf "$STAGE" "$OUT"
 mkdir -p "$PKG" "$OUT" "$STAGE/DEBIAN" "$STAGE/usr/lib/$PKGNAME"
 
-# ── 0. 依赖：SDK、wheelhouse、冻结 teleop、DKMS ─────────────────────────────
+# ── 0. 依赖：SDK、wheelhouse、冻结 teleop ───────────────────────────────────
 fetch_sdks() {
   # shellcheck disable=SC1091
   . "$HERE/sdk-pins.env"
@@ -119,34 +110,12 @@ build_frozen() {
   [ -x "$FROZEN_SRC/teleop-server" ] || die "冻结 teleop 构建失败：$FROZEN_SRC/teleop-server"
 }
 
-prepare_can() {
-  if [ -n "$CAN_DEB" ]; then
-    [ -f "$CAN_DEB" ] || die "LITEARM_CAN_DEB 不存在：$CAN_DEB"
-    return 0
-  fi
-  rm -rf "$CANSRC"
-  mkdir -p "$CANSRC"
-  tar -C "$CANREPO" --exclude-vcs --exclude='./dist' --exclude='__pycache__' -cf - . \
-    | tar -xf - -C "$CANSRC"
-  note "构建 CAN DKMS deb"
-  ( cd "$CANSRC" && ./build-deb.sh "$VERSION" >/dev/null )
-  CAN_DEB="$CANSRC/dist/litearm-can-dkms_${VERSION}_all.deb"
-  [ -f "$CAN_DEB" ] || die "DKMS 没产出 $CAN_DEB"
-}
-
-if [ -n "${LITEARM_CAN_DEB:-}" ]; then
-  CAN_COMMIT="prebuilt:$(basename "$LITEARM_CAN_DEB")"
-else
-  CAN_COMMIT="$(cat "$CANREPO/SOURCE_COMMIT" 2>/dev/null || git -C "$CANREPO" rev-parse HEAD 2>/dev/null || echo unknown)"
-fi
-
 fetch_sdks
 fetch_wheels
 build_frozen
-prepare_can
 
 # ── 1. 三个组件 ──────────────────────────────────────────────────────────────
-note "1/8 复制源码（bridge / teleop / follow）"
+note "1/7 复制源码（bridge / teleop / follow）"
 tar -C "$SRC/litearm-vr-bridge" --exclude-vcs --exclude='__pycache__' \
     --exclude='.pytest_cache' --exclude='logs' --exclude='.venv*' \
     --exclude='*.egg-info' -cf - . \
@@ -167,7 +136,7 @@ for c in litearm-vr-teleop litearm-vr-follow; do
 done
 
 # ── 2. SDK（follow 真正碰硬件要 import litearm / litegrip） ──────────────────
-note "2/8 复制 SDK 源码"
+note "2/7 复制 SDK 源码"
 mkdir -p "$PKG/sdk"
 for s in litearm-python litegrip-python; do
   [ -d "$SDKROOT/$s/src" ] || die "缺少 SDK：$SDKROOT/$s"
@@ -177,12 +146,12 @@ done
 
 # ── 2b. 冻结版 teleop（由本仓 teleop 源码构建） ─────────────────────────────
 [ -x "$FROZEN_SRC/teleop-server" ] || die "缺少冻结 teleop：$FROZEN_SRC/teleop-server（先跑 packaging/build-frozen-teleop.sh）"
-note "2b/8 带上冻结 teleop（$(du -sh "$FROZEN_SRC" | cut -f1)）"
+note "2b/7 带上冻结 teleop（$(du -sh "$FROZEN_SRC" | cut -f1)）"
 mkdir -p "$PKG/frozen-teleop"
 cp -a "$FROZEN_SRC"/. "$PKG/frozen-teleop"/
 
 # ── 3. 离线依赖 ─────────────────────────────────────────────────────────────
-note "3/8 带上离线依赖（wheelhouse + vendor-upstream）"
+note "3/7 带上离线依赖（wheelhouse + vendor-upstream）"
 [ -d "$WHEELS" ] || die "缺少 $WHEELS（先下载 wheel）"
 mkdir -p "$PKG/wheelhouse" "$PKG/vendor-upstream"
 cp "$WHEELS"/*.whl "$PKG/wheelhouse/"
@@ -195,7 +164,7 @@ with zipfile.ZipFile(wheel) as z:
 PY
 
 # ── 4. 安装脚本离线补丁 ─────────────────────────────────────────────────────
-note "4/8 给 install.sh 打离线补丁（预置 venv + 系统级 User=）"
+note "4/7 给 install.sh 打离线补丁（预置 venv + 系统级 User=）"
 python3 - "$PKG/scripts/install.sh" <<'PY'
 import sys
 from pathlib import Path
@@ -258,7 +227,7 @@ PYTHONPATH=/opt/litearm/litearm-vr-bridge/vendor-upstream
 EOF
 
 # ── 4b. bridge：优先启动冻结 teleop ─────────────────────────────────────────
-note "4b/8 给 bridge 打 frozen-teleop 启动补丁"
+note "4b/7 给 bridge 打 frozen-teleop 启动补丁"
 python3 - "$PKG/src/litearm_vr_bridge/config.py" "$PKG/src/litearm_vr_bridge/preflight.py" <<'PY'
 import sys
 from pathlib import Path
@@ -383,7 +352,7 @@ print("patched frozen teleop support")
 PY
 
 # ── 4c. teleop：冻结版的模型路径（LITEARM_TELEOP_MODELS） ──────────────────
-note "4c/8 给 teleop 打模型路径补丁（冻结版）"
+note "4c/7 给 teleop 打模型路径补丁（冻结版）"
 python3 - "$PKG/submodules/litearm-vr-teleop/teleop/src/litearm_teleop/teleop_sim.py" <<'PY'
 import sys
 from pathlib import Path
@@ -409,7 +378,7 @@ print("patched", p)
 PY
 
 # ── 5. build-info ───────────────────────────────────────────────────────────
-note "5/8 写 build-info.json"
+note "5/7 写 build-info.json"
 cat > "$PKG/build-info.json" <<EOF
 {
   "package": "$PKGNAME",
@@ -425,25 +394,12 @@ cat > "$PKG/build-info.json" <<EOF
     "litearm-python": "$LITEARM_PYTHON_REF",
     "litegrip-python": "$LITEGRIP_PYTHON_REF"
   },
-  "can_dkms_commit": "$CAN_COMMIT",
-  "can_dkms_license": "GPL-2.0-only",
   "wheelhouse": "cp310/abi3 offline wheels (websockets, eclipse-zenoh, tomli, setuptools, wheel, pyserial)"
 }
 EOF
 
-# ── 6. CAN DKMS payload ─────────────────────────────────────────────────────
-note "6/8 合并 CAN DKMS payload"
-CANDEB="$CAN_DEB"
-[ -f "$CANDEB" ] || die "找不到 DKMS deb：$CANDEB"
-dpkg-deb -x "$CANDEB" "$STAGE"
-CANCTL="$WORK/canctl"
-mkdir -p "$CANCTL"
-dpkg-deb -e "$CANDEB" "$CANCTL"
-install -m 755 "$CANCTL/postinst" "$STAGE/usr/lib/$PKGNAME/can-postinst"
-install -m 755 "$CANCTL/prerm" "$STAGE/usr/lib/$PKGNAME/can-prerm"
-
-# ── 7. DEBIAN 控制文件 ──────────────────────────────────────────────────────
-note "7/8 写 DEBIAN/{control,postinst,prerm,postrm}"
+# ── 6. DEBIAN 控制文件 ──────────────────────────────────────────────────────
+note "6/7 写 DEBIAN/{control,postinst,postrm}"
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: $PKGNAME
 Version: $VERSION
@@ -452,17 +408,15 @@ Priority: optional
 Architecture: amd64
 Maintainer: LiteArm Team <support@litearm.com>
 Installed-Size: $(du -sk "$STAGE" | cut -f1)
-Depends: python3 (>= 3.10), python3-venv, dkms, build-essential
-Recommends: linux-headers-generic | linux-headers-realtime
-Conflicts: litearm-vr-bridge, litearm-can-dkms
-Replaces: litearm-vr-bridge, litearm-can-dkms
-Description: LiteArm VR bridge + CAN DKMS driver (combined package)
+Depends: python3 (>= 3.10), python3-venv
+Conflicts: litearm-vr-bridge
+Replaces: litearm-vr-bridge
+Description: LiteArm VR bridge (combined package)
  Single-package delivery built from the LiteArm VR stack repository: the VR
- teleop bridge plus frozen teleop, upstream follow, SDKs, offline wheelhouse,
- CAN driver sources, udev rules and systemd units.
+ teleop bridge plus frozen teleop, upstream follow, SDKs, offline wheelhouse
+ and systemd units.
  .
- postinst configures the CAN DKMS module and installs the bridge as a
- systemd service for the installing user.
+ postinst installs the bridge as a systemd service for the installing user.
  .
  Health check: /opt/litearm/litearm-vr-bridge/scripts/up.sh
 EOF
@@ -470,20 +424,7 @@ EOF
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
-[ -x /usr/lib/litearm-vr-bundle/can-postinst ] && /usr/lib/litearm-vr-bundle/can-postinst configure || true
 [ -x /usr/lib/litearm-vr-bundle/bridge-postinst ] && /usr/lib/litearm-vr-bundle/bridge-postinst "$@" || true
-exit 0
-EOF
-
-cat > "$STAGE/DEBIAN/prerm" <<'EOF'
-#!/bin/sh
-set -e
-case "$1" in
-    remove|upgrade|deconfigure)
-        [ -x /usr/lib/litearm-vr-bundle/can-prerm ] \
-            && /usr/lib/litearm-vr-bundle/can-prerm remove || true
-        ;;
-esac
 exit 0
 EOF
 
@@ -608,8 +549,9 @@ if [ -n "$RUNAS" ] && "$RUNAS" -u "$OP" -- env "XDG_RUNTIME_DIR=/run/user/$UID_O
   状态：$PKG/scripts/up.sh --status
   起链路：在上位机（litearm-vr-studio）的 VR 页上点「开始遥操」
 
-  夹爪的 CAN：已随本安装包提供，CAN 盒**插上就自动 up**（比特率默认 1000000；
-  要改写在 /etc/default/litearm-can 里，然后重插一次盒子）。
+  夹爪的 CAN：本安装包**不再提供 CAN 驱动**。请先确认系统已识别 CAN 盒并把
+  can0 配成经典 CAN 1 Mbps（`sudo ip link set can0 up type can bitrate 1000000`）；
+  驱动/接口由现场自行保证。
 
 MSG
     exit 0
@@ -634,13 +576,11 @@ fi
 manual "（自动装服务没成功，日志在 $LOG。）"
 EOF
 
-chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm" \
-          "$STAGE/usr/lib/$PKGNAME/bridge-postinst" \
-          "$STAGE/usr/lib/$PKGNAME/can-postinst" \
-          "$STAGE/usr/lib/$PKGNAME/can-prerm"
+chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/postrm" \
+          "$STAGE/usr/lib/$PKGNAME/bridge-postinst"
 
-# ── 7b. 许可证与第三方声明 ──────────────────────────────────────────────────
-note "7b/8 写入许可证与第三方声明"
+# ── 6b. 许可证与第三方声明 ──────────────────────────────────────────────────
+note "6b/7 写入许可证与第三方声明"
 DOCDIR="$STAGE/usr/share/doc/$PKGNAME"
 mkdir -p "$DOCDIR"
 cp "$SRC/LICENSE" "$DOCDIR/LICENSE"
@@ -652,16 +592,14 @@ cp "$HERE/debian/copyright" "$DOCDIR/copyright"
 cat > "$STAGE/usr/lib/$PKGNAME/portable-install.sh" <<'EOF'
 #!/bin/sh
 set -e
-[ -x /usr/lib/litearm-vr-bundle/can-postinst ] \
-    && /usr/lib/litearm-vr-bundle/can-postinst configure || true
 [ -x /usr/lib/litearm-vr-bundle/bridge-postinst ] \
     && /usr/lib/litearm-vr-bundle/bridge-postinst configure || true
 exit 0
 EOF
 chmod 755 "$STAGE/usr/lib/$PKGNAME/portable-install.sh"
 
-# ── 8. 出包 ─────────────────────────────────────────────────────────────────
-note "8/8 打 deb 和 portable tarball"
+# ── 7. 出包 ─────────────────────────────────────────────────────────────────
+note "7/7 打 deb 和 portable tarball"
 DEB="$OUT/${PKGNAME}_${VERSION}_amd64.deb"
 TARBALL="$OUT/${PKGNAME}_${VERSION}_amd64.tar.gz"
 dpkg-deb --build --root-owner-group "$STAGE" "$DEB" >/dev/null
@@ -683,8 +621,6 @@ cat > "$OUT/MANIFEST.json" <<EOF
     "litearm-python": "$LITEARM_PYTHON_REF",
     "litegrip-python": "$LITEGRIP_PYTHON_REF"
   },
-  "can_dkms_commit": "$CAN_COMMIT",
-  "can_dkms_license": "GPL-2.0-only",
   "artifacts": [
     {"name": "$(basename "$DEB")", "sha256": "$DEB_SHA", "format": "deb"},
     {"name": "$(basename "$TARBALL")", "sha256": "$TARBALL_SHA", "format": "tar.gz"}

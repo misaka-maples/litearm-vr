@@ -1,7 +1,7 @@
 """启动前体检（`--doctor`）。
 
 现场最贵的故障不是"起不来"，而是"起来了但不知道为什么不动"：端口被别的程序占了、
-submodule 忘了 init、conda env 路径不对、串口没插、`arm_console.py` 找不到、上游
+submodule 忘了 init、conda env 路径不对、串口没插、`litearm` SDK 找不到、上游
 启动脚本换了参数名（我们传的它不认）、系统服务里没有 DISPLAY 所以 pybullet
 窗口起不来。这些都能在启动前问清楚。
 
@@ -12,7 +12,7 @@ submodule 忘了 init、conda env 路径不对、串口没插、`arm_console.py`
   那个 `.py`（命令行由桥拼、参数透传）。
 * 上游版本被 submodule pin 住了，"现场那份上游比本服务假设的老"这个故障模式结构性
   消失，取而代之的是"现场把 submodule 就地改了" —— 所以多了 submodule 版本/脏污检查。
-* 解释器与 `arm_console` 由上游脚本自己解析，桥不再拼这两样。但**检查项还在**：
+* 解释器与 `litearm` SDK 由上游脚本自己解析，桥不再拼这两样。但**检查项还在**：
   按上游同一套顺序去*验证*（`_resolve_teleop_python` / `_check_follow_tools`），
   查得到就报，查不到就提示怎么指路。检查不参与启动，启动永远走上游那一条路。
 
@@ -76,6 +76,9 @@ MIN_WEBSOCKETS = 13
 
 _WILDCARD_HOSTS = ("0.0.0.0", "::", "", "*")
 _NAME_WIDTH = 18
+
+# 上游 run_stm32_server.sh 找 SDK 源码的默认路径（照抄它的出厂值）
+_DEFAULT_LITEARM_PY_SRC = "~/github/litearm/litearm-python/src"
 
 # 上游遥操脚本探测 conda 根的候选（照它自己的顺序）
 _CONDA_ROOTS = ("~/sl/miniconda3", "~/miniconda3", "~/opt/anaconda3", "~/anaconda3")
@@ -302,7 +305,7 @@ def run_checks(
         checks.append(_check_process_files(name, spec, world))
         checks.append(_check_process_contract(name, spec))
     checks.append(_check_hardware(cfg))
-    checks.append(_check_follow_tools(cfg, environ))
+    checks.append(_check_follow_tools(cfg, world, environ))
     checks.append(_check_teleop_python(cfg, world, environ))
     checks.append(_check_display(cfg, environ))
     checks.append(_check_lan_addr(cfg, world))
@@ -698,37 +701,41 @@ def _check_hardware(cfg: Config) -> Check:
     return Check("hardware", INFO, "跟随服务是自定义命令（认不出哪一版），跳过硬件检查")
 
 
-def _check_follow_tools(cfg: Config, env: dict[str, str]) -> Check:
-    """STM32 版 follow_server 要 import `arm_console.py`（litearm-stm32/tools）。
+def _check_follow_tools(cfg: Config, world: Probes, env: dict[str, str]) -> Check:
+    """STM32 版 follow_server 要 import `litearm`（litearm-python SDK）。
 
-    桥不再自己拼 PYTHONPATH（那是上游 `run_stm32_server.sh` 的事），这里只是**按
-    上游同一套顺序去验证**它找不找得到 —— 只在预检里用，不参与启动：
-      1) 环境里的 `LITEARM_TOOLS`
-      2) follow 仓库同级的 `litearm-stm32/tools`
-      3) `~/sl/litearm-stm32/tools`
+    上游 `run_stm32_server.sh` 的解析顺序是：先看 `LITEARM_PY_SRC`（默认
+    `~/github/litearm/litearm-python/src`），目录里有 `litearm/` 就顶到
+    PYTHONPATH；否则退回“python3 已 pip 安装”那条路。这里**照同一套顺序验证**，
+    只在预检里用，不参与启动。
     """
     spec = cfg.processes.get("follow_server")
     if spec is None:
         return Check("follow_tools", INFO, "未托管 follow_server，跳过")
     if _follow_variant(spec) != "stm32":
-        return Check("follow_tools", INFO, "非 stm32 版跟随服务，不需要 arm_console")
+        return Check("follow_tools", INFO, "非 stm32 版跟随服务，不需要 litearm SDK")
 
     candidates: list[Path] = []
-    explicit = (env.get("LITEARM_TOOLS") or "").strip()
+    explicit = (env.get("LITEARM_PY_SRC") or "").strip()
     if explicit:
         candidates.append(Path(os.path.expanduser(explicit)))
-    launcher = _launcher_of(spec)
-    if launcher:
-        candidates.append(Path(launcher).parent.parent / "litearm-stm32" / "tools")
-    candidates.append(Path(os.path.expanduser("~/sl/litearm-stm32/tools")))
+    candidates.append(Path(os.path.expanduser(_DEFAULT_LITEARM_PY_SRC)))
 
     for candidate in candidates:
-        if (candidate / "arm_console.py").is_file():
-            return Check("follow_tools", OK, f"arm_console.py 在 {candidate}")
+        if (candidate / "litearm").is_dir():
+            return Check("follow_tools", OK, f"litearm SDK 在 {candidate}")
+
+    exe = world.which("python3") or "python3"
+    ok, detail = world.import_probe(exe, ("litearm",), 10.0)
+    if ok:
+        return Check("follow_tools", OK, f"{exe}：{detail}")
+
     return Check(
         "follow_tools", FAIL,
-        "这几处都没有 arm_console.py：" + "、".join(str(c) for c in candidates),
-        "设 LITEARM_TOOLS=<litearm-stm32/tools 的路径>（上游启动脚本认这个变量）",
+        "没有找到 litearm SDK（查过：" + "、".join(str(c) for c in candidates)
+        + f"；{exe} 也 import 不到：{detail}）",
+        "设 LITEARM_PY_SRC=<litearm-python>/src，或 python3 -m pip install -e "
+        "<litearm-python>（上游 run_stm32_server.sh 认这两个）",
     )
 
 

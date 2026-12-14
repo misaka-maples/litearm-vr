@@ -98,7 +98,7 @@ as "I do not want this process"), and `teleop.start` only opens forwarding.
 
 It asks the field questions in advance: port already in use, submodules not
 initialised, upstream modified in place, serial port or CAN missing, pybullet
-missing from conda, `arm_console.py` not found, no `DISPLAY` so the pybullet
+missing from conda, `litearm` SDK not found, no `DISPLAY` so the pybullet
 window cannot open, and so on.
 
 It also performs **two kinds of argument checks**: for the follow service, where
@@ -144,10 +144,10 @@ The paths are derived from the repository layout (`repo_root()` in
 live outside the submodule directories.
 **How** to start the upstreams is also delegated to their own launch scripts
 (teleop's `launch/run_teleop_webxr.py`, follow's `run_stm32_server.sh`): the
-conda environment, `arm_console`, ROS2, and dexterous-hand SDK paths are
+conda environment, `litearm` SDK, ROS2, and dexterous-hand SDK paths are
 resolved there, and the bridge does not duplicate that knowledge. To override
 them, export the variables those scripts read (`TELEOP_SERVER_PY`,
-`LITEARM_TOOLS`, and so on); child processes inherit them unchanged.
+`LITEARM_PY_SRC`, and so on); child processes inherit them unchanged.
 
 Upgrading an upstream means moving the pin explicitly:
 

@@ -30,7 +30,7 @@ status_aggregator.py ──TCP :9001/9003─▶ 各服务(ping/status，只读) 
 | --- | --- | --- |
 | 到机械臂 | 串口 `/dev/ttyACM0` | socketcan `can0` |
 | 控制律在哪 | STM32 固件里 | 主机上（`pylitearm`） |
-| 额外依赖 | `arm_console.py`（见下） | `pylitearm` |
+| 额外依赖 | `litearm` SDK（见下） | `pylitearm` |
 | 启动 | `./run_stm32_server.sh` | `./run_sdk_server.sh` |
 | 无硬件自测 | `./run_stm32_comm_test.sh` | `--dry-run` |
 
@@ -234,24 +234,25 @@ TCP，一行一条 JSON（`\n` 分隔）。上游（`litearm-vr-teleop` 的 `rea
 
 消费方要**两个都认**：`fault` 取不到就回退 `flags`。两者语义一致——健康时都是空列表，非空即有故障。
 
-## 依赖：`arm_console.py`
+## 依赖：`litearm` SDK
 
-stm32 版有 `from arm_console import (LiteArm, CMD_…)`，这个文件**不在本仓库**，来自
-[`litearm-stm32`](https://gitee.com/yudao_hz_1/litearm-stm32) 仓库的 `tools/` 目录
-（STM32 0xA5 协议封装 + `LiteArm` 串口类）。
+stm32 版有 `from litearm import Arm`（STM32 0xA5 协议封装在
+[`litearm-python`](https://github.com/nexform-tech/litearm-python) SDK 里；
+不再使用 `litearm-stm32/tools/arm_console.py`）。
 
-代码找 import 的顺序是**先看自己所在目录，再走 `PYTHONPATH`**，所以两种放法都行：
+`run_stm32_server.sh` / `run_stm32_comm_test.sh` 按这个顺序解析：
+
+1. `LITEARM_PY_SRC`——一份 `litearm-python/src` 检出；默认
+   `~/github/litearm/litearm-python/src`。
+2. 已经用 pip 装好的 `litearm`（`python3` 能 import）。
 
 ```bash
-# 法一：PYTHONPATH（run_stm32_server.sh 用的就是这个）
-export PYTHONPATH=/path/to/litearm-stm32/tools:$PYTHONPATH
+# 法一：指向源码检出
+export LITEARM_PY_SRC=/path/to/litearm-python/src
 
-# 法二：把 arm_console.py 直接放到本目录旁边
+# 法二：装一次 SDK
+python3 -m pip install -e /path/to/litearm-python
 ```
-
-> `run_stm32_server.sh` / `run_stm32_comm_test.sh` 按这个顺序找 `tools` 目录：
-> `$LITEARM_TOOLS` → 同级目录的 `litearm-stm32/tools` → `~/sl/litearm-stm32/tools`。
-> 三者都对不上时脚本报错退出——此时把 `LITEARM_TOOLS` 指过去即可。
 
 sdk 版依赖 `pylitearm`（走 `can0`）。`run_sdk_server.sh` 里有一段对 cmeel `pin 4.1.0` 的路径处理，
 注释写了原因：绕开 ROS humble 自带的、按 numpy 1.x 编译的旧版 pinocchio。
@@ -272,7 +273,7 @@ sdk 版依赖 `pylitearm`（走 `can0`）。`run_sdk_server.sh` 里有一段对 
 
 `--mode` 四选一，对应固件的四种跟随方式：`jf`（joint follow，**默认**）/ `js` / `j` / `mit`。
 
-⚠️ **串口独占**：跑服务时别同时 `cat /dev/ttyACM0`，或用 `arm_console` 占着串口。
+⚠️ **串口独占**：跑服务时别同时 `cat /dev/ttyACM0`，或用别的串口工具占着串口。
 
 ## 安全相关的坑（踩过，别改回去）
 

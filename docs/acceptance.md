@@ -43,7 +43,7 @@ The fast-motion lag comes from the follow slew limit, not from IK or the preview
 
 The release bundle was built and installed in a clean Ubuntu 22.04.5 virtual machine:
 
-- Artifacts: `litearm-vr-bundle_0.2.2_amd64.deb` (110 MB), `.tar.gz` (151 MB), SHA-256 sidecars, and `MANIFEST.json` with the source commit, SDK pins, and DKMS commit.
+- Artifacts: `litearm-vr-bundle_0.2.2_amd64.deb` (110 MB), `.tar.gz` (151 MB), SHA-256 sidecars, and `MANIFEST.json` with the source commit and SDK pins.
 - `dpkg -i` succeeded; the bridge service was installed as a system service (`User=ubuntu`), active and enabled.
 - A `kill -9` on the main process was recovered by `Restart=always` within 5 seconds.
 - Upgrade simulation: removing a dependency from the venv and reinstalling the bundle restored it from the wheelhouse, while `/etc/litearm-vr-bridge.env` was preserved.
@@ -53,7 +53,6 @@ The release bundle was built and installed in a clean Ubuntu 22.04.5 virtual mac
 | Gap | Status | Evidence |
 | --- | --- | --- |
 | Gripper shard jitter, `open()` bounce | Code rewritten to a 200 Hz control loop; hardware verification pending a connected gripper | Issue #11 |
-| DKMS `gs_usb` module load | Builds and installs; the test VM kernel lacked `can-dev`, so `modprobe` failed. The module load is a field item — see the closing comment on the (now closed) issue | Issue #12 (closed) |
 | Follow lag during fast motion | Follow slew limit; expected behaviour, adjustable through `max_speed` / `max_accel` | Issue #10 (closed) |
 | `litearm-server` (7449) coexistence | Design item pending hardware measurement | `litearm-vr-bridge/docs/DESIGN.md` §8 |
 | URDF parity between host and teleop | Design item; teleop's URDF is the reference | `litearm-vr-bridge/docs/DESIGN.md` §8 |

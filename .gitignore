@@ -31,4 +31,3 @@ packaging/out/
 packaging/wheels/
 litearm-vr-teleop/dist/
 litearm-vr-teleop/packaging-build/
-third_party/litearm-can-dkms/dist/
