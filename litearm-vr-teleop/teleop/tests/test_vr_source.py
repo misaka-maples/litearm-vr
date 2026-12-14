@@ -122,6 +122,24 @@ def test_queue_discipline():
     push(True, 2, 0.1)
     assert [json.loads(source.recv(timeout=0.01))["rightController"]["trigger"]
             for _ in range(3)] == [0.1, 0.9, 0.1]
+
+    # recenter 计数器也是控制边沿：变化那一帧不能被同状态位姿合并掉。
+    source = ZenohFrameSource("t", queue_size=8)
+    for x, recenter in [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (5, 1)]:
+        frame = json.loads(json.dumps(FRAME))
+        frame["rightController"]["gripActive"] = True
+        frame["rightController"]["position"]["x"] = x
+        frame["recenter"] = recenter
+        source._on_sample(_Sample(json.dumps(frame).encode()))
+    frames = []
+    while True:
+        raw = source.recv(timeout=0.001)
+        if raw is None:
+            break
+        frames.append(json.loads(raw))
+    assert [f["rightController"]["position"]["x"] for f in frames] == [0, 2, 3, 5]
+    assert [f["recenter"] for f in frames] == [0, 0, 1, 1]
+
     for payload in (b"\xff\xfe", b"", b"   "):
         before = source.frames_dropped
         assert source._on_sample(_Sample(payload)) is False

@@ -14,13 +14,15 @@ _SERVER = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_SERVER)
 
 
-def frame(grip=True, timestamp=None, a_button=False):
+def frame(grip=True, timestamp=None, a_button=False, recenter=None, x=0.0):
     data = {"rightController": {
         "tracked": True, "gripActive": grip, "trigger": 0.0, "aButton": a_button,
-        "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "position": {"x": x, "y": 0.0, "z": 0.0},
         "quaternion": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}}
     if timestamp is not None:
         data["timestamp"] = timestamp
+    if recenter is not None:
+        data["recenter"] = recenter
     return data
 
 
@@ -157,7 +159,6 @@ class ControlBridgeTest(unittest.TestCase):
             self.bridge.tick(self.now)
             self.sim.arm.ticks.clear()
             self.real.commands.clear()
-
     def tick(self, dt=0.01):
         self.now += dt
         self.bridge.tick(self.now)
@@ -383,6 +384,59 @@ class ControlBridgeTest(unittest.TestCase):
         self.feed(True, timestamp=11)
         self.tick()
         self.assertEqual(len(self.sim.starts), 2)
+
+    def test_first_recenter_counter_is_a_baseline_not_an_event(self):
+        # 首帧（或重连后的首帧）只记录基线；旧会话的计数器不产生保持。
+        self.bridge.handle_frame(frame(True, recenter=7))
+        self.bridge.tick(self.now)
+        self.assertTrue(self.sim.arm._active)
+        self.assertEqual(self.bridge._recenter_prev, 7)
+        self.assertEqual(self.sim.pauses, [])
+
+    def test_recenter_holds_discards_anchor_and_needs_a_fresh_grip(self):
+        self.feed()  # grip pressed, anchored at x=0
+        self.tick()
+        self.assertTrue(self.sim.arm._active)
+        self.assertEqual(len(self.sim.starts), 1)
+
+        # 手势要求双手松开：这一帧同时带着新的坐标系和 grip=false。
+        self.now += 0.01
+        self.bridge.handle_frame(frame(grip=False, recenter=1, x=0.5))
+        self.assertFalse(self.sim.arm._active)
+        self.assertIn("right", self.sim.pauses)
+        self.assertIn("right", self.real.holds)
+        self.assertEqual(self.bridge._recenter_prev, 1)
+        self.assertEqual(len(self.sim.starts), 1, "jump must not re-anchor by itself")
+
+        # 同一个计数器重复到达不再保持。
+        pauses = len(self.sim.pauses)
+        self.now += 0.01
+        self.bridge.handle_frame(frame(grip=False, recenter=1, x=0.5))
+        self.assertEqual(len(self.sim.pauses), pauses)
+
+        # 新的握持以重定位后的位姿锚定，而不是重定位前的缓存。
+        self.now += 0.01
+        self.bridge.handle_frame(frame(grip=True, recenter=1, x=0.5))
+        self.bridge.tick(self.now)
+        self.assertEqual(len(self.sim.starts), 2)
+        self.assertAlmostEqual(float(self.sim.starts[-1][1][0]), 0.5)
+        self.assertTrue(self.sim.arm._active)
+
+    def test_recenter_counter_reset_also_requires_a_fresh_grip(self):
+        # 头显客户端重启后计数器归零：同样是坐标系不连续。
+        self.feed()
+        self.bridge.handle_frame(frame(grip=True, recenter=5))  # baseline
+        self.now += 0.01
+        self.bridge.handle_frame(frame(grip=False, recenter=0, x=0.4))
+        self.assertFalse(self.sim.arm._active)
+        self.assertIn("right", self.real.holds)
+
+    def test_invalid_recenter_field_is_ignored(self):
+        self.feed()
+        self.now += 0.01
+        self.bridge.handle_frame(frame(grip=True, recenter=1.5))
+        self.assertTrue(self.sim.arm._active)
+        self.assertEqual(self.bridge._recenter_prev, None)
 
 
 if __name__ == "__main__":

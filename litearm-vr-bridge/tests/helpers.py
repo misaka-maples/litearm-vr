@@ -79,6 +79,7 @@ def frame(
     trigger: float = 0.0,
     ts_ms: int | None = None,
     left: bool = False,
+    recenter: int | None = None,
 ) -> str:
     """构造一帧头显 JSON（字段与 litearm-vr/docs/PROTOCOL.md 一致）。"""
     stamp = int(time.time() * 1000) if ts_ms is None else int(ts_ms)
@@ -91,14 +92,14 @@ def frame(
         "trigger": trigger,
     }
     idle = dict(controller, tracked=tracked, gripActive=False)
-    return json.dumps(
-        {
-            "timestamp": stamp,
-            "leftController": controller if left else idle,
-            "rightController": idle if left else controller,
-        },
-        separators=(",", ":"),
-    )
+    payload = {
+        "timestamp": stamp,
+        "leftController": controller if left else idle,
+        "rightController": idle if left else controller,
+    }
+    if recenter is not None:
+        payload["recenter"] = recenter
+    return json.dumps(payload, separators=(",", ":"))
 
 
 class FakeFollowServer:

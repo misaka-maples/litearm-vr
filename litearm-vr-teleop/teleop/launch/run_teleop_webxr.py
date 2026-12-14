@@ -664,6 +664,7 @@ def main(argv=None):
             _log("  夹爪: 关闭（设 --gripper 启用）")
         _log("  Quest 客户端连接: ws://%s:%d" % (ip_address or "<本机IP>", args.port))
         _log("  遥操语义: gripActive 按下=启动，松开=暂停；A 键=平滑回零；trigger 按下=握拳，松开=张开")
+        _log("  重定位: 双手松开 grip，长按左菜单键（或两个摇杆键）1.2 秒，再重新按 grip")
         _log()
 
         # ---------- 前台跑服务 ----------
@@ -685,6 +686,7 @@ def main(argv=None):
             _log("  Quest 端操作:")
             _log("  1. 客户端连接 ws://%s:%d" % (ip_address or "<本机IP>", args.port))
         _log("  手柄 gripActive 按下=启动  松开=暂停；A 键=平滑回零；trigger 按下=握拳  松开=张开")
+        _log("  重定位: 双手松开 grip，长按左菜单键（或两个摇杆键）1.2 秒，再重新按 grip")
         _log("==============================================")
         return code
     finally:

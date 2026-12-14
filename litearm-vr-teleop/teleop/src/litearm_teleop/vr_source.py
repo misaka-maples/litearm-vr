@@ -97,7 +97,10 @@ class _LatestFrameQueue(queue.Queue):
                     if key not in ("position", "rotation", "quaternion")})
             if states == [None, None]:
                 return None
-            return json.dumps(states, sort_keys=True)
+            # `recenter` is a control edge too: the consumer must see a counter
+            # change even when every controller field stayed the same, otherwise
+            # it could coalesce the only frame carrying the new frame of reference.
+            return json.dumps([data.get("recenter"), states], sort_keys=True)
         except (ValueError, TypeError):
             return None
 

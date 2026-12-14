@@ -78,6 +78,16 @@ class ParseFrameTest(unittest.TestCase):
     def test_negative_or_zero_timestamp_rejected(self) -> None:
         self.assertIsNone(parse_frame(json.dumps({"timestamp": 0})).ts_ms)
         self.assertIsNone(parse_frame(json.dumps({"timestamp": -5})).ts_ms)
+
+    def test_recenter_counter_parsed_when_integral(self) -> None:
+        self.assertEqual(parse_frame(json.dumps({"recenter": 3})).recenter, 3)
+        self.assertEqual(parse_frame(json.dumps({"recenter": 3.0})).recenter, 3)
+
+    def test_missing_or_malformed_recenter_is_tolerated(self) -> None:
+        for value in (None, True, "3", 3.5, float("nan"), [3], {}):
+            with self.subTest(value=value):
+                data = {} if value is None else {"recenter": value}
+                self.assertIsNone(parse_frame(json.dumps(data)).recenter)
         self.assertIsNone(parse_frame(json.dumps({"timestamp": "x"})).ts_ms)
 
 

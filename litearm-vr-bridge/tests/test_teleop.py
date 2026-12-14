@@ -90,6 +90,19 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual([f["gripActive"] for f in actual],
                          [True, True, False, False, True, True])
 
+    def test_recenter_counter_is_a_control_edge(self) -> None:
+        """`recenter` 变化的那一帧不能被同状态位姿合并掉。"""
+        frames = _LatestFrameQueue(8)
+        for x, recenter in [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (5, 1), (6, 1)]:
+            raw = json.dumps({"recenter": recenter, "rightController": {
+                "gripActive": True, "tracked": True,
+                "position": {"x": x}}})
+            frames.offer_latest(raw, raw, '{"teleopInputFault":"queue_overflow"}')
+        actual = [json.loads(frames.get_nowait()) for _ in range(frames.qsize())]
+        self.assertEqual([f["rightController"]["position"]["x"] for f in actual],
+                         [0, 2, 3, 6])
+        self.assertEqual([f["recenter"] for f in actual], [0, 0, 1, 1])
+
     def test_no_subscriber_counts_as_dropped(self) -> None:
         """**没人订的时候必须计成丢帧。**
 

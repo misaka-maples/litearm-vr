@@ -21,6 +21,7 @@
   - gripActive 上升沿 → 启动（记录当前真实位姿为参考）
   - gripActive 下降沿 → 暂停
   - position/quaternion 为固定握持锚点的绝对位姿输入
+  - 顶层 recenter 计数器变化 → 保持当前位姿、丢弃锚点与缓存样本，等重新握持
   - trigger 上升沿 → 灵巧手握拳，下降沿 → 张开（需 --hand）
 
 用法:
@@ -275,6 +276,9 @@ class TeleopBridge:
         self._timestamp_origin = None
         self._arrival_origin = None
         self._last_frame = None
+        # Header recenter counter of the last accepted frame. None until the first
+        # frame; a change is a tracking-space discontinuity, not hand motion.
+        self._recenter_prev = None
 
         self._trigger_prev = {"left": False, "right": False}   # 稳定状态（消抖后）
         self._trigger_raw = {"left": False, "right": False}    # 原始状态
@@ -304,11 +308,33 @@ class TeleopBridge:
         for side in self._sim.arms():
             self.hold(side, reason)
 
+    @staticmethod
+    def _parse_recenter(value):
+        """`recenter` 帧头 → int；缺失或形状不对时返回 None（按旧帧处理）。"""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        if not np.isfinite(number) or not number.is_integer():
+            return None
+        return int(number)
+
+    def _recenter_received(self, count):
+        """头显换了坐标系：保持当前位姿，丢弃锚点/缓存样本，等重新握持。"""
+        reason = "头显重定位：需松开并重新按 grip"
+        for side in self._sim.arms():
+            self.hold(side, reason)
+            # hold() 在臂已经处于同一保持态时不会再调 arm.hold()；再 pause 一次，
+            # 保证锚点、_pending_hand 和 _last_hand 一定被丢弃（FakeSim 也实现 pause）。
+            self._sim.pause(side)
+        print("[遥操] 收到重定位 #%d：已丢弃握持锚点，等待重新握持" % count,
+              flush=True)
+
     def disconnect(self):
         self.input_fault("输入连接断开")
         self._last_timestamp = None
         self._timestamp_origin = None
         self._arrival_origin = None
+        self._recenter_prev = None
 
     def _apply_real_limits(self, side, arm, state):
         lower, upper = state.get("q_min"), state.get("q_max")
@@ -358,6 +384,15 @@ class TeleopBridge:
                 return
             self._last_timestamp = stamp
         self._last_frame = now
+        # The headset rebases its tracking space and increments this counter in
+        # the same frame. Hold before the per-hand loop so the coordinate jump is
+        # never fed into update_pose as motion.
+        recenter = self._parse_recenter(data.get("recenter"))
+        if recenter is not None:
+            previous = self._recenter_prev
+            self._recenter_prev = recenter
+            if previous is not None and recenter != previous:
+                self._recenter_received(recenter)
         for hand_key, side in HAND_TO_SIDE.items():
             if side not in self._sim.arms():
                 continue

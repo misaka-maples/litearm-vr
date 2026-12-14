@@ -79,6 +79,23 @@ class AnchoredTrackingTests(unittest.TestCase):
         keys.assert_not_called()
         np.testing.assert_allclose(sim.get_joint_states()[1], before[1], atol=1e-12, rtol=0)
 
+    def test_pause_discards_the_anchor_and_cached_samples(self):
+        _, arm = self.make()
+        arm.start([0, 0, 0], IDENTITY_QUAT, 0.)
+        arm.update_pose([.01, 0, 0], IDENTITY_QUAT, DT)
+        self.assertTrue(arm._target.started)
+        self.assertIsNotNone(arm._last_hand)
+
+        arm.pause()
+
+        self.assertFalse(arm._active)
+        self.assertFalse(arm._target.started)
+        self.assertIsNone(arm._pending_hand)
+        self.assertIsNone(arm._last_hand)
+        # Re-anchoring on the next grip starts from the new pose, not the old one.
+        arm.start([1.0, 0, 0], IDENTITY_QUAT, 2 * DT)
+        np.testing.assert_allclose(arm._target.hand_p0, [1.0, 0, 0])
+
     def test_direct_viewer_does_not_step_physics_to_drain_gui_events(self):
         sim, _ = self.make()
         with patch.object(p, "stepSimulation") as step:

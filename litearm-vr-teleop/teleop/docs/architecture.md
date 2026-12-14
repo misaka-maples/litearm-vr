@@ -104,13 +104,19 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
     "gripActive": false, "trigger": 0.0, "tracked": true
   },
   "rightController": { "..." },
-  "timestamp": 1787641468151
+  "timestamp": 1787641468151,
+  "recenter": 0
 }
 ```
 
 - 遥操只取 `rightController`（右手手柄）；`tracked=false` 时跳过该帧
 - `gripActive` 边沿驱动锚定/暂停；`trigger` 为扳机（当前不驱动夹爪）
 - `rotation`（欧拉角，度）当前未使用——遥操只用 `position` + `quaternion`
+- `recenter`：头显重定位计数器。计数器变化的那一帧是不连续点：`TeleopBridge`
+  在喂 `update_pose` **之前**对每只臂 `hold`（保持当前位姿）并 `pause`（丢弃
+  握持锚点、`_pending_hand` 与 `_last_hand`），然后要求操作者松开再按 grip；
+  该帧的位姿跳变绝不会被当成手部位移。没有该字段的旧帧按 0 处理。
+- zenoh 帧队列把 `recenter` 也算进控制边沿签名：计数器变化那一帧不会被同状态位姿合并掉。
 
 ## 频率
 
@@ -125,6 +131,7 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
 
 - **gripActive 上升沿**：启动——记录当前手柄位姿为 delta 参考（不产生本帧增量）
 - **gripActive 下降沿**：暂停——保持现位姿；暂停帧喂零增量（恢复遥操时从平滑小增量起步）
+- **recenter 计数器变化**：保持——丢弃握持锚点与缓存样本，必须重新按 grip 才恢复
 - **扳机**：数据链路保留，夹爪未建模（环境忽略）
 - **速度式 delta**：取手柄相邻两帧位姿差 `prev_ctrl_H⁻¹ @ cur_ctrl_H`，旋转/平移分别
   经轴映射（`axis_remap`/`translation_remap`）映射成本帧末端增量；手柄停 → delta≈0 → 机器人停

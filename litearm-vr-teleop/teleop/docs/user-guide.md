@@ -56,7 +56,31 @@ cp config/teleop.yaml config/my_arm.yaml   # edit this copy, leave the shipped f
    | Right controller `gripActive` pressed | Start / resume (re-anchor) |
    | Right controller `gripActive` released | Pause |
    | Move / rotate the controller | Drive the arm |
+   | Both grips released + hold the left menu button (or both thumbstick clicks) for 1.2 s | Recenter: rotate the tracking frame to the direction you face now |
+   | Release and press `gripActive` again | Re-anchor in the new frame and resume |
    | Trigger | Gripper (the simulation currently ignores it) |
+
+## Recenter after turning to face a new direction
+
+The hand-to-arm mapping is fixed to the tracking space the headset established when
+the client started. If you turn to face the monitor after starting, "push forward"
+no longer means the same direction in the tracking space, so the arm responds in the
+wrong body-relative direction. **Do not restart the client or recalibrate
+`mapping.*`.** Recenter instead:
+
+1. Release both grips.
+2. Hold the **left menu button** for 1.2 s. If the headset system intercepts the
+   menu button, hold **both thumbstick clicks** for 1.2 s instead. Keep the headset
+   tracking and do not look straight up or down.
+3. The controllers vibrate and the headset panel shows the recenter status. The
+   headset rotates the tracking space to your current heading and increments the
+   `recenter` counter in the frame stream.
+4. Release and press `gripActive` again. The arm holds through the coordinate jump
+   and re-anchors on the fresh grip; it never treats the jump as hand motion.
+
+The teleop terminal prints `收到重定位 #N：已丢弃握持锚点，等待重新握持`, and the
+bridge/Studio link panel shows a re-grip hint until the next grip press. The existing
+single/dual and upright/side mapping sets stay valid.
 
 ## Scene visualisation (pybullet window)
 
@@ -71,6 +95,7 @@ cp config/teleop.yaml config/my_arm.yaml   # edit this copy, leave the shipped f
 | The server runs but receives no frames | 1. Is the bridge running (the default source is the middle layer)? 2. Does `--arm-id` match the bridge's `ZENOH_ARM_ID` (a mismatch is silent and simply receives nothing)? 3. Does `--zenoh-connect` point at the bridge's listening endpoint (default `tcp/127.0.0.1:7447`)? 4. Does the terminal print `[诊断] 首帧原始数据`? As a fallback use `--source ws` and connect the headset directly, to confirm the headset is sending |
 | The arm does not move | Press `gripActive` first; the controller must be tracked (keep it in the headset's field of view) |
 | The arm is stuck | Release `gripActive` to pause, return the controller to neutral, press `gripActive` again to re-anchor; watch the terminal for `[持位]` warnings |
+| After turning to face the monitor, forward/left/right feel rotated | Run the recenter gesture (both grips released, hold the left menu or both thumbstick clicks for 1.2 s), then re-press grip. Do not recalibrate `mapping.*` |
 | During large hand motions the arm stops and the terminal repeats `[持位]...[box]` | This is the designed `--ik exact` semantics: the joint speed required by the hand exceeds the box (the intersection of `exact_ik.max_joint_vel` and "travel / dt"), so the controller holds in place instead of delivering a partial result. The warning names whether the joint speed limit or the joint travel is active; the second half says whether the pose is near a singularity, so do not look for a singularity cause when `sigma_min` is normal. To stop later or remove the speed bound, adjust `exact_ik.max_joint_vel` in `config/teleop.yaml` |
 | Motion direction or mirroring is wrong | Adjust the `mapping` section of `config/teleop.yaml` (`axis_remap`, `translation_remap`, `rotation_signs`, `dual_*`) and restart (see `architecture.md`) |
 | Changes to `config/teleop.yaml` have no effect | 1. Check that the `[配置] <path>` line at startup points at the file you edited (`--config` selects another file); 2. the same item was also given on the command line, and the **command line wins**; 3. a misspelled key or wrong indentation silently falls back to the default; `make test-config` reports it |

@@ -173,7 +173,12 @@ def status_lines(snap: dict[str, Any]) -> list[str]:
     processes = snap.get("processes") or {}
 
     forward = "开" if link.get("forward_enabled") else "关"
-    rearm = "  rearm=需重新按 grip" if link.get("rearm_required") else ""
+    if link.get("recenter_required"):
+        rearm = "  recenter=需重新按 grip"
+    elif link.get("rearm_required"):
+        rearm = "  rearm=需重新按 grip"
+    else:
+        rearm = ""
     procs = "  ".join(f"{name}={state}" for name, state in processes.items()) or "—"
 
     return [

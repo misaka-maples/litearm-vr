@@ -93,6 +93,12 @@ class TeleopGovernor:
         self._grip_stable = False
         self._grip_count = 0
 
+        # Headset recenter counter (top-level `recenter` in the frame). None until
+        # the first frame; any later change is a tracking-space discontinuity.
+        self._recenter_last: int | None = None
+        self._recenter_count = 0
+        self._recenter_pending = False
+
         self._last_frame_mono: float | None = None
         self._stalled = False
         self._stall_peak_ms = 0.0
@@ -139,6 +145,8 @@ class TeleopGovernor:
 
         if info is None:
             return
+
+        self._on_recenter_counter(info.recenter)
 
         grip = bool(info.grip)
         if grip != self._grip_raw:
@@ -312,11 +320,53 @@ class TeleopGovernor:
     def rearm_required(self) -> bool:
         return self._rearm_required
 
+    @property
+    def recenter(self) -> int | None:
+        return self._recenter_last
+
+    @property
+    def recenter_count(self) -> int:
+        return self._recenter_count
+
+    @property
+    def recenter_pending(self) -> bool:
+        return self._recenter_pending
+
+    def _on_recenter_counter(self, counter: int | None) -> None:
+        """A changed `recenter` counter invalidates the teleop grip anchor."""
+        if counter is None:
+            return
+        if self._recenter_last is None:
+            self._recenter_last = counter  # first frame: baseline, no event
+            return
+        if counter == self._recenter_last:
+            return
+        self._recenter_last = counter
+        self._on_recenter()
+
+    def _on_recenter(self) -> None:
+        self._recenter_count += 1
+        self._recenter_pending = True
+        self._rearm_required = True
+        self._following = False
+        self._state = (
+            TeleopState.LATCHED if self._ever_followed else TeleopState.IDLE
+        )
+        self._alarms.append(
+            Alarm(
+                "warn",
+                "recenter_received",
+                "头显已重定位：机械臂保持持位，需重新按 grip 才会继续跟随",
+                {"count": self._recenter_count},
+            )
+        )
+
     def _on_grip_rising(self) -> None:
         if not self._enabled:
             # 操作员已停遥操（或急停）；此时按 grip 不应当恢复跟随
             return
         self._rearm_required = False
+        self._recenter_pending = False
         self._following = True
         self._ever_followed = True
         self._state = TeleopState.FOLLOWING

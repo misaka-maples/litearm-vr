@@ -1113,6 +1113,13 @@ class Arm:
         self._active = False
         self._command_velocity = np.zeros(7)
         self._command_q = self._get_q().copy()
+        # A pause discards the grip anchor and every cached hand sample. Recenter
+        # relies on this: the next grip press must re-anchor on the new frame,
+        # never on a pose from before the coordinate jump.
+        self._pending_hand = None
+        self._last_hand = None
+        if getattr(self, "_target", None) is not None:
+            self._target.started = False
 
     def hold(self, reason):
         self.pause()

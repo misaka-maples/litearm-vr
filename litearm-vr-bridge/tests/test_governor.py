@@ -7,10 +7,11 @@ from litearm_vr_bridge.frames import parse_frame
 from litearm_vr_bridge.governor import TeleopGovernor, TeleopState
 
 
-def grip_frame(grip: bool):
-    return parse_frame(
-        json.dumps({"rightController": {"tracked": True, "gripActive": grip}})
-    )
+def grip_frame(grip: bool, recenter: int | None = None):
+    data = {"rightController": {"tracked": True, "gripActive": grip}}
+    if recenter is not None:
+        data["recenter"] = recenter
+    return parse_frame(json.dumps(data))
 
 
 class GovernorTest(unittest.TestCase):
@@ -22,6 +23,11 @@ class GovernorTest(unittest.TestCase):
         for _ in range(count):
             self.now += 0.011
             self.gov.on_frame(self.now, grip_frame(grip))
+
+    def feed_recenter(self, grip: bool, recenter: int, count: int = 3) -> None:
+        for _ in range(count):
+            self.now += 0.011
+            self.gov.on_frame(self.now, grip_frame(grip, recenter))
 
     def test_starts_idle(self) -> None:
         self.assertEqual(self.gov.state, TeleopState.IDLE)
@@ -76,6 +82,60 @@ class GovernorTest(unittest.TestCase):
     def test_alarm_thresholds_are_ordered(self) -> None:
         with self.assertRaises(ValueError):
             TeleopGovernor(warn_ms=500.0, fallback_ms=200.0)
+
+    def test_first_recenter_counter_is_baseline(self) -> None:
+        self.feed_recenter(True, 7)
+        self.assertTrue(self.gov.following)
+        self.assertFalse(self.gov.recenter_pending)
+        self.assertEqual(self.gov.recenter_count, 0)
+        self.assertEqual(self.gov.recenter, 7)
+        self.assertNotIn("recenter_received",
+                         [a.code for a in self.gov.drain_alarms()])
+
+    def test_counter_change_latches_and_needs_a_fresh_grip(self) -> None:
+        self.feed_recenter(True, 0)
+        self.assertTrue(self.gov.following)
+        self.gov.drain_alarms()
+
+        # 头显重定位：同一帧起 grip 已松开（手势要求双手松开）
+        self.feed_recenter(False, 1)
+        self.assertFalse(self.gov.following)
+        self.assertEqual(self.gov.state, TeleopState.LATCHED)
+        self.assertTrue(self.gov.rearm_required)
+        self.assertTrue(self.gov.recenter_pending)
+        self.assertEqual(self.gov.recenter_count, 1)
+        alarms = self.gov.drain_alarms()
+        self.assertIn("recenter_received", [a.code for a in alarms])
+        self.assertEqual(
+            next(a for a in alarms if a.code == "recenter_received").data["count"], 1)
+
+        # 同一计数器不再重复触发
+        self.feed_recenter(False, 1)
+        self.assertEqual(self.gov.recenter_count, 1)
+        self.assertNotIn("recenter_received",
+                         [a.code for a in self.gov.drain_alarms()])
+
+        # 重新按 grip 才恢复，并清掉 recenter 待办
+        self.feed_recenter(True, 1)
+        self.assertTrue(self.gov.following)
+        self.assertFalse(self.gov.rearm_required)
+        self.assertFalse(self.gov.recenter_pending)
+
+    def test_counter_reset_also_requires_a_fresh_grip(self) -> None:
+        # 头显客户端重启后计数器归零：同样是坐标系不连续。
+        self.feed_recenter(True, 5)
+        self.gov.drain_alarms()
+        self.feed_recenter(False, 0)
+        self.assertTrue(self.gov.recenter_pending)
+        self.assertEqual(self.gov.recenter_count, 1)
+        self.assertIn("recenter_received",
+                      [a.code for a in self.gov.drain_alarms()])
+
+    def test_legacy_frames_without_counter_keep_old_behavior(self) -> None:
+        self.feed(True)
+        self.assertTrue(self.gov.following)
+        self.assertFalse(self.gov.recenter_pending)
+        self.assertIsNone(self.gov.recenter)
 
     def test_recovery_does_not_resume_following(self) -> None:
         self.feed(True)

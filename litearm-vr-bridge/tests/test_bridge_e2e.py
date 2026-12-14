@@ -477,6 +477,52 @@ class FallbackTest(unittest.IsolatedAsyncioTestCase):
                 await wait_for(lambda: stack.follow.count("hold") >= 2, timeout=8.0)
 
 
+class RecenterTest(unittest.IsolatedAsyncioTestCase):
+    async def test_recenter_latches_and_needs_a_fresh_grip(self) -> None:
+        async with running_bridge() as stack:
+            status = stack.status
+            async with connect(stack.headset_url()) as headset:
+                for _ in range(3):
+                    await headset.send(frame(True, recenter=0))
+                following = await read_snapshot(
+                    status, lambda s: s["headset"]["following"])
+                self.assertEqual(following["headset"]["recenter"], 0)
+                self.assertFalse(following["headset"]["recenter_pending"])
+                self.assertFalse(following["link"]["recenter_required"])
+
+                # 手势要求双手松开：同一帧带新坐标系和 grip=false。
+                await headset.send(frame(False, recenter=1))
+                snap = await read_snapshot(
+                    status, lambda s: s["link"]["recenter_required"])
+                self.assertEqual(snap["headset"]["recenter"], 1)
+                self.assertTrue(snap["headset"]["recenter_pending"])
+                self.assertTrue(snap["link"]["rearm_required"])
+                self.assertEqual(snap["link"]["recenter_count"], 1)
+                self.assertFalse(snap["headset"]["following"])
+                self.assertEqual(snap["link"]["state"], "latched")
+                self.assertIn("recenter_received",
+                              [e["code"] for e in snap["events"]])
+                # 桥只报状态；hold 由 teleop 自己下发。
+                self.assertEqual(stack.follow.count("hold"), 0)
+                # 带新计数器的原始帧已原样转发给 teleop。
+                self.assertTrue(any('"recenter":1' in f for f in stack.teleop_frames))
+
+                # 同一计数器不再重复触发（重复事件的判据在 governor 单测里钉住；
+                # 这里不再持续读状态队列，避免 50Hz 快照让循环永远读不到空）。
+                for _ in range(3):
+                    await headset.send(frame(False, recenter=1))
+                    await asyncio.sleep(0.01)
+
+                # 重新按 grip → 恢复跟随并清掉 recenter 待办。
+                for _ in range(3):
+                    await headset.send(frame(True, recenter=1))
+                refollow = await read_snapshot(
+                    status, lambda s: s["headset"]["following"])
+                self.assertFalse(refollow["link"]["recenter_required"])
+                self.assertFalse(refollow["headset"]["recenter_pending"])
+                self.assertEqual(refollow["link"]["recenter_count"], 1)
+
+
 class ConsoleActionTest(unittest.IsolatedAsyncioTestCase):
     """上位机 VR 页的五条动作：ports.list / arms.set / config.*。
 

@@ -4,17 +4,20 @@
 
     {
       "timestamp": 1712345678901,          # 头显 Unix 毫秒
+      "recenter": 0,                       # 单调递增的重定位计数器
       "leftController":  {"tracked": bool, "position": {...}, "quaternion": {...},
                           "rotation": {...}, "gripActive": bool, "trigger": float},
       "rightController": { ... }
     }
 
-遥操只用右手（见 vr/teleop），所以 grip 语义取自 rightController。
+遥操只用右手（见 vr/teleop），所以 grip 语义取自 rightController；`recenter`
+是坐标系不连续点：桥把它当成需要重新握持的控制边沿报告给上位机。
 """
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 
 __all__ = ["ControllerState", "FrameInfo", "parse_frame"]
@@ -40,6 +43,7 @@ class FrameInfo:
     ts_ms: float | None = None
     right: ControllerState | None = None
     left: ControllerState | None = None
+    recenter: int | None = None
 
     @property
     def grip(self) -> bool:
@@ -63,6 +67,7 @@ def parse_frame(raw: str) -> FrameInfo:
         ts_ms=normalize_timestamp(data.get("timestamp")),
         right=_controller(data.get("rightController")),
         left=_controller(data.get("leftController")),
+        recenter=_counter(data.get("recenter")),
     )
 
 
@@ -114,3 +119,13 @@ def _number(value: object, *, default: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     return float(value)
+
+
+def _counter(value: object) -> int | None:
+    """`recenter` 必须是整数值；缺失或形状不对时返回 None（旧客户端）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or not number.is_integer():
+        return None
+    return int(number)

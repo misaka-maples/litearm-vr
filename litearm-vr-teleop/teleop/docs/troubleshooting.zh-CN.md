@@ -167,6 +167,9 @@ CAN 版是「安全停止 + 高刚度持位」。别混用。
 | `ImportError: 数据源 zenoh 需要 eclipse-zenoh` | metavr-arm 环境没装它（`vr_source` 是延迟 import，只有走 zenoh 时才炸） | `~/venvs/metavr-arm/bin/python -m pip install eclipse-zenoh`（或 `bash environments/setup.sh` 重建）；也可以 `--source ws` 绕过 |
 | 终端刷「队列已满…丢弃当前帧」 | IK 跟不上帧率（zenoh 帧队列深度 64） | 偶发（掉帧追赶）可忽略；持续说明本机在别处卡了（RViz2 / 日志 / CPU 被抢），或换更快的 IK 后端 |
 | 手柄数据完全冻结 | ① 头显未佩戴/手柄不在视野；② 客户端长时间运行卡死 | ① 确认佩戴+手柄在视野；② 客户端重连 |
+| 重定位后机械臂保持不动，终端打印 `收到重定位` | 正常：头显换了跟踪坐标系，旧的握持锚点已失效 | 松开再重新按 gripActive，在新锚点上恢复跟随。不需要重标定 mapping |
+| 重定位手势没反应 | ① 还有 grip 按着；② 头显不在跟踪；③ 头低/抬到接近正上/正下；④ 长按不足 1.2 秒；⑤ 菜单键被头显系统截走 | 双手松开 grip、保持头显跟踪、长按左手菜单键至少 1.2 秒；菜单键被系统占用的设备改用**同时长按两个摇杆键** |
+| 重定位后链路卡显示「需重新按 grip」 | 桥看到了 `recenter` 计数器变化，在操作者重新锚定前保持持位 | 松开再按 grip；新的握持边沿会清掉提示 |
 | 机械臂乱摆/振荡 | 增量基于实际位姿做全量追赶 + 平滑滞后 | 已修：增量基于上帧目标（手柄停即停）；若复现检查 `robot_moving_H` 逻辑 |
 | 陷入奇异 | 臂伸直位等构型 sigma_min→0 | 见 architecture.md"遥操语义"；操作上：暂停→手柄回中立→重新开始 |
 | 启动时 `Address already in use`（8765） | ① 旧服务端孤儿进程占端口；② `--source ws` 时与桥抢 8765 | ① `./launch/stop_teleop.sh`（或 pkill -f ws_echo_server）；② 用 `--source ws` 时别让桥同时听 8765，或改用别的 `--port`。⚠ 默认的 zenoh 模式**不占** 8765，启动脚本也不会去查这个端口 |

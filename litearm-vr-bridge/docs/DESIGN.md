@@ -113,6 +113,8 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
     "latency_ms": 18,
     "last_frame_age_ms": 4,
     "following": true,
+    "recenter": 0,
+    "recenter_pending": false,
     "frames": 128450
   },
   "arm": {
@@ -141,6 +143,9 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 | `headset.online` | 最近一帧是否在阈值内（见 6.3） |
 | `headset.latency_ms` | 端到端延迟 = 收到帧时刻 − 帧内 `timestamp`（无线段） |
 | `headset.following` | 是否处于跟随（由 grip 语义推断） |
+| `headset.recenter` | 头显最近一帧报的 `recenter` 计数器；`null` = 旧客户端没有这个字段 |
+| `headset.recenter_pending` | 头显重定位后、操作者重新按 grip 之前为 `true` |
+| `link.recenter_required` | 同上，供链路卡直接判断；`link.recenter_count` 是本次进程收到的重定位次数 |
 | `arm.side` | 这条臂装在哪一侧：`left` / `right`（决定由哪只手柄驱动） |
 | `arm.device` / `arm.gripper` | 桥认的臂硬件口 / 该臂夹爪的 CAN 口；`device_source` = `config`（装机写的）或 `record`（操作员确认的） |
 | `arm.commands` | 控制通道自述：桥发出去的命令有没有被接住（**不是**下游状态） |
@@ -372,6 +377,12 @@ IDLE ──帧到达──▶ FOLLOWING ──grip 松开──▶ LATCHED
   │                 └──无帧 > 500ms──▶ FALLBACK
   └──────────────全链路停止───────────────┘
 ```
+
+**重定位（`recenter`）**：头显帧头里的 `recenter` 计数器变化表示跟踪坐标系已经换了。
+桥把这一帧当成控制边沿：状态转到 LATCHED（首次跟随前是 IDLE），`rearm_required` 与
+`recenter_required` 置位，并报一条 `recenter_received` 事件；操作者重新按 grip
+（grip 上升沿）后清除。桥只报状态，不额外向跟随服务发 `hold` —— teleop 自己会在
+同一帧保持并重新锚定，重复下发只会多一条可能失败的命令。
 
 ### 6.5 归属判定（owner）
 

@@ -981,6 +981,9 @@ class Bridge:
                 "following": self.governor.following,
                 "grip": self.governor.grip_held,
                 "tracked": bool(metrics.last_info and metrics.last_info.tracked),
+                # 头显最近一次报的 `recenter` 计数器与"尚未重新握持"的待办状态。
+                "recenter": self.governor.recenter,
+                "recenter_pending": self.governor.recenter_pending,
                 "frames": metrics.frames,
                 "bad_frames": metrics.bad_frames,
                 "frames_forwarded": metrics.frames_forwarded,
@@ -1034,6 +1037,8 @@ class Bridge:
                 "enabled": self.governor.enabled,
                 "forward_enabled": self._forward_enabled,
                 "rearm_required": self.governor.rearm_required,
+                "recenter_required": self.governor.recenter_pending,
+                "recenter_count": self.governor.recenter_count,
                 "warn_ms": self.cfg.frame_warn_ms,
                 "fallback_ms": self.cfg.frame_fallback_ms,
             },

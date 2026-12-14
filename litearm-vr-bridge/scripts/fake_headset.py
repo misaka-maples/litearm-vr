@@ -235,6 +235,7 @@ def _status_line(snap: dict) -> str:
         f"臂={arm.get('state') or '—'}",
         f"链路={link.get('state')}",
         f"转发开关={'开' if link.get('forward_enabled') else '关'}",
+        f"重定位={'需重新按 grip' if link.get('recenter_required') else '—'}",
         f"兜底={'生效' if fallback.get('active') else '否'}",
     ]
     procs = " ".join(f"{name}={state}" for name, state in sorted(processes.items()))

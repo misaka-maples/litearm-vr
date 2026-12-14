@@ -125,6 +125,7 @@ Order of operations:
 4. Headset controller:
    - **press grip = start following, release grip = pause**
    - **press trigger = close gripper (make a fist), release trigger = open gripper**
+   - **both grips released + hold the left menu button (or both thumbstick clicks) for 1.2 s = recenter** to the current facing; release and press grip again to resume. The link panel shows "re-grip required" until you do. No `mapping.*` recalibration is needed.
 
 > The first grip press runs `movej` back to the zero position first, then starts following. This is the arm's own motion, not real-time controller input.
 > Make sure the arm is powered, nobody is in the workspace, and the emergency stop is within reach before pressing.
