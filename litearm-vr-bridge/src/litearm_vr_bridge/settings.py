@@ -90,6 +90,8 @@ class Setting:
     doc: str = ""
     writable: bool = True
     locked_why: str | None = None
+    #: 兼容旧键：仍从覆盖层 / 环境读取，但不进 `config.schema`（页面上不再出现）。
+    hidden: bool = False
 
     @property
     def section(self) -> str:
@@ -117,8 +119,15 @@ SETTINGS: tuple[Setting, ...] = (
     ),
     Setting(
         "machine.side", "bool", "teleop_side", ("TELEOP_SIDE", "TELEOP_UPRIGHT"),
+        APPLY_RESTART, hidden=True,
+        doc="已弃用的兼容键（旧覆盖层仍生效）：单臂安装方向；新页面改用 machine.mount",
+    ),
+    Setting(
+        "machine.mount", "enum", "teleop_mount",
+        ("TELEOP_DUAL", "TELEOP_SIDE", "TELEOP_UPRIGHT", "TELEOP_DUAL_UPRIGHT"),
         APPLY_RESTART,
-        doc="单臂安装方向：true = 水平侧装（左槽 / 左手柄），false = 正装（右槽 / 右手柄）",
+        values=("single_side", "single_upright", "dual_side", "dual_upright"),
+        doc="整机构型：单/双臂 × 侧装/正装；保存后需重启桥",
     ),
     Setting(
         "machine.viewer", "enum", "teleop_viewer", ("TELEOP_VIEWER",),
@@ -223,6 +232,27 @@ SETTINGS: tuple[Setting, ...] = (
 )
 
 BY_PATH: dict[str, Setting] = {spec.path: spec for spec in SETTINGS}
+
+#: `machine.mount` 展开成四个环境变量。四个都写：旧覆盖层残留的
+#: `TELEOP_UPRIGHT=1` 会在重启后把 `single_side` 静默翻成正装。
+MOUNT_ENV: dict[str, dict[str, str]] = {
+    "single_side": {
+        "TELEOP_DUAL": "0", "TELEOP_SIDE": "1",
+        "TELEOP_UPRIGHT": "0", "TELEOP_DUAL_UPRIGHT": "0",
+    },
+    "single_upright": {
+        "TELEOP_DUAL": "0", "TELEOP_SIDE": "0",
+        "TELEOP_UPRIGHT": "1", "TELEOP_DUAL_UPRIGHT": "0",
+    },
+    "dual_side": {
+        "TELEOP_DUAL": "1", "TELEOP_SIDE": "1",
+        "TELEOP_UPRIGHT": "0", "TELEOP_DUAL_UPRIGHT": "0",
+    },
+    "dual_upright": {
+        "TELEOP_DUAL": "1", "TELEOP_SIDE": "1",
+        "TELEOP_UPRIGHT": "1", "TELEOP_DUAL_UPRIGHT": "1",
+    },
+}
 
 
 # ── 覆盖层文件 ──────────────────────────────────────────────────────────────
@@ -383,6 +413,9 @@ def apply_overrides_to_env(
         except SettingsError as exc:
             log.warning("覆盖层里的 %s 不合规，忽略：%s", spec.path, exc)
             continue
+        if spec.path == "machine.mount":
+            out.update(MOUNT_ENV[value])
+            continue
         out[primary] = _env_text(spec, value)
         if spec.path == "machine.side":
             # `TELEOP_UPRIGHT` 是同一个意思的另一种写法，且判据里压过 TELEOP_SIDE。
@@ -419,6 +452,8 @@ def entries(
     pending = set(pending_restart)
     out: list[dict[str, Any]] = []
     for spec in SETTINGS:
+        if spec.hidden:
+            continue
         out.append(
             {
                 "path": spec.path,

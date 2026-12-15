@@ -256,6 +256,34 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertIn("--upright", argv)
         self.assertNotIn("--side", argv)
 
+    def test_machine_mount_override_controls_argv_and_side(self) -> None:
+        cases = {
+            "single_side": ({"--side"}, {"--dual", "--upright"}, "left", True),
+            "single_upright": ({"--upright"}, {"--dual", "--side"}, "right", False),
+            "dual_side": ({"--dual"}, {"--upright"}, "", None),
+            "dual_upright": ({"--dual", "--upright"}, {"--side"}, "", None),
+        }
+        for mount, (must, must_not, side, teleop_side) in cases.items():
+            with self.subTest(mount=mount):
+                cfg = Config.from_env(self.env(), overrides={"machine.mount": mount})
+                argv = cfg.processes["teleop"].argv
+                self.assertTrue(must <= set(argv))
+                self.assertFalse(must_not & set(argv))
+                self.assertEqual(cfg.teleop_mount, mount)
+                self.assertEqual(cfg.arm_side, side)
+                if teleop_side is not None:
+                    self.assertIs(cfg.teleop_side, teleop_side)
+
+    def test_machine_mount_override_clears_stale_upright(self) -> None:
+        cfg = Config.from_env(
+            self.env(TELEOP_UPRIGHT="1"),
+            overrides={"machine.mount": "single_side"},
+        )
+        argv = cfg.processes["teleop"].argv
+        self.assertIn("--side", argv)
+        self.assertNotIn("--upright", argv)
+        self.assertEqual(cfg.teleop_mount, "single_side")
+
     def test_real_left_override(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_REAL_LEFT="127.0.0.1:9002"))
         argv = cfg.processes["teleop"].argv

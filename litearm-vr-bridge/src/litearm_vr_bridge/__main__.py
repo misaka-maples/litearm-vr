@@ -123,6 +123,7 @@ def _config_summary(cfg: Config, manifest: Manifest | None = None) -> dict[str, 
         # up.sh 靠它分档：接真机就不自动拉起上游，要先让人确认
         "real_arm": cfg.real_arm,
         "arm_side": cfg.arm_side,
+        "arm_mount": cfg.teleop_mount,
         "arm_device": (manifest_record.device if manifest_record else ""),
         "arm_gripper": (manifest_record.gripper if manifest_record else ""),
         "log_level": cfg.log_level,

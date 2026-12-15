@@ -245,6 +245,8 @@ class Config:
     # 没托管 teleop），页面上的配置面仍要能如实显示意图。
     teleop_real: bool = True
     teleop_side: bool = True          # 默认单臂水平侧装（origin/main 起的构型）
+    #: 整机构型：single_side / single_upright / dual_side / dual_upright
+    teleop_mount: str = "single_side"
     teleop_viewer: str = "gui"
     teleop_hand: bool = False
     teleop_gripper: bool = False
@@ -386,6 +388,16 @@ class Config:
         follow_endpoint = format_endpoint(follow_host, follow_port)
 
         dual, single_upright = _mount_kind(e)
+        dual_upright = dual and (
+            _bool(e, "TELEOP_UPRIGHT", False)
+            or _bool(e, "TELEOP_DUAL_UPRIGHT", False)
+        )
+        teleop_mount = (
+            "dual_upright" if dual_upright
+            else "dual_side" if dual
+            else "single_upright" if single_upright
+            else "single_side"
+        )
         teleop_gripper = _bool(e, "TELEOP_GRIPPER", False)
         # 夹爪 CAN 口：显式写了 `GRIPPER_CAN` 就算"这条臂有夹爪"（汇总服务要轮询它，
         # 臂映射卡要显示它），与 teleop 是否经它下发开合命令是两件事 ——
@@ -416,6 +428,7 @@ class Config:
             # 也是"切成正装"的写法，判据必须与 `_mount_kind()` 一致，否则页面上
             # 显示"水平侧装"、实际命令行却是 `--upright`（改回侧装还会被当成没改动）。
             teleop_side=(_bool(e, "TELEOP_SIDE", True) if dual else not single_upright),
+            teleop_mount=teleop_mount,
             teleop_viewer=_viewer(e),
             teleop_hand=_bool(e, "TELEOP_HAND", False),
             teleop_gripper=teleop_gripper,

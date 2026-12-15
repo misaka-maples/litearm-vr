@@ -153,6 +153,31 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(record.gripper, "can7")
         self.assertEqual(record.source, "record")
 
+    def test_config_side_beats_a_stale_recorded_side(self) -> None:
+        """mount 改了、桥重启后，arms.json 里旧的 side 不能继续盖住新构型。"""
+        self.path.write_text(
+            json.dumps(
+                {"version": 1, "arms": {"armA": {"side": "left", "device": "/dev/ttyACM0"}}}
+            ),
+            encoding="utf-8",
+        )
+        cfg = replace(self.cfg, arm_side="right")
+        manifest = Manifest.load(cfg)
+        record = manifest.record("armA")
+        assert record is not None
+        self.assertEqual(record.side, "right")
+
+    def test_dual_mount_clears_a_stale_recorded_side(self) -> None:
+        self.path.write_text(
+            json.dumps({"version": 1, "arms": {"armA": {"side": "left"}}}),
+            encoding="utf-8",
+        )
+        cfg = replace(self.cfg, arm_side="")
+        manifest = Manifest.load(cfg)
+        record = manifest.record("armA")
+        assert record is not None
+        self.assertEqual(record.side, "")
+
     def test_unknown_arms_in_file_are_ignored(self) -> None:
         self.path.write_text(
             json.dumps({"arms": {"armZ": {"device": "/dev/x"}}}), encoding="utf-8"

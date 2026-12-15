@@ -133,10 +133,12 @@ class Manifest:
         if resolved is not None:
             for key, record in _read_records(resolved, known=set(records)).items():
                 base = records[key]
-                # 文件里缺的字段回落到 config（手写的记录可能只写了 device）
+                # 文件里缺的字段回落到 config（手写的记录可能只写了 device）。
+                # 当前这条臂的 side 以 config 为准：mount 改了、桥重启后，
+                # arms.json 里旧的 side 不能继续盖住新构型（issue #31/#29）。
                 records[key] = replace(
                     record,
-                    side=record.side or base.side,
+                    side=cfg.arm_side if key == arm_id else (record.side or base.side),
                     device=record.device or base.device,
                     gripper=record.gripper or base.gripper,
                 )

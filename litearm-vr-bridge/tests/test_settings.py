@@ -79,6 +79,40 @@ class OverridesFileTest(unittest.TestCase):
         self.assertEqual(env["LOG_LEVEL"], "DEBUG")
         self.assertEqual(env["TELEOP_SIDE"], "1")
 
+    def test_mount_expands_all_four_variables(self) -> None:
+        expected = {
+            "single_side": ("0", "1", "0", "0"),
+            "single_upright": ("0", "0", "1", "0"),
+            "dual_side": ("1", "1", "0", "0"),
+            "dual_upright": ("1", "1", "1", "1"),
+        }
+        for mount, values in expected.items():
+            with self.subTest(mount=mount):
+                # 覆盖层里残留的旧 TELEOP_UPRIGHT 必须被四个变量一起盖掉。
+                env = settings.apply_overrides_to_env(
+                    {"TELEOP_UPRIGHT": "1"}, {"machine.mount": mount}
+                )
+                self.assertEqual(
+                    (env["TELEOP_DUAL"], env["TELEOP_SIDE"],
+                     env["TELEOP_UPRIGHT"], env["TELEOP_DUAL_UPRIGHT"]),
+                    values,
+                )
+
+    def test_mount_beats_the_legacy_side_key(self) -> None:
+        env = settings.apply_overrides_to_env(
+            {}, {"machine.side": True, "machine.mount": "dual_upright"}
+        )
+        self.assertEqual(env["TELEOP_DUAL"], "1")
+        self.assertEqual(env["TELEOP_SIDE"], "1")
+        self.assertEqual(env["TELEOP_UPRIGHT"], "1")
+        self.assertEqual(env["TELEOP_DUAL_UPRIGHT"], "1")
+
+    def test_mount_roundtrips_in_the_overrides_file(self) -> None:
+        settings.save_overrides(self.path, {"machine.mount": "dual_side"})
+        self.assertEqual(
+            settings.load_overrides(self.path), {"machine.mount": "dual_side"}
+        )
+
 
 class SchemaViewTest(unittest.TestCase):
     def test_entries_mark_source_and_pending(self) -> None:
@@ -100,6 +134,21 @@ class SchemaViewTest(unittest.TestCase):
         self.assertEqual(entries["machine.real"]["source"], "default")
         self.assertFalse(entries["bridge.host"]["writable"])
         self.assertIsNotNone(entries["bridge.host"]["locked_why"])
+
+    def test_schema_publishes_mount_and_hides_the_legacy_side(self) -> None:
+        entries = {
+            entry["path"]: entry
+            for entry in settings.entries(Config(), {}, {}, {})
+        }
+        mount = entries["machine.mount"]
+        self.assertEqual(mount["kind"], "enum")
+        self.assertEqual(
+            mount["values"],
+            ["single_side", "single_upright", "dual_side", "dual_upright"],
+        )
+        self.assertEqual(mount["value"], "single_side")
+        self.assertEqual(mount["apply"], "restart")
+        self.assertNotIn("machine.side", entries)
 
     def test_schema_lists_overrides_file(self) -> None:
         result = settings.schema(
@@ -227,9 +276,9 @@ class ConfigOverridesTest(unittest.TestCase):
         self.assertFalse(cfg.teleop_side)
         entry = next(
             item for item in settings.entries(cfg, {}, {}, cfg.base_env)
-            if item["path"] == "machine.side"
+            if item["path"] == "machine.mount"
         )
-        self.assertFalse(entry["value"])
+        self.assertEqual(entry["value"], "single_upright")
 
     def test_gripper_defaults(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_GRIPPER="1"))
