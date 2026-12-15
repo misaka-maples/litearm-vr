@@ -249,7 +249,7 @@ class Stm32Arm:
 
 
 class ArmFollowServer:
-    """接收 VR JSON, 串行驱动 STM32 真机。slew/限位照搬 arm_follow_server.py。"""
+    """接收 VR JSON, 串行驱动 STM32 真机。"""
 
     # 静止保持（粘滞设定点）：目标逐轴几乎不变则冻结到锚点，滤掉上位机残余的
     # 目标随机游走漂移；一旦变化超 BREAK_EPS 立即破冰。源头(仿真)已加静止死区时
@@ -317,7 +317,7 @@ class ArmFollowServer:
             raise ValueError("跟随配置限位与固件限位没有交集")
         self._q_min, self._q_max = lower, upper
 
-    # ---- slew/限位 (照搬 arm_follow_server.py) ----
+    # ---- slew/限位 ----
     def _clamp_to_joint_limits(self, q):
         out, clamped = [], []
         for i in range(7):
@@ -349,7 +349,7 @@ class ArmFollowServer:
         if dev < self.REST_EPS:              # 几乎不动 → 累计到阈值后冻结
             self._hold_count += 1
             if self._hold_count >= self.HOLD_FRAMES:
-                self._dq_cmd = [0.0] * 7     # 冻结时清速度前馈(jf/js 发 dq)
+                # 只冻结输入目标。限速后的指令可能还在追赶，由 _slew_target 到位后清零速度。
                 return list(self._anchor)
         else:
             self._hold_count = 0             # 边缘带内：照常跟随（避免双死区）
@@ -363,24 +363,17 @@ class ArmFollowServer:
             dv_max = a_limit * safe_dt
             diff = raw_target[i] - self._q_cmd[i]
             v = self._dq_cmd[i]
-            if abs(diff) < 1e-5 and abs(v) < dv_max:
-                self._q_cmd[i] = raw_target[i]
-                self._dq_cmd[i] = 0.0
-                continue
-            stopping_dist = (v * v) / (2.0 * a_limit)
-            if (diff * v > 0.0) and abs(diff) <= stopping_dist:
-                desired_v = 0.0
-            else:
-                desired_v = math.copysign(v_limit, diff)
-            dv = max(-dv_max, min(dv_max, desired_v - v))
-            v = max(-v_limit, min(v_limit, v + dv))
-            step = v * safe_dt
-            if diff * step > 0.0 and abs(step) >= abs(diff):
-                self._q_cmd[i] = raw_target[i]
-                self._dq_cmd[i] = 0.0
-            else:
-                self._q_cmd[i] += step
-                self._dq_cmd[i] = v
+            # 连续参考点不能当作逐帧停靠点。求满足下式的最大跟踪速度：
+            # |v| * dt + v² / (2a) <= |diff|，为下一帧之后的制动留出行程。
+            # 有理化正根，避免小位移时两个相近的数相减。
+            distance = abs(diff)
+            root = math.sqrt(dv_max ** 2 + 2.0 * a_limit * distance)
+            speed = 2.0 * a_limit * distance / (root + dv_max)
+            desired_v = math.copysign(min(v_limit, speed), diff)
+            # 目标反向时仍按加速度约束减速。位置和速度前馈取自同一步积分。
+            v = max(v - dv_max, min(v + dv_max, desired_v))
+            self._q_cmd[i] += v * safe_dt
+            self._dq_cmd[i] = v
         return list(self._q_cmd)
 
     # ---- 命令处理 ----
@@ -454,7 +447,7 @@ class ArmFollowServer:
                             print("[真机] 目标超出关节限位, 已 clamp: %s" % detail,
                                   flush=True)
                     q7 = self._sticky_hold(q7)   # 静止保持：目标几乎不变则冻结去漂移
-                    now = time.time()
+                    now = time.monotonic()
                     dt = 0.05 if self._last_t is None else max(1e-4, min(0.05, now - self._last_t))
                     self._last_t = now
                     if self._q_cmd is None:
