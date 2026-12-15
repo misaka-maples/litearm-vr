@@ -343,6 +343,28 @@ class TeleopActionTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(snap["link"]["forward_enabled"])
 
+    async def test_teleop_start_reports_unwritable_process_log_dir(self) -> None:
+        """进程起不来时 `teleop.start` 要失败并说出原因，不能只进 journal（issue #27）。
+
+        现场形态：用户级安装把 `PROCESS_LOG_DIR` 指到不可写的 `/var/log/...`，
+        supervisor 打不开日志文件就直接不 spawn，而旧回执照样 `ok: true` ——
+        上位机只看到"点了没反应"。
+        """
+        with tempfile.NamedTemporaryFile() as not_a_dir:
+            follow = ProcessSpec(name="follow_server", argv=("python3", "-c", "pass"))
+            async with running_bridge(
+                processes={"follow_server": follow},
+                process_log_dir=Path(not_a_dir.name),
+                wait_teleop=False,
+            ) as stack:
+                reply = await stack.status.call({"action": "teleop.start"})
+
+                self.assertIsNotNone(reply)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["code"], "ProcessStartFailed")
+                self.assertIn("follow_server", reply["error"]["message"])
+                self.assertIn("日志文件打不开", reply["error"]["message"])
+
     async def test_estop_sends_stop_and_stops_forwarding(self) -> None:
         async with running_bridge() as stack:
             status = stack.status

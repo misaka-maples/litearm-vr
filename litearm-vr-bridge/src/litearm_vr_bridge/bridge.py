@@ -356,7 +356,20 @@ class Bridge:
             # 下面还在 await 的时候就把命令抽走发出去。真机上 follow_server 要等 STM32
             # 状态帧、几秒后才 listen，那条 start 会直接打在没监听的端口上丢掉
             # （实测过：start_failed，跟随服务日志里从头到尾没有 start）。
-            started = await self._ensure_processes(viewer=viewer)
+            started, failures = await self._ensure_processes(viewer=viewer)
+            # 关键进程起不来 = 这次遥操根本不会动。以前失败只进 journal / events，
+            # 回执照样 ok=true，上位机只能看到"点了没反应"（issue #27：用户级安装把
+            # PROCESS_LOG_DIR 指到不可写的 /var/log，follow_server 与 teleop 都没起来）。
+            critical = [f for f in failures
+                        if f["process"] in ("teleop", "follow_server")]
+            if critical:
+                self._forward_enabled = False
+                message = "；".join(f"{f['process']}：{f['error']}" for f in critical)
+                message = f"进程启动失败，遥操未开始 —— {message}"
+                self._add_event("danger", "teleop_start_failed", message,
+                                {"processes": critical})
+                return _receipt_error("ProcessStartFailed", message,
+                                      {"processes": critical})
             self.governor.on_teleop_start(now_mono)
             # 状态与事件先一起落地，别让中间的快照出现"已开始但没事件"
             self._flush_alarms()
@@ -803,14 +816,21 @@ class Bridge:
         self._add_event("warn", "action_failed", message)
         return _receipt_error(code, message)
 
-    async def _ensure_processes(self, *, viewer: str | None = None) -> list[str]:
+    async def _ensure_processes(
+        self, *, viewer: str | None = None
+    ) -> tuple[list[str], list[dict[str, str]]]:
         """teleop.start 时把链路需要的进程拉起来（只在配了命令时生效）。
+
+        返回 `(started, failures)`：`started` 是这次真的拉起来的；`failures` 是没起来
+        的进程及原话。**失败不能只记事件** —— `teleop.start` 的回执要如实带上它，
+        否则上位机只能看到"点了没反应"（issue #27）。
 
         `viewer` 只作用于**本次拉起**的 teleop：把命令行里 `--viewer` 的值换掉
         （见 `replace_viewer`），不改配置里的那份。进程已经在跑时不重启它 ——
         窗口是启动那一刻决定的。
         """
         started: list[str] = []
+        failures: list[dict[str, str]] = []
         # 先跟随服务，再状态汇总，最后 teleop：teleop 首次按 grip 会 movej 回 q_home
         # 再跟随真机，而它的真机客户端一启动就去连 9001 —— 所以要等 9001 真的在听了
         # 再拉 teleop。汇总服务只读轮询，晚一点/早一点都能自己重连，但它报的是
@@ -825,6 +845,8 @@ class Bridge:
                     argv = replace_viewer(spec.argv, viewer)
             reply = await self._start_process(name, argv=argv)
             if not reply.get("ok"):
+                failures.append({"process": name,
+                                 "error": str(reply.get("error") or "启动失败")})
                 continue
             started.append(name)
             if name == "follow_server":
@@ -834,7 +856,7 @@ class Bridge:
                     8.0,
                     alive=lambda: self.supervisor.running("follow_server"),
                 )
-        return started
+        return started, failures
 
     async def _wait_for_port(
         self,

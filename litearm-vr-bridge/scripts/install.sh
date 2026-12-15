@@ -111,6 +111,17 @@ fi
 if [ "$MODE" = system ]; then
   mkdir -p /var/log/litearm-vr-bridge
   chown "$RUN_USER" /var/log/litearm-vr-bridge 2>/dev/null || true
+else
+  # 用户级安装写不了 /var/log。模板里的 /var/log 是系统级装的默认值；用户级这里
+  # 换成这个用户自己的状态目录并建好（issue #27：以前只在系统模式建目录，用户级
+  # 照抄模板后 follow_server / teleop 一启动就 Permission denied）。
+  # **只改还是出厂默认值的那一行** —— 操作员自己写过的路径一律不动。
+  USER_LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/litearm-vr-bridge/logs"
+  if grep -q '^PROCESS_LOG_DIR=/var/log/litearm-vr-bridge$' "$ENV_DST"; then
+    sed -i "s#^PROCESS_LOG_DIR=/var/log/litearm-vr-bridge\$#PROCESS_LOG_DIR=$USER_LOG_DIR#" "$ENV_DST"
+    note 配置 "PROCESS_LOG_DIR：/var/log 用户级不可写，改为 $USER_LOG_DIR"
+  fi
+  mkdir -p "$USER_LOG_DIR"
 fi
 
 # ── 4. systemd 单元 ─────────────────────────────────────────────────────────

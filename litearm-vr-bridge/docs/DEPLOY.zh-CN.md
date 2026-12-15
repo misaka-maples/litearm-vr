@@ -112,6 +112,12 @@ journalctl -u litearm-vr-bridge -f
 写进 drop-in；手工装就自己加，或者干脆用 `--user`（用户级服务天然继承图形会话，
 再补一句 `loginctl enable-linger $USER` 就能开机自启）。
 
+用户级服务还写不了 `/var/log`，所以 `install.sh --user` 会把模板里的
+`PROCESS_LOG_DIR=/var/log/litearm-vr-bridge` 换成
+`$XDG_STATE_HOME/litearm-vr-bridge/logs`（通常是
+`~/.local/state/litearm-vr-bridge/logs`）并建好目录。自己写过的路径不动；
+手工安装的话，记得自己改 env 里的那一行。
+
 **env 文件的格式**：`KEY=VALUE`，一行一个，注释要**单独占一行**（不支持行尾注释），
 值里有空格可加引号。这不是随便定的 —— systemd 的 `EnvironmentFile=` 就是这么读的，
 `up.sh` 用的是同一套语义，两边必须一致。别写 `$(...)`：那不是 shell。

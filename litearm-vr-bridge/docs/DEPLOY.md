@@ -132,6 +132,13 @@ has no `DISPLAY` by default. `install.sh` writes the current session's
 `--user` (a user service inherits the graphical session, and
 `loginctl enable-linger $USER` makes it start at boot).
 
+A user-level service also cannot write `/var/log`, so `install.sh --user`
+replaces the template's default `PROCESS_LOG_DIR=/var/log/litearm-vr-bridge`
+with `$XDG_STATE_HOME/litearm-vr-bridge/logs` (usually
+`~/.local/state/litearm-vr-bridge/logs`) and creates it. A path you set
+yourself is left untouched; if you install by hand, change that line in the
+env file yourself.
+
 **Env file format**: `KEY=VALUE`, one per line, comments must occupy a **whole
 line** (trailing comments are not supported), and values containing spaces may
 be quoted. This is not arbitrary — systemd's `EnvironmentFile=` reads it this
