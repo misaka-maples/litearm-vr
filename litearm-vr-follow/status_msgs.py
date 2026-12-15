@@ -140,7 +140,7 @@ class ArmStatus:
 class GripperStatus:
     """夹爪 DM 电机的状态：**实测**（开合 + 弧度/扭矩/使能/错误码）+ **命令意图**。
 
-    ⚠ `ratio` **由发布端算**（`litegrip.teleop.rad_to_openness`）。理由与 litegrip 的
+    ⚠ `ratio` **由发布端算**（`litegrip_compat.rad_to_openness`）。理由与 litegrip 的
     线上设计同源（`teleop.py` 的 "Why the wire carries `openness` and not radians"）：
     每个夹爪有各自的零点、方向与行程标定，**原始角度在对面没有意义** —— 下游各自拿
     常量去换算，就一定会有一方用的是别人的标定。这台机器上真发生过：服务端按 A 标定

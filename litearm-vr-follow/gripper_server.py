@@ -10,7 +10,8 @@
 闭合斜坡、保活位置环顶死、`open()` 在第一个 0.25s 窗口被判堵转收工）都在那一层，见
 `docs/gripper-jitter-analysis.md`。本服务照 **litegrip-cpp 的 `ControlLoop`**（同一套设计
 也用在 ros2_control 与 lerobot 侧，见 `docs/gripper-control-loop-rewrite.md`）自己跑
-**一条 ~200Hz 的控制环**，SDK 只用来发 `send_mit_frame`（专家级、公开入口）：
+**一条 ~200Hz 的控制环**，SDK 只用来发 MIT 帧（1.x 的 `send_mit_frame`；新版收成
+私有入口，由 `litegrip_compat.py` 补回，SDK 本身不改）：
 
   上层只投**目标角度**（`close` → 标定闭合限位；`open` → 标定张开限位），环每拍自己做：
 
@@ -67,24 +68,17 @@ CAN 接口需先 up（1Mbps classic），例如:
 """
 import argparse
 import json
-import os
 import socket
-import sys
 import threading
 import time
 
-# 直接跑源码树时，把 SDK 的 src 目录加入 sys.path（装了包就不需要）。
-_SDK_SRC = os.environ.get("LITEGRIP_SDK") or os.path.expanduser(
-    "~/sl/litegrip-python/src")
-if os.path.isdir(_SDK_SRC) and _SDK_SRC not in sys.path:
-    sys.path.insert(0, _SDK_SRC)
-
-from litegrip import LiteGrip, LiteGripError  # noqa: E402
+# SDK 的定位与 1.x 入口对齐都在兼容层里（随包 `vendor/litegrip` + `LiteGrip`
+# 包装）；控制环只 import 这里，换 SDK 版本不必改本文件。
 #: 开合比例的**权威定义**在 SDK 里（别在这儿另写一个：同一台机器上两份换算必然漂）。
 #: `rad_to_openness` 按**完整标定行程**归一（|open-closed|×rad_to_mm），故 `open()`
 #: 走到工作行程时比例 ≈ 工作行程/完整行程（出厂标定下 80/86 ≈ 0.93），不是 1.0
 #: —— 那是「占完整标定行程多少」的语义，不是「离全开还差多少」。
-from litegrip.teleop import rad_to_openness  # noqa: E402
+from litegrip_compat import LiteGrip, LiteGripError, rad_to_openness  # noqa: E402
 
 SPEED_MM_S = 100.0    #: 命令轨迹的**推进速度上限**（mm/s，开口量）
 #: 闭合侧的**力矩预算**（N）。**夹持力就是它**：帧里要求的力矩被 `预算/kp` 的位置钳位
@@ -390,15 +384,12 @@ class LiteGripperControl:
 
         返回 `(GripperState, fresh)`。
 
-        ⚠ 新鲜度只能从 `poll()` 拿，不能从状态对象上拿：本版 litegrip SDK 的
-        `GripperState` **没有** `fresh` 字段（只有 position/velocity/torque/
-        temperature/error_code/timestamp），而 `timestamp` 是**读取时刻**的本地时间
-        —— 它每次都变，拿它当「新帧」等于恒真。`update_state()` 报告「等到一帧没
-        有」，但它是 CAN 层的私有方法。公开入口就是 `poll(timeout_s) -> bool`：
-        「True if a status frame for this gripper was received」。
-
-        所以是「先 `poll()` 等一帧，再 `get_state(wait=False)` 无等待地取缓存值」；
-        反过来（`get_state(wait=True)` 再猜新鲜度）就拿不到这个信号了 —— 而
+        ⚠ 新鲜度取 `poll()` 的返回值，而不是状态对象上的 `fresh`：新 SDK 的
+        `get_state(wait=False)` 虽然带 `fresh`，但它只反映**那一次非阻塞读**有没有
+        等到帧 —— 本方法刚用 `poll()` 把帧消耗掉，再读一次就会得到 False。
+        兼容层的 `poll(timeout_s) -> bool` 在两代 SDK 上语义一致（老版是
+        `LiteGrip.poll`，新版转发到 CAN 层 `_can.poll`），所以「先 `poll()` 等一帧，
+        再 `get_state(wait=False)` 无等待地取缓存值」是唯一跨版本成立的写法。
         `fresh` 正是下游区分「电机真在线」与「进程在线但电机没了」的唯一依据。
         """
         fresh = bool(self._g.poll(timeout_s=timeout_s))
