@@ -277,6 +277,14 @@ connections).
 Depends on `zenoh` (pip `eclipse-zenoh`; the script exits with an error if it is
 missing).
 
+### Real-time joint angle telemetry (`vr_joints`)
+
+Both arm follow services (`arm_follow_server_stm32.py` and `arm_follow_server_sdk.py`) asynchronously publish `real_measured` (hardware feedback joint angles at native rate) and `follow_command` (post-limit/post-slew firmware command angles) to Zenoh `litearm/v4/{arm_id}/vr_joints` (and optional `--telemetry-tcp HOST:PORT`):
+
+- `valid=true` is emitted only when a fresh hardware feedback frame arrives (STM32 100 Hz `seq` progression or all seven SDK joints `fresh=true`);
+- stale, disconnected, or faulted states emit `valid=false, q=null` and never masquerade cached values as new measurements;
+- arm identity (`left`/`right` and `arm_id`) can be pinned via `--arm` / `--arm-id` (or `follow.yaml`), or learned automatically from the upstream teleop handshake.
+
 ## External protocol
 
 TCP, one JSON object per line (`\n` separated). Upstreams (`real_arm_client.py`

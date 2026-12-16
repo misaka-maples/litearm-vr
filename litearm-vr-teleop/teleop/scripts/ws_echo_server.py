@@ -45,6 +45,9 @@ import numpy as np
 import websockets
 
 from litearm_teleop.config import DEFAULT_PATH, get, load, set_path
+from litearm_teleop.joint_stream import (AsyncJointPublisher, STREAM_IK,
+                                         STREAM_SIM_COMMAND, STREAM_SIM_CURRENT,
+                                         joints_topic)
 from litearm_teleop.teleop_sim import (DEFAULT_TCP_OFFSET, LiteArmTeleopSim,
                                        sim_config_from_config, tuning_from_config)
 from litearm_teleop.vr_source import (DEFAULT_ARM_ID, DEFAULT_SOURCE,
@@ -251,12 +254,15 @@ class TeleopBridge:
 
     def __init__(self, sim, ros_pub=None, real_client=None, hand=None, gripper=None,
                  trigger_threshold=TRIGGER_THRESHOLD, debounce_s=DEBOUNCE_S,
-                 min_close_s=MIN_CLOSE_S, double_click_s=DOUBLE_CLICK_S):
+                 min_close_s=MIN_CLOSE_S, double_click_s=DOUBLE_CLICK_S,
+                 joint_pub=None):
         self._sim = sim
         self._ros_pub = ros_pub
         self._real = real_client
         self._hand = hand
         self._gripper = gripper
+        self._joint_pub = joint_pub
+        self._last_idle_cmd_pub = {"left": -1e9, "right": -1e9}
         self._trigger_threshold = float(trigger_threshold)
         self._debounce_s = float(debounce_s)
         self._min_close_s = float(min_close_s)
@@ -607,10 +613,79 @@ class TeleopBridge:
             self._ros_pub.publish(names, positions)
         if self._real is not None:
             self._send_real(positions)
+        if self._joint_pub is not None:
+            self._publish_joint_telemetry(now, positions)
         # marker 已在各 arm.tick() 内刷新（并已按 10/2 Hz 限流），此处不再重复绘制：
         # 重复一次等于加倍 GUI 同步 IPC，会把控制环拖慢、饿死真机跟随看门狗。
         if hasattr(self._sim, "poll_keyboard"):
             self._sim.poll_keyboard()
+
+    def _publish_joint_telemetry(self, now, positions):
+        """异步发布遥操侧三路关节角（解算 ik、仿真当前 sim_current、仿真下发 sim_command）。"""
+        arms = self._sim.arms()
+        ordered = [side for side in ("left", "right") if side in arms]
+        for index, side in enumerate(ordered):
+            arm = arms[side]
+            arm_q = positions[index * 7:(index + 1) * 7]
+            is_homing = getattr(arm, "is_homing", lambda: False)()
+            if hasattr(arm, "joint_telemetry_snapshot"):
+                snap = arm.joint_telemetry_snapshot()
+                ik_q = snap["ik_q"]
+                ik_valid = snap["ik_valid"]
+                ik_state = snap["ik_state"]
+                ik_meta = {"backend": snap["ik_backend"]}
+                sim_cur_q = snap["sim_current_q"]
+                sim_cmd_q = snap["sim_command_q"]
+                sim_state = snap["sim_state"]
+            else:
+                active = bool(getattr(arm, "_active", False))
+                hold_reason = getattr(arm, "_hold_reason", None)
+                sim_state = ("active" if active else
+                             "homing" if is_homing else
+                             "hold" if (self._blocked[side] or hold_reason) else "idle")
+                ik_valid = active and not self._tracking_missing[side]
+                ik_q = list(arm_q) if ik_valid else None
+                ik_state = "ok" if ik_valid else ("suspended" if active else sim_state)
+                ik_meta = None
+                sim_cur_q = list(arm_q)
+                sim_cmd_q = list(arm_q)
+
+            if self._blocked[side] and sim_state == "idle":
+                sim_state = "hold"
+                if not ik_valid:
+                    ik_state = "hold"
+
+            self._joint_pub.publish(
+                STREAM_IK, side, ik_q,
+                valid=ik_valid, state=ik_state, ts_s=now, meta=ik_meta,
+            )
+            self._joint_pub.publish(
+                STREAM_SIM_CURRENT, side, sim_cur_q,
+                valid=True, state=sim_state, ts_s=now,
+            )
+
+            if self._real is None:
+                cmd_active = bool(getattr(arm, "_active", False)) or is_homing
+                cmd_state = ("homing" if is_homing else
+                             ("suspended" if self._tracking_missing[side] else "ok")
+                             if cmd_active else sim_state)
+                self._joint_pub.publish(
+                    STREAM_SIM_COMMAND, side,
+                    sim_cmd_q if cmd_active else None,
+                    valid=cmd_active, state=cmd_state, ts_s=now,
+                )
+            else:
+                streaming = (self._engaged[side] and getattr(arm, "_active", False)) or is_homing
+                if not streaming and (now - self._last_idle_cmd_pub[side] >= 0.2):
+                    self._last_idle_cmd_pub[side] = now
+                    connected = getattr(self._real, "is_connected", lambda _s: True)(side)
+                    idle_state = ("disconnected" if not connected else
+                                  "hold" if (self._blocked[side] or sim_state == "hold")
+                                  else "idle")
+                    self._joint_pub.publish(
+                        STREAM_SIM_COMMAND, side, None,
+                        valid=False, state=idle_state, ts_s=now,
+                    )
 
     def _send_real(self, positions):
         """把仿真关节角拆成左右臂各 7 维，逐帧下发给真机桥接客户端。"""
@@ -638,7 +713,8 @@ async def main(host, port, dual, side, use_ros, viewer, ik, real, real_left, rea
                source=DEFAULT_SOURCE, arm_id=DEFAULT_ARM_ID,
                zenoh_mode=DEFAULT_ZENOH_MODE,
                zenoh_connect=DEFAULT_ZENOH_CONNECT,
-               zenoh_listen=DEFAULT_ZENOH_LISTEN):
+               zenoh_listen=DEFAULT_ZENOH_LISTEN,
+               joint_telemetry=True, joint_tcp=None):
     # 单进程：直接实例化 pybullet 遥操仿真（viewer 决定显示后端）
     sim = LiteArmTeleopSim(dual=dual, viewer=viewer, side=side, upright=upright,
                            ik_backend=ik,
@@ -652,10 +728,29 @@ async def main(host, port, dual, side, use_ros, viewer, ik, real, real_left, rea
     elif use_ros:
         print("[警告] rclpy 不可用，跳过 ROS2 发布（用 --no-ros 静默）")
 
+    joint_pub = None
+    if joint_telemetry or joint_tcp:
+        # source == "zenoh" 时复用 ZenohFrameSource 的同一个会话，避免单进程双会话端口冲突
+        joint_pub = AsyncJointPublisher(
+            arm_id=arm_id,
+            zenoh_enabled=bool(joint_telemetry and source != "zenoh"),
+            zenoh_mode=zenoh_mode,
+            zenoh_connect=zenoh_connect,
+            zenoh_listen=(),
+            tcp_listen=joint_tcp,
+        ).start()
+        notes = []
+        if joint_telemetry:
+            notes.append("zenoh=%s" % joints_topic(arm_id))
+        if joint_pub.tcp_address:
+            notes.append("tcp=%s:%d" % joint_pub.tcp_address)
+        print("关节角实时发布已启动（%s）" % "，".join(notes))
+
     real_client = None
     if real:
         from real_arm_client import RealArmClient
-        real_client = RealArmClient(left_addr=real_left, right_addr=real_right)
+        real_client = RealArmClient(left_addr=real_left, right_addr=real_right,
+                                    joint_publisher=joint_pub, arm_id=arm_id)
         print("真机桥接已启用（左臂 %s，右臂 %s）" % (real_left, real_right))
 
     hand_ctrl = None
@@ -671,6 +766,7 @@ async def main(host, port, dual, side, use_ros, viewer, ik, real, real_left, rea
 
     bridge = TeleopBridge(sim, ros_pub=ros_pub, real_client=real_client,
                           hand=hand_ctrl, gripper=gripper_ctrl,
+                          joint_pub=joint_pub,
                           **(controller_kwargs or {}))
 
     effective_side = bool(side) and not bool(upright)
@@ -684,7 +780,8 @@ async def main(host, port, dual, side, use_ros, viewer, ik, real, real_left, rea
     try:
         if source == "zenoh":
             await _serve_zenoh(bridge, arm_id, zenoh_mode, zenoh_connect,
-                               zenoh_listen)
+                               zenoh_listen,
+                               joint_pub=joint_pub if joint_telemetry else None)
         else:
             await _serve_ws(bridge, host, port)
     finally:
@@ -698,6 +795,8 @@ async def main(host, port, dual, side, use_ros, viewer, ik, real, real_left, rea
             ros_pub.shutdown()
         if real_client is not None:
             real_client.close()
+        if joint_pub is not None:
+            joint_pub.close()
         if hand_ctrl is not None:
             hand_ctrl.shutdown()
         if gripper_ctrl is not None:
@@ -711,7 +810,7 @@ async def _serve_ws(bridge, host, port):
         await asyncio.Future()  # 持续运行
 
 
-async def _serve_zenoh(bridge, arm_id, mode, connect, listen):
+async def _serve_zenoh(bridge, arm_id, mode, connect, listen, joint_pub=None):
     """订阅中间层帧流，逐帧喂 TeleopBridge。
 
     取帧走 `asyncio.to_thread`：zenoh 回调只在队列里放货（见 vr_source），真正的
@@ -720,6 +819,8 @@ async def _serve_zenoh(bridge, arm_id, mode, connect, listen):
     source = ZenohFrameSource(frame_topic(arm_id), mode=mode,
                               connect=connect, listen=listen)
     source.start()
+    if joint_pub is not None and source._session is not None:
+        joint_pub.set_zenoh_session(source._session)
     print("数据源: 中间层 zenoh 订阅 %s" % source.describe())
     state = {"n": 0}
     try:
@@ -728,6 +829,8 @@ async def _serve_zenoh(bridge, arm_id, mode, connect, listen):
             if raw is not None:
                 _handle_raw(bridge, raw, state)
     finally:
+        if joint_pub is not None:
+            joint_pub.detach_zenoh()
         source.stop()
         print("[zenoh] 收帧 %d，丢帧 %d%s"
               % (source.frames_received, source.frames_dropped,
@@ -842,6 +945,12 @@ def _build_parser():
     ap.add_argument("--probe", default=argparse.SUPPRESS, metavar="JSONL",
                     help="数据探针：把每帧各阶段的量写成 JSONL（诊断跳变用，"
                          "见 scripts/probe.py）")
+    ap.add_argument("--joint-telemetry", action=argparse.BooleanOptionalAction,
+                    default=argparse.SUPPRESS,
+                    help="实时异步发布三路关节角 ik/sim_current/sim_command"
+                         "（默认开，走 zenoh vr_joints）")
+    ap.add_argument("--joint-tcp", default=argparse.SUPPRESS, metavar="HOST:PORT",
+                    help="额外开启关节角本地 TCP JSON 行流广播地址（无 zenoh 时亦可订阅）")
     ap.add_argument("--real", action=argparse.BooleanOptionalAction,
                     default=argparse.SUPPRESS,
                     help="启用真机桥接：把仿真关节角下发到 arm_follow_server")
@@ -884,6 +993,8 @@ _OPTION_PATHS = {
     "side": "robot.side",
     "viewer": "robot.viewer",
     "probe": "robot.probe",
+    "joint_telemetry": "telemetry.enabled",
+    "joint_tcp": "telemetry.tcp_listen",
     "ik": "tuning.ik",
     "tcp_offset": "tuning.tcp_offset",
     "deadband_scale": "tuning.deadband_scale",
@@ -969,6 +1080,8 @@ if __name__ == "__main__":
         gripper_remote=C("effector.gripper_remote", None),
         tcp_offset=C("tuning.tcp_offset", list(DEFAULT_TCP_OFFSET)),
         probe=probe,
+        joint_telemetry=bool(C("telemetry.enabled", True)),
+        joint_tcp=C("telemetry.tcp_listen", None),
         tuning=tuning_from_config(cfg),
         sim_config=sim_config_from_config(cfg),
         controller_kwargs={

@@ -55,7 +55,8 @@ class ArmFollowServer:
 
     def __init__(self, config=None, iface="can0", dry_run=False,
                  kp=None, kd=None, speed_limit=None, accel_limit=None,
-                 sp=0.5, engage_sec=0.3):
+                 sp=0.5, engage_sec=0.3, joint_publisher=None,
+                 arm_name=None, arm_id=None, default_arm="left"):
         self._config = config or default_config_path()
         print(f"[真机] pylitearm.Arm config={self._config} iface={iface} "
               f"dry_run={dry_run}", flush=True)
@@ -83,15 +84,192 @@ class ArmFollowServer:
         self._target_received_at = 0.0
         self._follow_thread = None
         self._feedback_only = False
+        self._shutdown = threading.Event()
+        self._joint_pub = joint_publisher
+        self._explicit_arm = bool(arm_name)
+        self._explicit_arm_id = bool(arm_id)
+        self._arm_name = str(arm_name or default_arm or "left")
+        self._arm_id = str(arm_id or "armA")
+        self._last_upstream_seq = None
+        self._telemetry_thread = None
+        if self._joint_pub is not None:
+            self._start_telemetry_thread()
+
+    def _absorb_identity(self, msg: dict) -> None:
+        if not isinstance(msg, dict):
+            return
+        arm = msg.get("arm")
+        arm_id = msg.get("arm_id")
+        with self._lock:
+            if not getattr(self, "_explicit_arm", False) and arm in ("left", "right"):
+                self._arm_name = arm
+            if (not getattr(self, "_explicit_arm_id", False)
+                    and isinstance(arm_id, str) and arm_id.strip()):
+                self._arm_id = arm_id.strip()
+
+    def _emit_follow_cmd(self, q, *, valid: bool, state: str,
+                         upstream_seq=None, meta=None) -> None:
+        pub = getattr(self, "_joint_pub", None)
+        if pub is None:
+            return
+        with self._lock:
+            arm_name = getattr(self, "_arm_name", "left")
+            arm_id = getattr(self, "_arm_id", "armA")
+        pub.publish(
+            "follow_command", arm_name, q if valid else None,
+            valid=valid, state=state, arm_id=arm_id,
+            upstream_seq=upstream_seq, meta=meta,
+        )
+
+    def _stamp_server_clock(self, reply: dict) -> dict:
+        try:
+            import time as _t
+            from joint_stream import BOOT_ID as _BOOT_ID
+            reply["server_mono_ns"] = _t.monotonic_ns()
+            reply["server_boot_id"] = _BOOT_ID
+        except Exception:  # noqa: BLE001
+            pass
+        return reply
+
+    def _start_telemetry_thread(self) -> None:
+        if getattr(self, "_joint_pub", None) is None:
+            return
+        t = getattr(self, "_telemetry_thread", None)
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=self._telemetry_loop, daemon=True,
+                             name="sdk-joint-telemetry")
+        self._telemetry_thread = t
+        t.start()
+
+    def _telemetry_loop(self) -> None:
+        """按 SDK 电机反馈原生更新事件发布 real_measured；过期/断连/故障绝不复用旧值。"""
+        import time as _t
+        stale_s = 0.25
+        heartbeat_s = 0.20
+        last_counts = None
+        last_fresh_s = None
+        last_bad_state = None
+        last_bad_emit_s = -1e9
+        shutdown = getattr(self, "_shutdown", None)
+
+        while shutdown is None or not shutdown.is_set():
+            pub = getattr(self, "_joint_pub", None)
+            if pub is None:
+                return
+            if shutdown is not None and shutdown.wait(0.005):
+                return
+            now_s = _t.monotonic()
+            with self._lock:
+                arm_name = getattr(self, "_arm_name", "left")
+                arm_id = getattr(self, "_arm_id", "armA")
+
+            disconnected_val = getattr(globals().get("ArmState", None),
+                                       "DISCONNECTED", "disconnected")
+            try:
+                arm_state = getattr(self._arm, "state", None)
+                if arm_state == disconnected_val:
+                    if last_bad_state != "disconnected" or (now_s - last_bad_emit_s >= heartbeat_s):
+                        pub.publish(
+                            "real_measured", arm_name, None,
+                            valid=False, state="disconnected", arm_id=arm_id,
+                            ts_s=now_s, ts_kind="host_recv",
+                        )
+                        last_bad_state = "disconnected"
+                        last_bad_emit_s = now_s
+                    continue
+                st = self._arm.get_state()
+            except Exception as exc:  # noqa: BLE001
+                if last_bad_state != "disconnected" or (now_s - last_bad_emit_s >= heartbeat_s):
+                    pub.publish(
+                        "real_measured", arm_name, None,
+                        valid=False, state="disconnected", arm_id=arm_id,
+                        ts_s=now_s, ts_kind="host_recv",
+                        meta={"error": str(exc)},
+                    )
+                    last_bad_state = "disconnected"
+                    last_bad_emit_s = now_s
+                continue
+
+            joints = (st.get("feedback") or {}).get("joints") or []
+            fault = st.get("fault")
+            if fault:
+                if last_bad_state != "fault" or (now_s - last_bad_emit_s >= heartbeat_s):
+                    pub.publish(
+                        "real_measured", arm_name, None,
+                        valid=False, state="fault", arm_id=arm_id,
+                        ts_s=now_s, ts_kind="host_recv",
+                    )
+                    last_bad_state = "fault"
+                    last_bad_emit_s = now_s
+                continue
+
+            all_fresh = (
+                len(joints) == 7
+                and all(j.get("fresh") is True for j in joints)
+            )
+            if not all_fresh:
+                if last_bad_state != "stale" or (now_s - last_bad_emit_s >= heartbeat_s):
+                    pub.publish(
+                        "real_measured", arm_name, None,
+                        valid=False, state="stale", arm_id=arm_id,
+                        ts_s=now_s, ts_kind="host_recv",
+                    )
+                    last_bad_state = "stale"
+                    last_bad_emit_s = now_s
+                continue
+
+            has_received = all("received" in j for j in joints)
+            counts = tuple(int(j.get("received", 0)) for j in joints) if has_received else None
+            if counts is not None and counts == last_counts:
+                if last_fresh_s is not None and (now_s - last_fresh_s > stale_s):
+                    if last_bad_state != "stale" or (now_s - last_bad_emit_s >= heartbeat_s):
+                        pub.publish(
+                            "real_measured", arm_name, None,
+                            valid=False, state="stale", arm_id=arm_id,
+                            ts_s=now_s, ts_kind="host_recv",
+                        )
+                        last_bad_state = "stale"
+                        last_bad_emit_s = now_s
+                continue
+
+            last_counts = counts
+            ages = [float(j.get("age_s") or 0.0) for j in joints]
+            max_age = max(ages) if ages else 0.0
+            if max_age > stale_s:
+                if last_bad_state != "stale" or (now_s - last_bad_emit_s >= heartbeat_s):
+                    pub.publish(
+                        "real_measured", arm_name, None,
+                        valid=False, state="stale", arm_id=arm_id,
+                        ts_s=now_s, ts_kind="host_recv",
+                    )
+                    last_bad_state = "stale"
+                    last_bad_emit_s = now_s
+                continue
+
+            min_age = max(0.0, min(ages)) if ages else 0.0
+            sample_ts_s = now_s - min_age
+            last_fresh_s = sample_ts_s
+            last_bad_state = None
+            hw_seq = sum(counts) if counts is not None else None
+            pub.publish(
+                "real_measured", arm_name, st.get("q"),
+                valid=True, state="ok", arm_id=arm_id,
+                hw_seq=hw_seq, ts_s=sample_ts_s, ts_kind="host_recv",
+            )
 
     # ---- joint_follow 目标提供者 (每控制周期由 SDK 回调) ----
     def _target_provider(self):
+        import time as _t
         with self._lock:
-            if not self._holding and time.monotonic()-self._target_received_at > 0.25:
+            if not self._holding and _t.monotonic() - self._target_received_at > 0.25:
                 self._q_target = None  # lost sender cannot leave a distant target running
             if self._q_target is None:
                 return None          # joint_follow 用当前 q_cmd 持位
-            return (list(self._q_target), None)
+            q_out = list(self._q_target)
+            up_seq = getattr(self, "_last_upstream_seq", None)
+        self._emit_follow_cmd(q_out, valid=True, state="ok", upstream_seq=up_seq)
+        return (q_out, None)
 
     def _follow_loop(self):
         try:
@@ -123,6 +301,7 @@ class ArmFollowServer:
 
     # ---- 命令处理 ----
     def handle(self, msg: dict) -> dict:
+        self._absorb_identity(msg)
         cmd = msg.get("cmd")
 
         if cmd == "start":
@@ -147,10 +326,13 @@ class ArmFollowServer:
             q7 = _to7(msg.get("q")) if isinstance(msg.get("q"), (list, tuple)) else None
             if q7 is None:
                 return {"ok": False, "error": "q 必须是 7 个数值"}
+            raw_up_seq = msg.get("seq")
+            up_seq = int(raw_up_seq) if isinstance(raw_up_seq, int) and not isinstance(raw_up_seq, bool) else None
             with self._lock:
                 self._holding = False
                 self._target_received_at = time.monotonic()
                 self._q_target = q7
+                self._last_upstream_seq = up_seq
             return {"ok": True, "cmd": cmd}
 
         if cmd == "movej":
@@ -186,6 +368,7 @@ class ArmFollowServer:
                 if not getattr(self, "_holding", False):
                     self._q_target = list(measured["q"]) if measured["valid"] else None
                 self._holding = True
+            self._emit_follow_cmd(None, valid=False, state="hold")
             return {"ok": True, "cmd": cmd, "measured": measured["valid"]}
 
         if cmd == "latch":
@@ -210,8 +393,10 @@ class ArmFollowServer:
                             "error": "SDK needs connect(read_only=True) for pre-grip feedback"}
                 self._arm.connect(read_only=True)
                 self._feedback_only = True
-            return {**sdk_response(self._arm, msg.get("request_id")),
-                    **{key: list(values) for key, values in self._joint_limits.items()}}
+            return self._stamp_server_clock(
+                {**sdk_response(self._arm, msg.get("request_id")),
+                 **{key: list(values) for key, values in self._joint_limits.items()}}
+            )
 
         if cmd == "ping":
             try:
@@ -283,12 +468,53 @@ def main():
     p.add_argument("--accel-limit", type=float, nargs=7, default=None, help="加速度限幅 7 个 (rad/s^2)")
     p.add_argument("--sp", type=float, default=0.5, help="movej 速度倍率 0~1")
     p.add_argument("--engage-sec", type=float, default=0.3, help="跟随接管软缓冲秒数")
+    p.add_argument("--arm", choices=["left", "right"], default=None,
+                   help="臂侧标识（不传则按遥操握手或端口 9001=left/9002=right 自动推断）")
+    p.add_argument("--arm-id", default=None,
+                   help="Zenoh 话题里的 arm_id 段（默认 armA，或跟随遥操握手自动更新）")
+    p.add_argument("--telemetry-zenoh", default="tcp/127.0.0.1:7447",
+                   help="实时关节角 Zenoh connect 端点（逗号分隔；传 none 关闭 Zenoh 发布）")
+    p.add_argument("--telemetry-zenoh-mode", choices=["peer", "client"], default="peer",
+                   help="实时关节角 Zenoh 会话模式（默认 peer）")
+    p.add_argument("--telemetry-tcp", default=None, metavar="HOST:PORT",
+                   help="可选本地 TCP JSON 行流广播地址（如 127.0.0.1:9102）")
+    p.add_argument("--no-telemetry", action="store_true",
+                   help="关闭实时关节角发布（real_measured / follow_command）")
     args = p.parse_args()
 
+    joint_pub = None
+    if not args.no_telemetry:
+        from joint_stream import AsyncJointPublisher, joints_topic
+        zenoh_ep = (args.telemetry_zenoh or "").strip()
+        use_zenoh = bool(zenoh_ep and zenoh_ep.lower() != "none")
+        if use_zenoh or args.telemetry_tcp:
+            eff_arm_id = args.arm_id or "armA"
+            joint_pub = AsyncJointPublisher(
+                arm_id=eff_arm_id,
+                zenoh_enabled=use_zenoh,
+                zenoh_mode=args.telemetry_zenoh_mode,
+                zenoh_connect=zenoh_ep if use_zenoh else (),
+                tcp_listen=args.telemetry_tcp,
+            ).start()
+            notes = []
+            if use_zenoh:
+                notes.append(f"zenoh={joints_topic(eff_arm_id)}")
+            if joint_pub.tcp_address:
+                notes.append(f"tcp={joint_pub.tcp_address[0]}:{joint_pub.tcp_address[1]}")
+            print(f"[真机] 关节角实时发布已启动（{'，'.join(notes)}）", flush=True)
+
+    default_arm = "right" if args.tcp_port == 9002 else "left"
     server = ArmFollowServer(args.config, args.iface, args.dry_run,
                              args.kp, args.kd, args.speed_limit, args.accel_limit,
-                             args.sp, args.engage_sec)
-    server.serve(args.host, args.tcp_port)
+                             args.sp, args.engage_sec, joint_publisher=joint_pub,
+                             arm_name=args.arm, arm_id=args.arm_id,
+                             default_arm=default_arm)
+    try:
+        server.serve(args.host, args.tcp_port)
+    finally:
+        server._shutdown.set()
+        if joint_pub is not None:
+            joint_pub.close()
 
 
 if __name__ == "__main__":

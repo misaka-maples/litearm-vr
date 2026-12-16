@@ -44,6 +44,10 @@ def _fmt(key, d):
     parts = key.split("/")
     arm_id = parts[-2] if len(parts) >= 2 else ""
     leaf = parts[-1] if parts else ""
+    if leaf == "vr_joints" or ("stream" in d and "seq" in d):
+        return (f"joints[{arm_id}/{d.get('arm')}] {d.get('stream')}#{d.get('seq')}"
+                f" valid={d.get('valid')} state={d.get('state')} q={d.get('q')}"
+                f" drop={d.get('dropped', 0)}")
     if leaf == "vr_grip" or (isinstance(d.get("q"), (int, float)) and "tau" in d):
         return (f"grip[{arm_id}] {d.get('device')} q={d.get('q')} tau={d.get('tau')}"
                 f" en={d.get('enabled')}"

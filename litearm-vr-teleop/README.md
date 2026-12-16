@@ -307,6 +307,31 @@ python scripts/ws_echo_server.py --source ws --host 0.0.0.0 --port 8765 \
 python -m litearm_teleop.teleop_sim --dual --upright --viewer gui --ik pin
 ```
 
+### Real-time joint angle streams, record/replay, and overlay diagnostics
+
+Teleop and Follow asynchronously publish per-arm joint streams at their native rates to Zenoh `litearm/v4/{arm_id}/vr_joints` (or local TCP JSON lines via `--joint-tcp` / `--telemetry-tcp`, with bounded queues and drop counters so slow subscribers never block the control loop, without requiring ROS2):
+
+- `ik` (Teleop IK solver target angles)
+- `sim_current` (simulation current joint angles)
+- `sim_command` (simulation downstream command angles)
+- `follow_command` (Follow post-slew firmware command angles)
+- `real_measured` (real robot measured feedback angles; stale/disconnected frames report `valid=false, q=null` and never reuse cached values)
+
+```bash
+# 1) Minimal live subscriber example (also supports --no-zenoh --tcp 127.0.0.1:9101 --tcp 127.0.0.1:9102)
+python teleop/scripts/joint_subscribe_example.py
+
+# 2) Record live streams to JSONL
+python teleop/scripts/joint_telemetry_tool.py record --out /tmp/joints.jsonl
+
+# 3) Offline summary and timed replay
+python teleop/scripts/joint_telemetry_tool.py summary --in /tmp/joints.jsonl
+python teleop/scripts/joint_telemetry_tool.py replay --in /tmp/joints.jsonl --speed 1.0
+
+# 4) Shared-timeline overlay plot (exports self-contained interactive HTML; optional --png / --show)
+python teleop/scripts/joint_telemetry_tool.py plot --in /tmp/joints.jsonl --html /tmp/joints.html
+```
+
 ---
 
 ## Teleoperation

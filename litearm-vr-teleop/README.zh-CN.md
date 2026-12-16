@@ -263,6 +263,31 @@ python scripts/ws_echo_server.py --source ws --host 0.0.0.0 --port 8765 \
 python -m litearm_teleop.teleop_sim --dual --upright --viewer gui --ik pin
 ```
 
+### 实时多路关节角订阅、录制回放与叠图诊断
+
+遥操与跟随服务默认按各自原生频率异步发布多路关节角到 Zenoh 话题 `litearm/v4/{arm_id}/vr_joints`（亦可配 `--joint-tcp` / `--telemetry-tcp` 走本地 TCP 行流，不依赖 ROS2，慢订阅者有界丢帧绝不阻塞控制周期）：
+
+- `ik`（遥操 IK 解算目标角）
+- `sim_current`（仿真当前关节角）
+- `sim_command`（仿真实际下发指令角）
+- `follow_command`（跟随服务限速后发往固件的指令角）
+- `real_measured`（真机实测反馈角，缺帧、过期、断连均标 `valid=false, q=null`，绝不用旧缓存冒充）
+
+```bash
+# 1) 最小实时订阅示例（也支持 --no-zenoh --tcp 127.0.0.1:9101 --tcp 127.0.0.1:9102）
+python teleop/scripts/joint_subscribe_example.py
+
+# 2) 实时录制到 JSONL
+python teleop/scripts/joint_telemetry_tool.py record --out /tmp/joints.jsonl
+
+# 3) 离线统计与按时序回放
+python teleop/scripts/joint_telemetry_tool.py summary --in /tmp/joints.jsonl
+python teleop/scripts/joint_telemetry_tool.py replay --in /tmp/joints.jsonl --speed 1.0
+
+# 4) 同一时间轴叠图对比（导出零依赖自包含交互式 HTML，可选 --png / --show）
+python teleop/scripts/joint_telemetry_tool.py plot --in /tmp/joints.jsonl --html /tmp/joints.html
+```
+
 ---
 
 ## 遥操操作
