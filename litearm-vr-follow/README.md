@@ -283,7 +283,7 @@ Both arm follow services (`arm_follow_server_stm32.py` and `arm_follow_server_sd
 
 - `valid=true` is emitted only when a fresh hardware feedback frame arrives (STM32 100 Hz `seq` progression or all seven SDK joints `fresh=true`);
 - stale, disconnected, or faulted states emit `valid=false, q=null` and never masquerade cached values as new measurements;
-- arm identity (`left`/`right` and `arm_id`) can be pinned via `--arm` / `--arm-id` (or `follow.yaml`), or learned automatically from the upstream teleop handshake.
+- arm identity (`left`/`right` and `arm_id`) can be pinned via `--arm` / `--arm-id` (or `follow.yaml`), or learned automatically from upstream control commands (`start` / `q` / `movej` / `hold`; read-only `state` and `ping` polls do not overwrite it).
 
 ## External protocol
 
@@ -362,7 +362,11 @@ bypass the old pinocchio shipped with ROS Humble and built against numpy 1.x.
 ```
 
 `--mode` has four choices matching the firmware's four follow methods: `jf`
-(joint follow, **default**) / `js` / `j` / `mit`.
+(joint follow, **default**) / `js` / `j` / `mit`. On STM32, `jf` and `mit`
+default to motor-tier graded gains `kp = [160, 180, 100, 90, 50, 50, 50]` and
+`kd = [4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0]` (within Damiao MIT frame bounds
+`kp <= 500`, `kd <= 5`), matching the higher inertia and torque rating of the
+proximal joints (J1–J4) while keeping the wrist joints (J5–J7) overdamped.
 
 Note: **the serial port is exclusive**. Do not run `cat /dev/ttyACM0` or leave
 another serial tool holding the port while the service runs.

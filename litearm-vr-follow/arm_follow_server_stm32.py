@@ -277,6 +277,15 @@ class ArmFollowServer:
     BREAK_EPS = 1e-3   # rad: 逐轴偏差达此立即破冰（继续跟随）
     HOLD_FRAMES = 5    # 连续 N 帧"没动"才进入冻结
 
+    # 出厂关节跟随增益（jf / mit 共用，符合达妙 MIT 帧 kp∈[0,500]、kd∈[0,5] 量程）：
+    # 按七轴三级电机与负载惯量分级（J1–J2: 97 Nm 肩部大轴，J3–J4: 27 Nm 大臂/肘轴，
+    # J5–J7: 12.5 Nm 腕部小轴）。全轴统一 50/2 时前四轴在高速急停后严重欠阻尼并残留
+    # 重力/静摩擦死区，而腕部三轴在 50/2 下已过阻尼，故仅提高前四轴刚度与阻尼。
+    DEFAULT_KP = (160.0, 180.0, 100.0, 90.0, 50.0, 50.0, 50.0)
+    DEFAULT_KD = (4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0)
+    MIT_KP_MAX = 500.0
+    MIT_KD_MAX = 5.0
+
     def __init__(self, port, mode="mit", kp=None, kd=None, sp=0.5,
                  q_min=None, q_max=None, max_speed=None, max_accel=None,
                  transport_factory=None, joint_publisher=None,
@@ -288,8 +297,24 @@ class ArmFollowServer:
         self._mode = mode
         self._port = port            # 串口（None=自动发现）；随 ping 回包上报，供状态端标名
         self._sp = sp
-        self._kp = _to7(kp) if kp else [50.0] * 7
-        self._kd = _to7(kd) if kd else [2.0] * 7
+        if kp is not None:
+            parsed_kp = _to7(kp)
+            if parsed_kp is None or not all(math.isfinite(v) and v >= 0.0 for v in parsed_kp):
+                raise ValueError("kp 须为 7 个非负有限数")
+            self._kp = parsed_kp
+        else:
+            self._kp = list(self.DEFAULT_KP)
+        if kd is not None:
+            parsed_kd = _to7(kd)
+            if parsed_kd is None or not all(math.isfinite(v) and v >= 0.0 for v in parsed_kd):
+                raise ValueError("kd 须为 7 个非负有限数")
+            self._kd = parsed_kd
+        else:
+            self._kd = list(self.DEFAULT_KD)
+        if (any(v > self.MIT_KP_MAX for v in self._kp)
+                or any(v > self.MIT_KD_MAX for v in self._kd)):
+            print(f"[真机] ⚠ kp/kd 超出达妙 MIT 帧常规量程 "
+                  f"(kp<={self.MIT_KP_MAX:g}, kd<={self.MIT_KD_MAX:g})", flush=True)
         print(f"[真机] kp={self._kp} kd={self._kd} sp={sp}", flush=True)
 
         # 关节限位: 默认用 litearm-stm32 固件限位 (与 smooth_wander.py 一致)
@@ -407,6 +432,9 @@ class ArmFollowServer:
 
     def _absorb_identity(self, msg: dict) -> None:
         if not isinstance(msg, dict):
+            return
+        # 只读轮询（state / ping）可能来自空闲臂侧线程或状态汇总器，不能覆盖活动控制臂标识。
+        if msg.get("cmd") in ("state", "ping"):
             return
         arm = msg.get("arm")
         arm_id = msg.get("arm_id")
