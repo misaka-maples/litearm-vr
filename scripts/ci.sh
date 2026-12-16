@@ -42,6 +42,7 @@ run_follow() {
     python test_gripper_loop.py
     python test_measured_state.py
     python test_joint_telemetry_follow.py
+    python test_stm32_follow_gains.py
   )
 }
 

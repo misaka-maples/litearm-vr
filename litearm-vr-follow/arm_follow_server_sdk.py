@@ -98,6 +98,9 @@ class ArmFollowServer:
     def _absorb_identity(self, msg: dict) -> None:
         if not isinstance(msg, dict):
             return
+        # 只读轮询（state / ping）可能来自空闲臂侧线程或状态汇总器，不能覆盖活动控制臂标识。
+        if msg.get("cmd") in ("state", "ping"):
+            return
         arm = msg.get("arm")
         arm_id = msg.get("arm_id")
         with self._lock:

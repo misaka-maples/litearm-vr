@@ -207,7 +207,7 @@ python3 status_listen.py                                        # 通配订阅�
 
 - 仅当硬件收到新反馈帧（如 STM32 100Hz 状态帧 `seq` 推进、SDK 7 轴 `fresh=true`）时标记 `valid=true`；
 - 超时过期、断连或断轴故障时发布 `valid=false, q=null`，绝不用缓存旧值冒充新反馈；
-- 臂标识（`left`/`right` 与 `arm_id`）可通过 `--arm` / `--arm-id`（或 `follow.yaml`）显式指定，未指定时自动跟随上游遥操握手对齐。
+- 臂标识（`left`/`right` 与 `arm_id`）可通过 `--arm` / `--arm-id`（或 `follow.yaml`）显式指定，未指定时自动跟随上游控制命令（`start` / `q` / `movej` / `hold`）对齐，只读轮询（`state` / `ping`）不会覆盖已学到的臂标识。
 
 ## 对外协议
 
@@ -279,7 +279,7 @@ sdk 版依赖 `pylitearm`（走 `can0`）。`run_sdk_server.sh` 里有一段对 
 ./run_sdk_server.sh  --dry-run                                # 无硬件验协议
 ```
 
-`--mode` 四选一，对应固件的四种跟随方式：`jf`（joint follow，**默认**）/ `js` / `j` / `mit`。
+`--mode` 四选一，对应固件的四种跟随方式：`jf`（joint follow，**默认**）/ `js` / `j` / `mit`。STM32 版在 `jf` 与 `mit` 模式下默认按关节电机等级与惯量分级设置 `kp = [160, 180, 100, 90, 50, 50, 50]`、`kd = [4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0]`（处于达妙 MIT 帧 `kp <= 500`、`kd <= 5` 量程内），提高前四轴高速急停收敛刚度与阻尼，同时保持腕部三轴过阻尼。
 
 ⚠️ **串口独占**：跑服务时别同时 `cat /dev/ttyACM0`，或用别的串口工具占着串口。
 

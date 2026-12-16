@@ -255,6 +255,16 @@ class FollowJointTelemetryTests(unittest.TestCase):
             self.assertTrue(
                 server.handle({"cmd": "start", "arm": "right", "arm_id": "armB"})["ok"]
             )
+            # 空闲侧线程（如单臂模式下的 left 轮询）发只读 state/ping 绝不能把臂标识篡改回 left
+            state_reply = server.handle(
+                {"cmd": "state", "request_id": 9, "arm": "left", "arm_id": "armIdle"}
+            )
+            self.assertIn("server_mono_ns", state_reply)
+            self.assertIn("server_boot_id", state_reply)
+            server.handle({"cmd": "ping", "arm": "left", "arm_id": "armIdle"})
+            self.assertEqual(server._arm_name, "right")
+            self.assertEqual(server._arm_id, "armB")
+
             self.assertTrue(
                 server.handle({"cmd": "q", "q": [0.15] * 7, "seq": 77})["ok"]
             )
@@ -264,11 +274,6 @@ class FollowJointTelemetryTests(unittest.TestCase):
             )
             fake_hw.fail_send = False
             self.assertTrue(server.handle({"cmd": "hold"})["ok"])
-
-            # state 回包携带服务端单调时钟，供跨主机对齐
-            state_reply = server.handle({"cmd": "state", "request_id": 9})
-            self.assertIn("server_mono_ns", state_reply)
-            self.assertIn("server_boot_id", state_reply)
         finally:
             server.request_shutdown()
             pub.close()
@@ -319,7 +324,7 @@ class FollowJointTelemetryTests(unittest.TestCase):
         pub = AsyncJointPublisher(
             arm_id="armA", zenoh_enabled=False, on_sample=collected.append
         ).start()
-        server = cls(config="test.yaml", joint_publisher=pub, arm_name="right")
+        server = cls(config="test.yaml", joint_publisher=pub, arm_name=None)
         try:
             deadline = time.monotonic() + 1.0
             while not any(r["stream"] == STREAM_REAL_MEASURED for r in collected):
@@ -329,6 +334,7 @@ class FollowJointTelemetryTests(unittest.TestCase):
 
             # 令一轴 fresh=False → 必须转为 stale, q=None
             state_box = {
+                "state": "following",
                 "q": [0.99] * 7,
                 "fault": [],
                 "feedback": {
@@ -347,7 +353,10 @@ class FollowJointTelemetryTests(unittest.TestCase):
                     self.fail("timed out waiting for SDK stale marker")
                 time.sleep(0.01)
 
-            server.handle({"cmd": "q", "q": [0.3] * 7, "seq": 12})
+            server.handle({"cmd": "q", "q": [0.3] * 7, "seq": 12, "arm": "right"})
+            server.handle({"cmd": "state", "request_id": 5, "arm": "left"})
+            server.handle({"cmd": "ping", "arm": "left"})
+            self.assertEqual(server._arm_name, "right")
             provided = server._target_provider()
             self.assertEqual(provided, ([0.3] * 7, None))
         finally:
