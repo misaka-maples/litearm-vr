@@ -21,10 +21,23 @@
 """
 import json
 import math
+import os
 import select
 import socket
+import sys
 import threading
 import time
+
+_SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+if _SRC_DIR not in sys.path and os.path.isdir(_SRC_DIR):
+    sys.path.insert(0, _SRC_DIR)
+
+try:
+    from litearm_teleop.joint_stream import STREAM_SIM_COMMAND, mono_s_to_ns
+except ImportError:
+    STREAM_SIM_COMMAND = "sim_command"
+    def mono_s_to_ns(s):
+        return int(round(float(s) * 1_000_000_000))
 
 
 def _parse_addr(s):
@@ -44,8 +57,13 @@ class RealArmClient:
     """
 
     def __init__(self, left_addr="127.0.0.1:9001",
-                 right_addr="127.0.0.1:9002", send_hz=100.0):
+                 right_addr="127.0.0.1:9002", send_hz=100.0,
+                 joint_publisher=None, arm_id="armA"):
         self._addrs = {"left": _parse_addr(left_addr), "right": _parse_addr(right_addr)}
+        self._joint_pub = joint_publisher
+        self._arm_id = str(arm_id or "armA")
+        self._cmd_seq = {"left": 0, "right": 0}
+        self._peer_clock = {"left": None, "right": None}  # (boot_id, offset_ns, rtt_ns)
         self._socks = {"left": None, "right": None}
         self._lock = threading.Lock()
         self._send_hz = max(1.0, send_hz)
@@ -102,10 +120,43 @@ class RealArmClient:
                 self._start_pending[side] = False
                 self._last_q[side] = None
                 self._pending[side].clear()
+                self._peer_clock[side] = None
         try:
             s.close()
         except OSError:
             pass
+
+    def is_connected(self, side):
+        with self._lock:
+            return self._socks.get(side) is not None
+
+    def _next_sim_cmd_seq(self, side):
+        if self._joint_pub is not None:
+            return self._joint_pub.next_seq(STREAM_SIM_COMMAND, side)
+        with self._lock:
+            self._cmd_seq[side] += 1
+            return self._cmd_seq[side]
+
+    def _emit_sim_cmd(self, side, q, *, valid, state, seq=None, ts_mono_ns=None, meta=None):
+        if self._joint_pub is None:
+            return
+        with self._lock:
+            peer = self._peer_clock.get(side)
+        peer_boot = peer[0] if peer is not None else None
+        peer_off = peer[1] if peer is not None else None
+        self._joint_pub.publish(
+            STREAM_SIM_COMMAND,
+            side,
+            q if valid else None,
+            valid=valid,
+            state=state,
+            arm_id=self._arm_id,
+            seq=seq,
+            ts_mono_ns=ts_mono_ns,
+            peer_boot_id=peer_boot,
+            peer_offset_ns=peer_off,
+            meta=meta,
+        )
 
     # ---- 发送 ----
     def _send(self, side, msg):
@@ -130,7 +181,7 @@ class RealArmClient:
             self._holding[side] = False
             self._command_error[side] = None
             self._last_q[side] = None   # 上一次会话的目标不得作为保活补发出去
-        return self._send(side, {"cmd": "start"})
+        return self._send(side, {"cmd": "start", "arm": side, "arm_id": self._arm_id})
 
     def is_started(self, side):
         with self._lock:
@@ -151,17 +202,23 @@ class RealArmClient:
             self._start_pending[side] = False
             self._holding[side] = True
             self._last_q[side] = None
-        self._send(side, {"cmd": "hold"})
+        ok = self._send(side, {"cmd": "hold", "arm": side, "arm_id": self._arm_id})
+        self._emit_sim_cmd(side, None, valid=False,
+                           state="hold" if ok else "disconnected")
 
     def latch(self, side):
-        self._send(side, {"cmd": "latch"})
+        ok = self._send(side, {"cmd": "latch", "arm": side, "arm_id": self._arm_id})
+        self._emit_sim_cmd(side, None, valid=False,
+                           state="latch" if ok else "disconnected")
 
     def send_q(self, side, q7):
         now = time.time()
         if now - self._last_send[side] < 1.0 / self._send_hz:
             return  # 限流：关节角命令不超过 send_hz，避免串口拥塞
         self._last_send[side] = now
+        ts_mono_ns = time.monotonic_ns()
         q = [round(float(x), 6) for x in q7]
+        seq = self._next_sim_cmd_seq(side)
         with self._lock:
             # 有目标在流 = 不再持位。否则 20 Hz 的 hold 保活与 q 流交替下发：
             # 服务端每帧 q 会清 _holding，随后的 hold 看到 _holding=False 就拿
@@ -170,7 +227,15 @@ class RealArmClient:
             self._holding[side] = False
             self._last_q[side] = q
             self._last_q_time[side] = now
-        self._send(side, {"cmd": "q", "q": q})
+        ok = self._send(side, {"cmd": "q", "q": q, "seq": seq,
+                               "ts_mono_ns": ts_mono_ns,
+                               "arm": side, "arm_id": self._arm_id})
+        self._emit_sim_cmd(
+            side, q, valid=ok,
+            state="ok" if ok else "send_failed",
+            seq=seq, ts_mono_ns=ts_mono_ns,
+            meta=None if ok else {"attempted_q": q},
+        )
 
     def request_state(self, side):
         """Schedule a measured-state query; never connects on the control thread."""
@@ -206,13 +271,14 @@ class RealArmClient:
                     if now - sent > 1.0:
                         del pending[key]
                 pending[request_id] = now
-            self._send(side, {"cmd": "state", "request_id": request_id})
+            self._send(side, {"cmd": "state", "request_id": request_id,
+                              "arm": side, "arm_id": self._arm_id})
             with self._lock:
                 holding = self._holding[side]
                 started = self._started[side] and self._command_error[side] is None
                 last_q = self._last_q[side]
             if holding:
-                self._send(side, {"cmd": "hold"})  # idempotent hold stream keepalive
+                self._send(side, {"cmd": "hold", "arm": side, "arm_id": self._arm_id})  # idempotent hold stream keepalive
             elif (started and last_q is not None
                   and time.time() - self._last_q_time[side] > 0.04):
                 # 固件 joint_follow 的命令看门狗 100 ms，跳闸即切 fail-soft
@@ -220,8 +286,17 @@ class RealArmClient:
                 # 来回切换会让臂剧烈抖动。控制环若偶发卡顿 >40 ms，就由本
                 # 线程用最后一帧目标补发保活 —— 目标不变，伺服原地保持，
                 # 不产生任何额外运动。
-                self._send(side, {"cmd": "q", "q": last_q})
+                ts_mono_ns = time.monotonic_ns()
+                seq = self._next_sim_cmd_seq(side)
+                ok = self._send(side, {"cmd": "q", "q": last_q, "seq": seq,
+                                       "ts_mono_ns": ts_mono_ns, "keepalive": True,
+                                       "arm": side, "arm_id": self._arm_id})
                 self._last_q_time[side] = time.time()
+                self._emit_sim_cmd(
+                    side, last_q, valid=ok,
+                    state="keepalive" if ok else "send_failed",
+                    seq=seq, ts_mono_ns=ts_mono_ns,
+                )
 
     def get_state(self, side, max_age=0.25):
         """Return fresh measured radians, or None. Never substitutes command q."""
@@ -289,6 +364,16 @@ class RealArmClient:
                          and math.isfinite(age) and age >= 0)
             except (KeyError, OverflowError, TypeError, ValueError):
                 valid = False
+            srv_boot = response.get("server_boot_id")
+            srv_mono_ns = response.get("server_mono_ns")
+            if isinstance(srv_boot, str) and srv_boot and isinstance(srv_mono_ns, int):
+                rtt_ns = max(0, mono_s_to_ns(now - sent))
+                mid_ns = mono_s_to_ns((now + sent) * 0.5)
+                offset_ns = mid_ns - srv_mono_ns
+                cur_peer = self._peer_clock.get(side)
+                if (cur_peer is None or cur_peer[0] != srv_boot
+                        or rtt_ns <= cur_peer[2] + 2_000_000):
+                    self._peer_clock[side] = (srv_boot, offset_ns, rtt_ns)
             self._states[side] = ({"q": q, "cmd_q": cmd_q,
                                    "q_min": lower, "q_max": upper,
                                    "age_s": age + now - sent,

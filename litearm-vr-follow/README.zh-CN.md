@@ -201,6 +201,14 @@ python3 status_listen.py                                        # 通配订阅�
 
 依赖 `zenoh`（pip `eclipse-zenoh`；脚本缺它会报错退出）。
 
+### 实时关节角遥测流（`vr_joints`）
+
+两版臂跟随服务（`arm_follow_server_stm32.py` 与 `arm_follow_server_sdk.py`）默认按硬件原生反馈频率向 Zenoh `litearm/v4/{arm_id}/vr_joints`（及可选 `--telemetry-tcp HOST:PORT`）异步发布 `real_measured`（真机实测关节角）与 `follow_command`（经限位/slew 后实际发往固件的指令角）：
+
+- 仅当硬件收到新反馈帧（如 STM32 100Hz 状态帧 `seq` 推进、SDK 7 轴 `fresh=true`）时标记 `valid=true`；
+- 超时过期、断连或断轴故障时发布 `valid=false, q=null`，绝不用缓存旧值冒充新反馈；
+- 臂标识（`left`/`right` 与 `arm_id`）可通过 `--arm` / `--arm-id`（或 `follow.yaml`）显式指定，未指定时自动跟随上游遥操握手对齐。
+
 ## 对外协议
 
 TCP，一行一条 JSON（`\n` 分隔）。上游（`litearm-vr-teleop` 的 `real_arm_client.py`、`litearm-vr-bridge`）按这份契约说话。

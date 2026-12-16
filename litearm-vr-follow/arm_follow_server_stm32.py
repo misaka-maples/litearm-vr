@@ -96,6 +96,25 @@ class Stm32Arm:
         params = self._arm.params.all_joint_params()
         return [p.q_min for p in params], [p.q_max for p in params]
 
+    def read_feedback_frame(self):
+        """零串口 I/O 读取 SDK 读线程最新一帧与主机接收单调时间戳。
+
+        返回 `(hw_seq, frame_mono_s, q_list, n_joints, joint_fault, link_error)`。
+        """
+        ack = getattr(self._arm, "_ack", None)
+        reader_err = getattr(ack, "_reader_error", None) if ack is not None else None
+        if reader_err is not None:
+            return (None, None, None, 0, 0, str(reader_err))
+        try:
+            raw_msg = self._arm.get_state()
+        except Exception as exc:  # noqa: BLE001
+            return (None, None, None, 0, 0, str(exc))
+        st = getattr(raw_msg, "value", raw_msg)
+        if st is None:
+            return (None, None, None, 0, 0, "no_state")
+        ts_s = float(getattr(raw_msg, "timestamp", 0.0) or 0.0)
+        return (int(st.seq), ts_s, list(st.q), int(st.n), int(st.joint_fault), None)
+
     def get_state(self):
         """本服务内部沿用的 dict 形状；无帧时 None。"""
         st = self._raw_state()
@@ -260,7 +279,8 @@ class ArmFollowServer:
 
     def __init__(self, port, mode="mit", kp=None, kd=None, sp=0.5,
                  q_min=None, q_max=None, max_speed=None, max_accel=None,
-                 transport_factory=None):
+                 transport_factory=None, joint_publisher=None,
+                 arm_name=None, arm_id=None, default_arm="left"):
         print(f"[真机] 连接 STM32 {port or '(自动发现 CDC)'} mode={mode}", flush=True)
         self._arm = Stm32Arm(port, transport_factory=transport_factory)
         if self._arm.n != 7:
@@ -295,6 +315,15 @@ class ArmFollowServer:
         self._last_target = None             # 最近一帧仿真下发目标(原始, 未 slew)
         self._anchor = None                  # 静止保持锚点(粘滞设定点)
         self._hold_count = 0                 # 连续"目标几乎不变"帧计数
+        self._joint_pub = joint_publisher
+        self._explicit_arm = bool(arm_name)
+        self._explicit_arm_id = bool(arm_id)
+        self._arm_name = str(arm_name or default_arm or "left")
+        self._arm_id = str(arm_id or "armA")
+        self._last_upstream_seq = None
+        self._telemetry_thread = None
+        if self._joint_pub is not None:
+            self._start_telemetry_thread()
 
     def _apply_firmware_limits(self):
         if (self._q_min is None or self._q_max is None or
@@ -376,8 +405,159 @@ class ArmFollowServer:
             self._dq_cmd[i] = v
         return list(self._q_cmd)
 
+    def _absorb_identity(self, msg: dict) -> None:
+        if not isinstance(msg, dict):
+            return
+        arm = msg.get("arm")
+        arm_id = msg.get("arm_id")
+        with self._lock:
+            if not getattr(self, "_explicit_arm", False) and arm in ("left", "right"):
+                self._arm_name = arm
+            if (not getattr(self, "_explicit_arm_id", False)
+                    and isinstance(arm_id, str) and arm_id.strip()):
+                self._arm_id = arm_id.strip()
+
+    def _emit_follow_cmd(self, q, *, valid: bool, state: str,
+                         upstream_seq=None, meta=None) -> None:
+        pub = getattr(self, "_joint_pub", None)
+        if pub is None:
+            return
+        with self._lock:
+            arm_name = getattr(self, "_arm_name", "left")
+            arm_id = getattr(self, "_arm_id", "armA")
+        pub.publish(
+            "follow_command", arm_name, q if valid else None,
+            valid=valid, state=state, arm_id=arm_id,
+            upstream_seq=upstream_seq, meta=meta,
+        )
+
+    def _stamp_server_clock(self, reply: dict) -> dict:
+        try:
+            import time as _t
+            from joint_stream import BOOT_ID as _BOOT_ID
+            reply["server_mono_ns"] = _t.monotonic_ns()
+            reply["server_boot_id"] = _BOOT_ID
+        except Exception:  # noqa: BLE001
+            pass
+        return reply
+
+    def _start_telemetry_thread(self) -> None:
+        if getattr(self, "_joint_pub", None) is None:
+            return
+        t = getattr(self, "_telemetry_thread", None)
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=self._telemetry_loop, daemon=True,
+                             name="stm32-joint-telemetry")
+        self._telemetry_thread = t
+        t.start()
+
+    def _telemetry_loop(self) -> None:
+        """按 STM32 固件状态帧原生到达频率（~100Hz）发布 real_measured。
+
+        仅当固件 `seq` 推进时作为有效新样本发出；超时无新 `seq`、断连或断轴故障时
+        发 `valid=False, q=None`，绝不重复发布冻结的缓存角。
+        """
+        import time as _t
+        stale_s = 0.25
+        heartbeat_s = 0.20
+        last_hw_seq = None
+        prev_valid_hw_seq = None
+        last_fresh_s = None
+        last_bad_state = None
+        last_bad_emit_s = -1e9
+        ack = getattr(getattr(self._arm, "_arm", None), "_ack", None)
+        cond = getattr(ack, "_cond", None)
+        last_ack_seq = getattr(ack, "status_seq", -1) if ack is not None else -1
+
+        while not self._shutdown.is_set():
+            pub = getattr(self, "_joint_pub", None)
+            if pub is None:
+                return
+            if cond is not None:
+                with cond:
+                    if (getattr(ack, "status_seq", -1) == last_ack_seq
+                            and getattr(ack, "_reader_error", None) is None):
+                        cond.wait(0.02)
+                    last_ack_seq = getattr(ack, "status_seq", -1)
+            else:
+                if self._shutdown.wait(0.005):
+                    return
+
+            if self._shutdown.is_set():
+                return
+
+            now_s = _t.monotonic()
+            with self._lock:
+                arm_name = getattr(self, "_arm_name", "left")
+                arm_id = getattr(self, "_arm_id", "armA")
+
+            hw_seq, frame_ts_s, q, n_j, joint_fault, link_err = (
+                self._arm.read_feedback_frame()
+            )
+            if link_err is not None:
+                if last_bad_state != "disconnected" or (now_s - last_bad_emit_s >= heartbeat_s):
+                    pub.publish(
+                        "real_measured", arm_name, None,
+                        valid=False, state="disconnected", arm_id=arm_id,
+                        ts_s=now_s, ts_kind="host_recv",
+                        meta={"error": link_err},
+                    )
+                    last_bad_state = "disconnected"
+                    last_bad_emit_s = now_s
+                continue
+
+            # 首次读无时间戳缓存时需先观察到一次 seq 推进，防止把陈旧帧当成新鲜样本
+            if last_hw_seq is None and frame_ts_s <= 0.0:
+                last_hw_seq = hw_seq
+                continue
+
+            if hw_seq != last_hw_seq:
+                last_hw_seq = hw_seq
+                sample_ts_s = frame_ts_s if frame_ts_s > 0.0 else now_s
+                age_s = max(0.0, now_s - sample_ts_s)
+                if age_s <= stale_s:
+                    if joint_fault != 0 or n_j != 7:
+                        pub.publish(
+                            "real_measured", arm_name, None,
+                            valid=False, state="fault", arm_id=arm_id,
+                            hw_seq=hw_seq, ts_s=sample_ts_s, ts_kind="host_recv",
+                            meta={"joint_fault": joint_fault, "n": n_j},
+                        )
+                        last_bad_state = "fault"
+                        last_bad_emit_s = now_s
+                    else:
+                        hw_gap = (
+                            0 if prev_valid_hw_seq is None
+                            else ((hw_seq - prev_valid_hw_seq - 1) & 0xFFFF)
+                        )
+                        prev_valid_hw_seq = hw_seq
+                        last_fresh_s = sample_ts_s
+                        last_bad_state = None
+                        pub.publish(
+                            "real_measured", arm_name, q,
+                            valid=True, state="ok", arm_id=arm_id,
+                            hw_seq=hw_seq, ts_s=sample_ts_s, ts_kind="host_recv",
+                            meta={"hw_gap": hw_gap} if hw_gap > 0 else None,
+                        )
+                    continue
+
+            ref_s = last_fresh_s if last_fresh_s is not None else (
+                frame_ts_s if frame_ts_s > 0.0 else (now_s - stale_s - 1.0)
+            )
+            if now_s - ref_s > stale_s:
+                if last_bad_state != "stale" or (now_s - last_bad_emit_s >= heartbeat_s):
+                    pub.publish(
+                        "real_measured", arm_name, None,
+                        valid=False, state="stale", arm_id=arm_id,
+                        hw_seq=hw_seq, ts_s=now_s, ts_kind="host_recv",
+                    )
+                    last_bad_state = "stale"
+                    last_bad_emit_s = now_s
+
     # ---- 命令处理 ----
     def handle(self, msg: dict) -> dict:
+        self._absorb_identity(msg)
         cmd = msg.get("cmd")
 
         if cmd == "start":
@@ -432,10 +612,17 @@ class ArmFollowServer:
             q7 = _to7(msg.get("q")) if isinstance(msg.get("q"), (list, tuple)) else None
             if q7 is None:
                 return {"ok": False, "error": "q 必须是 7 个数值"}
+            raw_up_seq = msg.get("seq")
+            up_seq = int(raw_up_seq) if isinstance(raw_up_seq, int) and not isinstance(raw_up_seq, bool) else None
+            sent_q = None
+            send_err = None
+            was_clamped = False
             with self._lock:
                 self._last_target = list(q7)   # 记录仿真下发的原始目标
+                self._last_upstream_seq = up_seq
                 if self._following:
                     q7, clamped = self._clamp_to_joint_limits(q7)
+                    was_clamped = bool(clamped)
                     if clamped:
                         now = time.time()
                         if now - self._last_clamp_warn > 2.0:
@@ -464,16 +651,28 @@ class ArmFollowServer:
                                                           self._kp, self._kd)
                         else:
                             self._arm.send_mit_all(q7, self._kp, self._kd)
+                        sent_q = list(q7)
                     except LiteArmError as e:
                         # 旧 arm_console 的 _send 是 fire-and-forget、不会抛; SDK 会 ——
                         # 而这条分支跑在连接线程里、本文件对 handle() 没有兜底, 抛出会
                         # 直接掐掉该连接。故在此转成响应, 并限频打印(这条路径 100Hz)。
+                        send_err = str(e)
                         now = time.time()
                         if now - self._last_stream_err > 2.0:
                             self._last_stream_err = now
                             print(f"[真机] {self._mode} 帧被拒: {e}", flush=True)
-                        return {"ok": False, "cmd": cmd,
-                                "error": f"{self._mode} 帧被拒: {e}"}
+            if send_err is not None:
+                self._emit_follow_cmd(
+                    None, valid=False, state="send_failed",
+                    upstream_seq=up_seq, meta={"error": send_err, "mode": self._mode},
+                )
+                return {"ok": False, "cmd": cmd,
+                        "error": f"{self._mode} 帧被拒: {send_err}"}
+            if sent_q is not None:
+                self._emit_follow_cmd(
+                    sent_q, valid=True, state="ok", upstream_seq=up_seq,
+                    meta={"clamped": True} if was_clamped else None,
+                )
             return {"ok": True, "cmd": cmd}
 
         if cmd == "hold":
@@ -498,7 +697,10 @@ class ArmFollowServer:
                         else:
                             self._arm.send_mit_all(q, self._kp, self._kd)
                     except LiteArmError as exc:
+                        self._emit_follow_cmd(None, valid=False, state="send_failed",
+                                              meta={"error": str(exc)})
                         return {"ok": False, "cmd": cmd, "error": str(exc)}
+            self._emit_follow_cmd(None, valid=False, state="hold")
             return {"ok": True, "cmd": cmd, "measured": measured["valid"]}
 
         if cmd == "latch":
@@ -540,7 +742,7 @@ class ArmFollowServer:
                 # intentional downstream wrist limiting looks like a fault.
                 measured["cmd_q"] = (list(self._q_cmd)
                                      if self._q_cmd is not None else None)
-            return measured
+            return self._stamp_server_clock(measured)
 
         if cmd == "ping":
             st = self._arm.get_state()
@@ -584,6 +786,9 @@ class ArmFollowServer:
                 threading.Thread(target=self._serve_conn, args=(conn, addr), daemon=True).start()
         # 退出监听循环后: 打断跟随并就地持位 (防塌臂), 再结束进程
         self._interrupt_and_hold()
+        pub = getattr(self, "_joint_pub", None)
+        if pub is not None:
+            pub.close()
         print("[服务] 已安全退出", flush=True)
 
     def _serve_conn(self, conn, addr):
@@ -647,10 +852,46 @@ def main():
     p.add_argument("--q-max", type=float, nargs=7, default=None)
     p.add_argument("--max-speed", type=float, nargs=7, default=None)
     p.add_argument("--max-accel", type=float, nargs=7, default=None)
+    p.add_argument("--arm", choices=["left", "right"], default=None,
+                   help="臂侧标识（不传则按遥操握手或端口 9001=left/9002=right 自动推断）")
+    p.add_argument("--arm-id", default=None,
+                   help="Zenoh 话题里的 arm_id 段（默认 armA，或跟随遥操握手自动更新）")
+    p.add_argument("--telemetry-zenoh", default="tcp/127.0.0.1:7447",
+                   help="实时关节角 Zenoh connect 端点（逗号分隔；传 none 关闭 Zenoh 发布）")
+    p.add_argument("--telemetry-zenoh-mode", choices=["peer", "client"], default="peer",
+                   help="实时关节角 Zenoh 会话模式（默认 peer）")
+    p.add_argument("--telemetry-tcp", default=None, metavar="HOST:PORT",
+                   help="可选本地 TCP JSON 行流广播地址（如 127.0.0.1:9102）")
+    p.add_argument("--no-telemetry", action="store_true",
+                   help="关闭实时关节角发布（real_measured / follow_command）")
     args = p.parse_args()
 
+    joint_pub = None
+    if not args.no_telemetry:
+        from joint_stream import AsyncJointPublisher, joints_topic
+        zenoh_ep = (args.telemetry_zenoh or "").strip()
+        use_zenoh = bool(zenoh_ep and zenoh_ep.lower() != "none")
+        if use_zenoh or args.telemetry_tcp:
+            eff_arm_id = args.arm_id or "armA"
+            joint_pub = AsyncJointPublisher(
+                arm_id=eff_arm_id,
+                zenoh_enabled=use_zenoh,
+                zenoh_mode=args.telemetry_zenoh_mode,
+                zenoh_connect=zenoh_ep if use_zenoh else (),
+                tcp_listen=args.telemetry_tcp,
+            ).start()
+            notes = []
+            if use_zenoh:
+                notes.append(f"zenoh={joints_topic(eff_arm_id)}")
+            if joint_pub.tcp_address:
+                notes.append(f"tcp={joint_pub.tcp_address[0]}:{joint_pub.tcp_address[1]}")
+            print(f"[真机] 关节角实时发布已启动（{'，'.join(notes)}）", flush=True)
+
+    default_arm = "right" if args.tcp_port == 9002 else "left"
     server = ArmFollowServer(args.port, args.mode, args.kp, args.kd, args.sp,
-                             args.q_min, args.q_max, args.max_speed, args.max_accel)
+                             args.q_min, args.q_max, args.max_speed, args.max_accel,
+                             joint_publisher=joint_pub, arm_name=args.arm,
+                             arm_id=args.arm_id, default_arm=default_arm)
 
     # Ctrl+C / kill 时先打断机械臂就地持位, 再退出进程 (防跟随中突然断连塌臂)
     def _on_signal(signum, frame):

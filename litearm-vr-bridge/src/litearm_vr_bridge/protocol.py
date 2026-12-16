@@ -12,9 +12,10 @@
 
 | 话题 | 类型 | 方向 | 载荷 |
 | --- | --- | --- | --- |
-| `vr_frame`  | pub/sub   | 桥 → teleop    | 头显原始帧，原样透传，~90Hz |
-| `vr_status` | pub/sub   | 桥 → 上位机    | 桥的状态快照，JSON，10Hz |
-| `vr_rpc`    | queryable | 上位机 → 桥    | 动作请求/回执，JSON |
+| `vr_frame`  | pub/sub   | 桥 → teleop       | 头显原始帧，原样透传，~90Hz |
+| `vr_status` | pub/sub   | 桥 → 上位机       | 桥的状态快照，JSON，10Hz |
+| `vr_rpc`    | queryable | 上位机 → 桥       | 动作请求/回执，JSON |
+| `vr_joints` | pub/sub   | teleop/follow → * | 多路实时关节角遥测流，JSON |
 
 为什么不复用既有的两个：
 
@@ -31,7 +32,14 @@
 
 from __future__ import annotations
 
-__all__ = ["PREFIX", "DEFAULT_ARM_ID", "frame_topic", "status_topic", "rpc_topic"]
+__all__ = [
+    "PREFIX",
+    "DEFAULT_ARM_ID",
+    "frame_topic",
+    "status_topic",
+    "rpc_topic",
+    "joints_topic",
+]
 
 #: 协议根。`v4` 是**产品代际**，与 `litearm-server` 的 `litearm/v4/...` 对齐。
 PREFIX = "litearm/v4"
@@ -60,3 +68,8 @@ def rpc_topic(arm_id: str = DEFAULT_ARM_ID) -> str:
     —— 桥挂住没死时 pub 下去没人处理，界面只能等状态超时；query 超时就能给出结论。
     """
     return f"{PREFIX}/{arm_id}/vr_rpc"
+
+
+def joints_topic(arm_id: str = DEFAULT_ARM_ID) -> str:
+    """多路实时关节角流：teleop / follow 异步发布，诊断与上位机按需订阅。"""
+    return f"{PREFIX}/{arm_id}/vr_joints"

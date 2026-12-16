@@ -42,6 +42,12 @@ arm_stm32:
   q_max: ~                # 关节上限限幅，7 个
   max_speed: ~            # 速度限幅，7 个
   max_accel: [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0]   # 加速度限幅，7 个（出厂 3.0 → 6.0）
+  arm: ~                  # 臂侧标识 left | right；~ = 自动从遥操握手或端口推断
+  arm_id: ~               # Zenoh 话题 arm_id（默认 armA；~ = 自动对齐遥操侧）
+  telemetry_zenoh: tcp/127.0.0.1:7447  # 实时关节角 Zenoh 端点；写 none 关闭
+  telemetry_zenoh_mode: peer           # peer | client
+  telemetry_tcp: ~        # 可选本地 TCP JSON 行流广播地址（如 127.0.0.1:9102）
+  no_telemetry: false     # true = 关闭实时关节角发布（real_measured / follow_command）
 
 
 # -----------------------------------------------------------------------------
@@ -59,6 +65,12 @@ arm_sdk:
   accel_limit: ~          # 加速度限幅，7 个 (rad/s^2)
   sp: 0.5                 # movej 速度倍率 0~1
   engage_sec: 0.3         # 跟随接管软缓冲秒数
+  arm: ~                  # 臂侧标识 left | right；~ = 自动从遥操握手或端口推断
+  arm_id: ~               # Zenoh 话题 arm_id（默认 armA；~ = 自动对齐遥操侧）
+  telemetry_zenoh: tcp/127.0.0.1:7447  # 实时关节角 Zenoh 端点；写 none 关闭
+  telemetry_zenoh_mode: peer           # peer | client
+  telemetry_tcp: ~        # 可选本地 TCP JSON 行流广播地址（如 127.0.0.1:9102）
+  no_telemetry: false     # true = 关闭实时关节角发布（real_measured / follow_command）
 
 
 # -----------------------------------------------------------------------------

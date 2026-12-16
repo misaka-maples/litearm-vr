@@ -963,6 +963,10 @@ class Arm:
         self._last_hand = None
         self._command_q = self._get_q().copy()
         self._command_velocity = np.zeros(7)
+        self._raw_ik_q = None
+        self._ik_q = None
+        self._ik_valid = False
+        self._ik_state = "idle"
         self._wrist_anchor_q = None
         self._progress_t = None
         self._best_error = float("inf")
@@ -1113,6 +1117,10 @@ class Arm:
         self._active = False
         self._command_velocity = np.zeros(7)
         self._command_q = self._get_q().copy()
+        self._raw_ik_q = None
+        self._ik_q = None
+        self._ik_valid = False
+        self._ik_state = "idle"
         # A pause discards the grip anchor and every cached hand sample. Recenter
         # relies on this: the next grip press must re-anchor on the new frame,
         # never on a pose from before the coordinate jump.
@@ -1125,6 +1133,7 @@ class Arm:
         self.pause()
         self._homing = False
         self._hold_reason = reason
+        self._ik_state = "hold"
         print("[保持][%s] %s；松开 grip 后重新握持" % (self.name, reason))
 
     def start_homing(self, now=None, max_joint_vel=None):
@@ -1144,6 +1153,10 @@ class Arm:
         self._active = False
         self._exact_held = False
         self._hold_reason = None
+        self._raw_ik_q = None
+        self._ik_q = None
+        self._ik_valid = False
+        self._ik_state = "homing"
 
         if max_joint_vel is None:
             max_joint_vel = min(1.5, self._tuning.tracking.get("max_joint_velocity", 2.0) * 0.5)
@@ -1168,6 +1181,9 @@ class Arm:
             self._command_q = home
             self._command_velocity = np.zeros(7)
             self._homing = False
+            self._ik_q = None
+            self._ik_valid = False
+            self._ik_state = "idle"
             print(f"[遥操][{self.name}] 平滑回零完成", flush=True)
             return
 
@@ -1241,12 +1257,45 @@ class Arm:
         """Short input occlusion: keep command/anchor, discard motion velocity."""
         self._command_velocity = np.zeros(7)
         self._last_step_t = now
+        self._raw_ik_q = None
+        self._ik_q = None
+        self._ik_valid = False
+        self._ik_state = "suspended"
         self._set_q(self._command_q)
+
+    def joint_telemetry_snapshot(self):
+        """返回本臂当前拍的解算角、仿真当前角与仿真下发候选状态。"""
+        sim_cur = self._get_q().tolist()
+        if self._active:
+            sim_state = "suspended" if self._ik_state == "suspended" else "active"
+        elif self._homing:
+            sim_state = "homing"
+        elif self._hold_reason:
+            sim_state = "hold"
+        else:
+            sim_state = "idle"
+        ik_valid = bool(self._active and self._ik_valid and self._ik_q is not None)
+        ik_q = self._ik_q.tolist() if ik_valid else None
+        return {
+            "ik_q": ik_q,
+            "ik_valid": ik_valid,
+            "ik_state": self._ik_state if self._active else sim_state,
+            "ik_backend": self._ik_backend,
+            "sim_current_q": sim_cur,
+            "sim_command_q": self._command_q.tolist(),
+            "sim_state": sim_state,
+        }
 
     def tick(self, now=None, measured_q=None, applied_q=None):
         if not self._active:
+            self._raw_ik_q = None
+            self._ik_q = None
+            self._ik_valid = False
             if self._homing:
+                self._ik_state = "homing"
                 self._step_homing(now)
+            else:
+                self._ik_state = "hold" if self._hold_reason else "idle"
             self.update_marker()
             return
         now = time.monotonic() if now is None else now
@@ -1336,6 +1385,7 @@ class Arm:
         step_p = cur_tcp+dp-step_R @ self._tcp_offset
         q_before = self._get_q_all()
         self._last_ik_info = {}
+        self._raw_ik_q = None
         if wrist_tracking:
             self._step_wrist(q_before, cur_tcp, tgt_tcp, dr, dt)
         elif self._ik_backend == "exact":
@@ -1345,6 +1395,19 @@ class Arm:
         else:
             self._step_pybullet(step_p, step_R, dt)
         candidate = self._get_q()
+        raw_ik = candidate if self._raw_ik_q is None else np.asarray(self._raw_ik_q, float)
+        if raw_ik.shape == (7,) and np.all(np.isfinite(raw_ik)):
+            self._ik_q = raw_ik.copy()
+            self._ik_valid = True
+            ik_ok = self._last_ik_info.get("ok", self._last_ik_info.get("achieved", True))
+            ik_limited = bool(self._last_ik_info.get("limited")
+                              or self._last_ik_info.get("clipped")
+                              or not ik_ok)
+            self._ik_state = "limited" if ik_limited else "ok"
+        else:
+            self._ik_q = None
+            self._ik_valid = False
+            self._ik_state = "invalid"
         # 所有后端共享实际控制周期的速度/加速度约束（按最慢轴等比例缩放，保持笛卡尔路径协同）。
         # 注意：腕部求解器（_step_wrist）自身已含限速/限加速度，再限一次会改变 TCP 路径，故跳过。
         if not wrist_tracking:
@@ -1439,6 +1502,7 @@ class Arm:
         if position_only:
             velocity = bounded_task_velocity(J[:3], target_velocity[:3], lo, hi)
             self._set_q(np.clip(q + velocity * dt, lower, upper))
+        self._raw_ik_q = self._get_q().copy()
         self._last_ik_info = {"backend": self._ik_backend, "wrist_tracking": True,
                               "position_only": bool(position_only)}
 
@@ -1517,6 +1581,7 @@ class Arm:
         q_new = q_all_cur.copy()
         q_new[self._ik_index] = np.clip(q_cur + velocity * dt,
                                         self._lower, self._upper)
+        self._raw_ik_q = q_new[self._ik_index].copy()
         self._set_q(q_new[self._ik_index])
 
     def _warn_exact(self, sol, binding, sigma):
@@ -1571,6 +1636,7 @@ class Arm:
                 "cur_ee_q": list(cur_quat),
                 "tgt_p": None if tgt_pos is None else list(tgt_pos),
                 "q_before": list(q_before),
+                "ik_q": None if self._ik_q is None else self._ik_q.tolist(),
                 "q_after": list(q_after),
                 "ee_after_p": list(ee_after),
                 "ee_after_q": list(quat_after),
@@ -1621,6 +1687,7 @@ class Arm:
             # A failed QP must not freeze all otherwise feasible task directions.
             q_new = self._bounded_pose_step(q_all_cur, tgt_pos, tgt_R, dt)
             info["limited"] = True
+        self._raw_ik_q = np.clip(q_new, self._lower, self._upper).copy()
         # 外层步长钳制：**metavr 对 pink 与 pybullet 一视同仁**（其 _step_teleop 只有
         # 一处 `clip(q_tgt - q_cur, ±MAX_STEP_RAD)`，在 IK 分派之后）。因为求解是
         # 「本帧内积分到收敛」，一次大目标（快挥/掉帧）可能让关节一口气走很远，这层
@@ -1645,6 +1712,10 @@ class Arm:
         if ik_info.get("outside_limits") or ik_info.get("invalid_candidate"):
             # Bullet 的 null-space limits 是软约束。改用行程盒内的候选。
             q_tgt = self._bounded_pose_step(self._get_q_all(), tgt_pos, tgt_R, dt)
+        if ik_info.get("invalid_candidate"):
+            self._raw_ik_q = np.full(7, np.nan)
+        else:
+            self._raw_ik_q = np.clip(q_tgt, self._lower, self._upper).copy()
 
         # 步长限幅：与 metavr 同式 —— **只有** MAX_STEP_RAD 这一层。
         # （metavr 的注释：速度式 delta 映射下被削掉的位移不会补回，故 0.20 而非 0.08。）

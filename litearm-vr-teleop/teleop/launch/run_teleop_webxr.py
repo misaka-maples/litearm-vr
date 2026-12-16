@@ -314,6 +314,8 @@ OPTION_PATHS = {
     "side": ("robot.side", True),
     "viewer": ("robot.viewer", "gui"),
     "probe": ("robot.probe", None),
+    "joint_telemetry": ("telemetry.enabled", True),
+    "joint_tcp": ("telemetry.tcp_listen", None),
     "ik": ("tuning.ik", "pybullet"),
     "tcp_offset": ("tuning.tcp_offset", list(DEFAULT_TCP_OFFSET)),
     "deadband_scale": ("tuning.deadband_scale", 1.0),
@@ -376,6 +378,10 @@ def parse_args(argv=None):
     shape.add_argument("--probe", metavar="JSONL",
                        help="数据探针：把每帧各阶段的量写成 JSONL（诊断关节跳变用，"
                             "见 scripts/probe.py；正常遥操别开）")
+    shape.add_argument("--joint-telemetry", action=argparse.BooleanOptionalAction,
+                       help="实时异步发布三路关节角 ik/sim_current/sim_command（默认开启）")
+    shape.add_argument("--joint-tcp", metavar="HOST:PORT",
+                       help="关节角本地 TCP JSON 行流广播地址（无 zenoh 时亦可订阅）")
 
     tune = ap.add_argument_group("求解与手感")
     tune.add_argument("--ik", choices=["pin", "pybullet", "exact"],
@@ -512,6 +518,9 @@ def build_server_argv(args, hand_ready, gripper_ready):
         argv += ["--tcp-offset"] + [str(v) for v in args.tcp_offset]
     if args.probe:
         argv += ["--probe", args.probe]
+    argv.append("--joint-telemetry" if args.joint_telemetry else "--no-joint-telemetry")
+    if args.joint_tcp:
+        argv += ["--joint-tcp", args.joint_tcp]
     if args.real:
         argv += ["--real", "--real-left", args.real_left,
                  "--real-right", args.real_right]
