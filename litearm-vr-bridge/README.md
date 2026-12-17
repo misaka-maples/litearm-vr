@@ -55,13 +55,16 @@ sudo ./scripts/install.sh     # one-time: create the venv, install systemd, gene
 
 ./scripts/up.sh               # the everyday command
 ./scripts/up.sh --link        # attach the real-arm chain (see "real-arm staging" below)
+./scripts/up.sh --link --record  # attach the chain and auto-record all five joint streams (defaults to logs/joints_*.jsonl)
 ./scripts/up.sh --status      # print one link snapshot
-./scripts/up.sh --stop        # stop (it latches in place first, then stops the children)
+./scripts/up.sh --stop        # stop (it latches in place first, flushes any active recording, then stops the children)
 ```
 
 `up.sh` loads the env file, runs the preflight (`--doctor`), starts the bridge,
 starts the chain according to the rules, and prints the address to enter on the
 headset.
+
+Passing `--record` (or `--record-dir DIR` to choose the output directory) automatically enables local TCP telemetry on the managed `teleop` and `follow_server` processes for that session—without editing `teleop.yaml`, `follow.yaml`, or the env file—and supervises `joint_telemetry_tool.py record` to capture all five streams (`ik`, `sim_current`, `sim_command`, `follow_command`, `real_measured`) into a timestamped `joints_YYYYMMDD_HHMMSS.jsonl` file. Ending the session via `./scripts/up.sh --stop`, `Ctrl-C`, `teleop.stop`, or `estop` flushes and closes the JSONL cleanly so it is directly consumable by `joint_telemetry_tool.py summary`, `plot`, and `replay`.
 
 For a **dual-arm real robot** the bridge cannot manage two follow endpoints (it
 holds a single `FOLLOW_SERVER_ENDPOINT`). `scripts/start.sh` combines "start two

@@ -24,7 +24,9 @@ import bisect
 import json
 import math
 import os
+import signal
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -630,6 +632,28 @@ def export_matplotlib_plot(
 
 
 def cmd_record(args: argparse.Namespace) -> int:
+    if args.no_zenoh and not args.tcp:
+        print("[录制] 未指定任何数据源（--no-zenoh 时必须至少提供一个 --tcp HOST:PORT）",
+              file=sys.stderr, flush=True)
+        return 2
+    out_abs = os.path.abspath(args.out)
+    out_dir = os.path.dirname(out_abs)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    stop_evt = threading.Event()
+    prev_handlers: Dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _request_stop(signum: int, _frame: Any) -> None:
+            stop_evt.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _request_stop)
+            except (OSError, ValueError):
+                pass
+
     keys = args.key or [f"{PREFIX}/*/vr_joints"]
     sub = JointStreamSubscriber(
         zenoh_keys=keys,
@@ -641,26 +665,49 @@ def cmd_record(args: argparse.Namespace) -> int:
     ).start()
     records: List[Dict[str, Any]] = []
     started = time.monotonic()
-    with open(args.out, "w", encoding="utf-8") as out_f:
-        print(f"[录制] 开始写入 {args.out}（Ctrl-C 停止）…", flush=True)
-        try:
-            while len(records) < args.max_lines:
-                if args.duration > 0 and (time.monotonic() - started) >= args.duration:
-                    break
-                rec = sub.recv(timeout=0.1)
-                if rec is None:
-                    continue
-                if args.arm and rec.get("arm") != args.arm:
-                    continue
-                out_f.write(json.dumps(rec, separators=(",", ":")) + "\n")
-                records.append(rec)
-                if len(records) % 200 == 0:
-                    out_f.flush()
-        except KeyboardInterrupt:
-            pass
-        finally:
+    dirty = False
+    try:
+        with open(args.out, "w", encoding="utf-8") as out_f:
             out_f.flush()
-            sub.close()
+            print(f"[录制] 开始写入 {args.out}（Ctrl-C 停止）…", flush=True)
+            try:
+                while not stop_evt.is_set() and len(records) < args.max_lines:
+                    if args.duration > 0 and (time.monotonic() - started) >= args.duration:
+                        break
+                    rec = sub.recv(timeout=0.1)
+                    if rec is None:
+                        if dirty:
+                            out_f.flush()
+                            dirty = False
+                        continue
+                    if args.arm and rec.get("arm") != args.arm:
+                        continue
+                    out_f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                    records.append(rec)
+                    dirty = True
+                    if len(records) % 200 == 0:
+                        out_f.flush()
+                        dirty = False
+            except KeyboardInterrupt:
+                pass
+            finally:
+                # Drain any already-queued records before closing file on stop signal.
+                while len(records) < args.max_lines:
+                    rec = sub.recv(timeout=0.0)
+                    if rec is None:
+                        break
+                    if args.arm and rec.get("arm") != args.arm:
+                        continue
+                    out_f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                    records.append(rec)
+                out_f.flush()
+                sub.close()
+    finally:
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
     print(format_summary(records), flush=True)
     return 0
 

@@ -6,14 +6,24 @@ from pathlib import Path
 from unittest import mock
 
 from litearm_vr_bridge.config import (
+    DEFAULT_FOLLOW_TELEMETRY_TCP,
+    DEFAULT_TELEOP_TELEMETRY_TCP,
     KIND_CUSTOM,
     KIND_FOLLOW_SDK,
     KIND_FOLLOW_STM32,
+    KIND_RECORDER,
     KIND_TELEOP,
+    RECORDER_PROCESS,
+    TELEOP_RECORDER_SCRIPT,
     Config,
+    ProcessSpec,
+    build_recorder_spec,
+    option_value,
     parse_endpoint,
     replace_viewer,
     repo_root,
+    with_follow_telemetry,
+    with_teleop_telemetry,
 )
 
 TELEOP_LAUNCHER = "submodules/litearm-vr-teleop/teleop/launch/run_teleop_webxr.py"
@@ -481,6 +491,90 @@ class ConfigFromEnvTest(unittest.TestCase):
         other = cfg.with_overrides(bridge_port=9999, status_hz=None)
         self.assertEqual(other.bridge_port, 9999)
         self.assertEqual(cfg.bridge_port, 8765)
+
+    # ── 会话遥测自动录制（up.sh --record / BRIDGE_RECORD） ───────────────────
+
+    def test_recording_disabled_by_default_keeps_processes_unchanged(self) -> None:
+        cfg = Config.from_env(self.env())
+        self.assertFalse(cfg.record_telemetry)
+        self.assertIsNone(cfg.record_dir)
+        self.assertEqual(cfg.teleop_telemetry_tcp, DEFAULT_TELEOP_TELEMETRY_TCP)
+        self.assertEqual(cfg.follow_telemetry_tcp, DEFAULT_FOLLOW_TELEMETRY_TCP)
+        self.assertFalse(cfg.teleop_telemetry_tcp_explicit)
+        self.assertFalse(cfg.follow_telemetry_tcp_explicit)
+        self.assertNotIn(RECORDER_PROCESS, cfg.processes)
+        self.assertNotIn("--joint-telemetry", cfg.processes["teleop"].argv)
+        self.assertNotIn("--joint-tcp", cfg.processes["teleop"].argv)
+        self.assertNotIn("--telemetry-tcp", cfg.processes["follow_server"].argv)
+
+    def test_recording_env_parsing_and_telemetry_injection(self) -> None:
+        out_dir = self.root / "custom_recs"
+        cfg = Config.from_env(
+            self.env(
+                BRIDGE_RECORD="1",
+                BRIDGE_RECORD_DIR=str(out_dir),
+                TELEOP_TELEMETRY_TCP="127.0.0.1:19101",
+                FOLLOW_TELEMETRY_TCP="127.0.0.1:19102",
+            )
+        )
+        self.assertTrue(cfg.record_telemetry)
+        self.assertEqual(cfg.record_dir, out_dir)
+        self.assertTrue(cfg.teleop_telemetry_tcp_explicit)
+        self.assertTrue(cfg.follow_telemetry_tcp_explicit)
+        # 静态 processes 表仍保持原样（录制仅在会话拉起时按次注入）
+        self.assertNotIn(RECORDER_PROCESS, cfg.processes)
+
+        t_argv, t_env, t_ep = with_teleop_telemetry(
+            cfg.processes["teleop"], cfg.teleop_telemetry_tcp
+        )
+        self.assertEqual(t_ep, "127.0.0.1:19101")
+        self.assertEqual(t_env, {})
+        self.assertIn("--joint-telemetry", t_argv)
+        self.assertEqual(option_value(t_argv, "--joint-tcp"), "127.0.0.1:19101")
+
+        f_argv, f_env, f_ep = with_follow_telemetry(
+            cfg.processes["follow_server"],
+            cfg.follow_telemetry_tcp,
+            arm_side=cfg.arm_side,
+            arm_id=cfg.zenoh_arm_id,
+        )
+        self.assertEqual(f_ep, "127.0.0.1:19102")
+        self.assertEqual(f_env, {})
+        self.assertEqual(option_value(f_argv, "--telemetry-tcp"), "127.0.0.1:19102")
+        self.assertEqual(option_value(f_argv, "--arm"), "left")
+        self.assertEqual(option_value(f_argv, "--arm-id"), "armA")
+
+        rec_path = out_dir / "joints_20261217_120000.jsonl"
+        rec_spec = build_recorder_spec(cfg, rec_path, (t_ep, f_ep))
+        self.assertIsNotNone(rec_spec)
+        assert rec_spec is not None
+        self.assertEqual(rec_spec.kind, KIND_RECORDER)
+        self.assertIn(TELEOP_RECORDER_SCRIPT, rec_spec.argv[1])
+        self.assertIn("record", rec_spec.argv)
+        self.assertIn("--no-zenoh", rec_spec.argv)
+        self.assertEqual(option_value(rec_spec.argv, "--out"), str(rec_path))
+        self.assertIn("127.0.0.1:19101", rec_spec.argv)
+        self.assertIn("127.0.0.1:19102", rec_spec.argv)
+
+    def test_custom_upstream_and_preexisting_flags_are_respected(self) -> None:
+        pre_teleop = ProcessSpec(
+            name="teleop",
+            argv=("python3", "run.py", "--joint-tcp", "127.0.0.1:29101"),
+            kind=KIND_TELEOP,
+        )
+        t_argv, _, t_ep = with_teleop_telemetry(pre_teleop, "127.0.0.1:9101")
+        self.assertEqual(t_argv, pre_teleop.argv)
+        self.assertEqual(t_ep, "127.0.0.1:29101")
+
+        custom_follow = ProcessSpec(
+            name="follow_server",
+            argv=("python3", "my_follow.py"),
+            kind=KIND_CUSTOM,
+        )
+        f_argv, f_env, f_ep = with_follow_telemetry(custom_follow, "127.0.0.1:9102")
+        self.assertEqual(f_argv, custom_follow.argv)
+        self.assertEqual(f_env, {"LITEARM_TELEMETRY_TCP": "127.0.0.1:9102"})
+        self.assertEqual(f_ep, "127.0.0.1:9102")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -32,10 +33,15 @@ __all__ = [
     "SUBMODULES",
     "TELEOP_DIR",
     "FOLLOW_DIR",
+    "TELEOP_RECORDER_SCRIPT",
+    "RECORDER_PROCESS",
+    "DEFAULT_TELEOP_TELEMETRY_TCP",
+    "DEFAULT_FOLLOW_TELEMETRY_TCP",
     "KIND_TELEOP",
     "KIND_FOLLOW_STM32",
     "KIND_FOLLOW_SDK",
     "KIND_AGGREGATOR",
+    "KIND_RECORDER",
     "KIND_CUSTOM",
     "repo_root",
     "parse_endpoint",
@@ -43,6 +49,10 @@ __all__ = [
     "LEGACY_ENV_PREFIX",
     "VIEWERS",
     "replace_viewer",
+    "option_value",
+    "with_teleop_telemetry",
+    "with_follow_telemetry",
+    "build_recorder_spec",
 ]
 
 # ── 环境变量的旧名字（metavr → teleop 改名留下的） ──────────────────────────
@@ -71,6 +81,9 @@ DEFAULT_BRIDGE_HOST = "0.0.0.0"
 DEFAULT_BRIDGE_PORT = 8765
 DEFAULT_TELEOP_PORT = 8766
 DEFAULT_FOLLOW_SERVER_PORT = 9001
+DEFAULT_TELEOP_TELEMETRY_TCP = "127.0.0.1:9101"
+DEFAULT_FOLLOW_TELEMETRY_TCP = "127.0.0.1:9102"
+RECORDER_PROCESS = "telemetry_recorder"
 
 # ── 上游 submodule 在仓库里的位置（见 .gitmodules） ─────────────────────────
 
@@ -89,6 +102,7 @@ TELEOP_SUBDIR = "teleop"
 # `_repo_dir()` 解析（`TELEOP_REPO` / `FOLLOW_REPO` 可覆写，默认取 submodule）。
 TELEOP_LAUNCHER = f"{TELEOP_SUBDIR}/launch/run_teleop_webxr.py"
 TELEOP_SCRIPT = f"{TELEOP_SUBDIR}/scripts/ws_echo_server.py"
+TELEOP_RECORDER_SCRIPT = f"{TELEOP_SUBDIR}/scripts/joint_telemetry_tool.py"
 FOLLOW_LAUNCHERS = {
     "stm32": "run_stm32_server.sh",
     "sdk": "run_sdk_server.sh",
@@ -106,6 +120,7 @@ KIND_TELEOP = "teleop"
 KIND_FOLLOW_STM32 = "follow-stm32"
 KIND_FOLLOW_SDK = "follow-sdk"
 KIND_AGGREGATOR = "aggregator"
+KIND_RECORDER = "recorder"
 KIND_CUSTOM = "custom"
 
 #: 状态汇总服务（`litearm-vr-follow/status_aggregator.py`）的默认发布频率由
@@ -268,6 +283,16 @@ class Config:
     # 受管进程（M3）
     processes: dict[str, ProcessSpec] = field(default_factory=dict)
     process_log_dir: Path = Path("logs")
+
+    # ── 会话遥测自动录制（up.sh --record / BRIDGE_RECORD） ───────────────────
+    # 默认关闭：不启录制进程、不开额外 TCP 端口、不改上游默认启动参数。
+    record_telemetry: bool = False
+    record_dir: Path | None = None
+    teleop_telemetry_tcp: str = DEFAULT_TELEOP_TELEMETRY_TCP
+    follow_telemetry_tcp: str = DEFAULT_FOLLOW_TELEMETRY_TCP
+    teleop_telemetry_tcp_explicit: bool = False
+    follow_telemetry_tcp_explicit: bool = False
+    recorder_cmd: tuple[str, ...] | None = None
 
     # 桥自己所在的仓库根（上游 submodule 在它下面）；推不出来时为 None
     repo_root: Path | None = None
@@ -450,6 +475,30 @@ class Config:
             log_format=_str(e, "LOG_FORMAT", "text"),
             log_file=_opt_path(e.get("LOG_FILE")),
             process_log_dir=Path(_str(e, "PROCESS_LOG_DIR", "logs")),
+            record_telemetry=(
+                _bool(e, "BRIDGE_RECORD", False)
+                or _bool(e, "TELEMETRY_RECORD", False)
+            ),
+            record_dir=_opt_expanded_path(
+                e.get("BRIDGE_RECORD_DIR") or e.get("TELEMETRY_RECORD_DIR")
+            ),
+            teleop_telemetry_tcp=_str(
+                e, "TELEOP_TELEMETRY_TCP", DEFAULT_TELEOP_TELEMETRY_TCP
+            ),
+            follow_telemetry_tcp=_str(
+                e, "FOLLOW_TELEMETRY_TCP", DEFAULT_FOLLOW_TELEMETRY_TCP
+            ),
+            teleop_telemetry_tcp_explicit=bool(
+                (e.get("TELEOP_TELEMETRY_TCP") or "").strip()
+            ),
+            follow_telemetry_tcp_explicit=bool(
+                (e.get("FOLLOW_TELEMETRY_TCP") or "").strip()
+            ),
+            recorder_cmd=(
+                tuple(cmd)
+                if (cmd := _split_cmd(e.get("TELEMETRY_RECORDER_CMD")))
+                else None
+            ),
             stop_processes_on_exit=_bool(e, "STOP_PROCESSES_ON_EXIT", True),
             zenoh_arm_id=_str(e, "ZENOH_ARM_ID", DEFAULT_ARM_ID),
             zenoh_mode=_zenoh_mode(e),
@@ -836,6 +885,114 @@ def replace_viewer(argv: tuple[str, ...], viewer: str) -> tuple[str, ...]:
     return tuple(args)
 
 
+def option_value(argv: tuple[str, ...], flag: str) -> str | None:
+    """读取 argv 中 `--flag 值` 或 `--flag=值` 的最后一个有效取值；不存在返回 None。"""
+    found: str | None = None
+    for index, token in enumerate(argv):
+        if token == flag and index + 1 < len(argv):
+            candidate = argv[index + 1]
+            if not candidate.startswith("--"):
+                found = candidate
+        elif token.startswith(flag + "="):
+            found = token.split("=", 1)[1]
+    return found
+
+
+def with_teleop_telemetry(
+    spec: ProcessSpec, endpoint: str
+) -> tuple[tuple[str, ...], dict[str, str], str]:
+    """为单次录制会话注入 teleop 侧本地 TCP 遥测参数（不修改配置原件）。
+
+    返回 `(argv, env_overrides, effective_endpoint)`：
+    * 若命令行已显式带 `--joint-tcp`，直接沿用该地址；
+    * 标准托管 teleop（`KIND_TELEOP`）追加 `--joint-telemetry --joint-tcp <endpoint>`
+      （并移除可能存在的 `--no-joint-telemetry`），覆盖 yaml 而不必手改配置文件；
+    * 自定义命令（`KIND_CUSTOM`）不擅自追加未知 flag，仅通过环境变量告知端点。
+    """
+    existing = option_value(spec.argv, "--joint-tcp")
+    if existing:
+        return spec.argv, {}, existing
+    if spec.kind == KIND_TELEOP:
+        args = [tok for tok in spec.argv if tok != "--no-joint-telemetry"]
+        if "--joint-telemetry" not in args:
+            args.append("--joint-telemetry")
+        args += ["--joint-tcp", endpoint]
+        return tuple(args), {}, endpoint
+    return spec.argv, {"LITEARM_TELEMETRY_TCP": endpoint}, endpoint
+
+
+def with_follow_telemetry(
+    spec: ProcessSpec,
+    endpoint: str,
+    *,
+    arm_side: str = "",
+    arm_id: str = "",
+) -> tuple[tuple[str, ...], dict[str, str], str]:
+    """为单次录制会话注入 follow_server 侧本地 TCP 遥测参数（不修改配置原件）。"""
+    existing = option_value(spec.argv, "--telemetry-tcp")
+    if existing:
+        return spec.argv, {}, existing
+    if spec.kind in (KIND_FOLLOW_STM32, KIND_FOLLOW_SDK):
+        args = [tok for tok in spec.argv if tok != "--no-telemetry"]
+        args += ["--telemetry-tcp", endpoint]
+        if arm_side in ("left", "right") and option_value(spec.argv, "--arm") is None:
+            args += ["--arm", arm_side]
+        if arm_id and option_value(spec.argv, "--arm-id") is None:
+            args += ["--arm-id", arm_id]
+        return tuple(args), {}, endpoint
+    return spec.argv, {"LITEARM_TELEMETRY_TCP": endpoint}, endpoint
+
+
+def build_recorder_spec(
+    cfg: Config,
+    out_path: Path,
+    endpoints: tuple[str, ...],
+) -> ProcessSpec | None:
+    """构造单次 VR 会话的关节遥测录制受管进程。"""
+    if cfg.recorder_cmd:
+        args = list(cfg.recorder_cmd)
+        if option_value(tuple(args), "--out") is None:
+            args += ["--out", str(out_path)]
+        if option_value(tuple(args), "--tcp") is None:
+            for ep in endpoints:
+                args += ["--tcp", ep]
+        return ProcessSpec(
+            name=RECORDER_PROCESS,
+            argv=tuple(args),
+            env={
+                "LITEARM_RECORD_OUT": str(out_path),
+                "LITEARM_RECORD_ENDPOINTS": ",".join(endpoints),
+            },
+            kind=KIND_CUSTOM,
+        )
+
+    teleop_repo = (
+        Path(cfg.teleop_repo)
+        if cfg.teleop_repo
+        else ((cfg.repo_root / TELEOP_DIR) if cfg.repo_root is not None else None)
+    )
+    if teleop_repo is None:
+        return None
+    script = teleop_repo / TELEOP_RECORDER_SCRIPT
+    argv = [
+        sys.executable,
+        str(script),
+        "record",
+        "--no-zenoh",
+        "--out",
+        str(out_path),
+    ]
+    for ep in endpoints:
+        argv += ["--tcp", ep]
+    return ProcessSpec(
+        name=RECORDER_PROCESS,
+        argv=tuple(argv),
+        env=_child_env(cfg.base_env or {}),
+        kind=KIND_RECORDER,
+        probe_script=str(script),
+    )
+
+
 def _split_cmd(value: str | None) -> list[str] | None:
     if value is None:
         return None
@@ -917,3 +1074,8 @@ def _bool(env: dict[str, str], key: str, default: bool) -> bool:
 def _opt_path(value: str | None) -> Path | None:
     text = (value or "").strip()
     return Path(text) if text else None
+
+
+def _opt_expanded_path(value: str | None) -> Path | None:
+    text = (value or "").strip()
+    return Path(os.path.expanduser(text)) if text else None

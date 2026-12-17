@@ -14,7 +14,11 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import logging
+import os
+from pathlib import Path
+import socket
 import time
 from dataclasses import replace
 from typing import Any, Callable
@@ -22,7 +26,20 @@ from typing import Any, Callable
 from . import __version__
 from . import ports
 from . import settings
-from .config import Config, KIND_CUSTOM, VIEWERS, replace_viewer
+from .config import (
+    Config,
+    KIND_CUSTOM,
+    KIND_RECORDER,
+    RECORDER_PROCESS,
+    VIEWERS,
+    build_recorder_spec,
+    format_endpoint,
+    option_value,
+    parse_endpoint,
+    replace_viewer,
+    with_follow_telemetry,
+    with_teleop_telemetry,
+)
 from .events import EventLog
 from .follow import FollowClient
 from .frames import parse_frame
@@ -115,6 +132,14 @@ class Bridge:
         self._last_hold_try_mono = 0.0
         self._forward_blocked_total = 0
 
+        # 会话关节遥测自动录制状态（up.sh --record / teleop.start record=true）
+        self._active_telemetry_endpoints: dict[str, str] = {}
+        self._recording_enabled: bool = bool(cfg.record_telemetry)
+        self._recording_path: Path | None = None
+        self._recording_endpoints: tuple[str, ...] = ()
+        self._recording_error: str | None = None
+        self._recording_upstreams: set[str] = set()
+
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def start(self) -> None:
         self._log_startup()
@@ -197,7 +222,20 @@ class Bridge:
         await self.follow.close()
 
         if self.cfg.stop_processes_on_exit:
+            for name in PROCESS_NAMES:
+                if self.supervisor.running(name):
+                    try:
+                        await self.supervisor.stop(name)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("停止 %s 失败：%s", name, exc)
+                    finally:
+                        self._active_telemetry_endpoints.pop(name, None)
+            if self.supervisor.running(RECORDER_PROCESS):
+                await asyncio.sleep(0.05)
+                await self._stop_recording(reason="bridge_close")
             await self.supervisor.stop_all()
+        elif self.supervisor.running(RECORDER_PROCESS):
+            await self._stop_recording(reason="bridge_close")
         log.info("已关闭")
 
     # ── 收帧路径 ────────────────────────────────────────────────────────────
@@ -233,6 +271,17 @@ class Bridge:
             except Exception as exc:  # noqa: BLE001
                 log.error("看门狗循环异常：%s", exc)
             self.supervisor.refresh()
+            if (
+                self.supervisor.running(RECORDER_PROCESS)
+                and self._recording_upstreams
+                and not any(
+                    self.supervisor.running(name) for name in self._recording_upstreams
+                )
+            ):
+                try:
+                    await self._stop_recording(reason="upstream_exited")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("上游退出后收尾录制失败：%s", exc)
 
     async def _ping_loop(self) -> None:
         while not self._closing:
@@ -350,13 +399,37 @@ class Bridge:
                         "BadRequest",
                         f"viewer={viewer!r} 不认（只能是 {'/'.join(VIEWERS)}）",
                     )
+
+            self.supervisor.refresh()
+            if "record" in message:
+                record = bool(message.get("record"))
+            else:
+                record = bool(
+                    self.cfg.record_telemetry
+                    or self.supervisor.running(RECORDER_PROCESS)
+                )
+            raw_record_dir = message.get("record_dir")
+            if isinstance(raw_record_dir, str) and raw_record_dir.strip():
+                record_dir = Path(os.path.expanduser(raw_record_dir.strip()))
+            else:
+                record_dir = self.cfg.record_dir or self.cfg.process_log_dir
+
+            resolved_record_dir: Path | None = None
+            if record:
+                precheck_err = self._precheck_recording_start(record_dir)
+                if precheck_err is not None:
+                    return precheck_err
+                resolved_record_dir = record_dir.expanduser().resolve()
+
             self._forward_enabled = True
             # 先把进程拉起来，再让 governor 产生 start 命令 —— 顺序不能反：
             # on_teleop_start 会把 start 排进命令队列，而看门狗（旁路，50ms 一轮）会在
             # 下面还在 await 的时候就把命令抽走发出去。真机上 follow_server 要等 STM32
             # 状态帧、几秒后才 listen，那条 start 会直接打在没监听的端口上丢掉
             # （实测过：start_failed，跟随服务日志里从头到尾没有 start）。
-            started, failures = await self._ensure_processes(viewer=viewer)
+            started, failures = await self._ensure_processes(
+                viewer=viewer, record=record
+            )
             # 关键进程起不来 = 这次遥操根本不会动。以前失败只进 journal / events，
             # 回执照样 ok=true，上位机只能看到"点了没反应"（issue #27：用户级安装把
             # PROCESS_LOG_DIR 指到不可写的 /var/log，follow_server 与 teleop 都没起来）。
@@ -364,12 +437,59 @@ class Bridge:
                         if f["process"] in ("teleop", "follow_server")]
             if critical:
                 self._forward_enabled = False
-                message = "；".join(f"{f['process']}：{f['error']}" for f in critical)
-                message = f"进程启动失败，遥操未开始 —— {message}"
-                self._add_event("danger", "teleop_start_failed", message,
+                for pname in reversed(started):
+                    await self._stop_process(pname)
+                err_text = "；".join(f"{f['process']}：{f['error']}" for f in critical)
+                err_text = f"进程启动失败，遥操未开始 —— {err_text}"
+                self._add_event("danger", "teleop_start_failed", err_text,
                                 {"processes": critical})
-                return _receipt_error("ProcessStartFailed", message,
+                return _receipt_error("ProcessStartFailed", err_text,
                                       {"processes": critical})
+
+            if record and resolved_record_dir is not None:
+                endpoints = self._collect_telemetry_endpoints()
+                if (
+                    self.supervisor.running(RECORDER_PROCESS)
+                    and tuple(self._recording_endpoints) == endpoints
+                    and self._recording_path is not None
+                ):
+                    self._recording_enabled = True
+                    self._recording_error = None
+                    self._add_event(
+                        "info",
+                        "recording_started",
+                        f"关节遥测录制运行中：{self._recording_path}",
+                        {
+                            "path": str(self._recording_path),
+                            "endpoints": list(endpoints),
+                            "already_running": True,
+                        },
+                    )
+                else:
+                    if self.supervisor.running(RECORDER_PROCESS):
+                        await self._stop_recording(reason="restart")
+                    rec_ok, rec_err = await self._start_recording(
+                        resolved_record_dir, endpoints
+                    )
+                    if not rec_ok:
+                        self._forward_enabled = False
+                        for pname in reversed(started):
+                            await self._stop_process(pname)
+                        err_text = f"关节遥测录制启动失败，遥操未开始 —— {rec_err}"
+                        self._recording_enabled = True
+                        self._recording_error = rec_err or "启动失败"
+                        self._add_event(
+                            "danger",
+                            "recording_start_failed",
+                            err_text,
+                            {"error": self._recording_error},
+                        )
+                        return _receipt_error(
+                            "RecordingStartFailed",
+                            err_text,
+                            {"error": self._recording_error},
+                        )
+
             self.governor.on_teleop_start(now_mono)
             # 状态与事件先一起落地，别让中间的快照出现"已开始但没事件"
             self._flush_alarms()
@@ -380,7 +500,37 @@ class Bridge:
             )
             if started:
                 await self._wait_for_teleop(2.5)
-            return _receipt("teleop_started", await self._flush_commands(now_mono))
+            commands = await self._flush_commands(now_mono)
+            if record:
+                self.supervisor.refresh()
+                if not self.supervisor.running(RECORDER_PROCESS):
+                    self._forward_enabled = False
+                    self.governor.on_teleop_stop(time.monotonic())
+                    self._flush_alarms()
+                    await self._flush_commands(time.monotonic())
+                    for pname in reversed(started):
+                        await self._stop_process(pname)
+                    err_text = (
+                        f"关节遥测录制进程意外退出，遥操已中止 —— "
+                        f"{self._recording_error or '录制进程未保持运行'}"
+                    )
+                    self._add_event(
+                        "danger",
+                        "recording_start_failed",
+                        err_text,
+                        {"error": self._recording_error},
+                    )
+                    return _receipt_error(
+                        "RecordingStartFailed",
+                        err_text,
+                        {"error": self._recording_error},
+                    )
+                return _receipt(
+                    "teleop_started",
+                    commands,
+                    {"recording": self._recording_state()},
+                )
+            return _receipt("teleop_started", commands)
 
         if action == "teleop.stop":
             # 顺序要求（DESIGN 6.3）：先不发帧，再 latch，避免"先松手再持位"的空窗
@@ -391,7 +541,11 @@ class Bridge:
                 "info", "teleop_stopped",
                 "已停止 VR 遥操：转发已关闭，并已请求就地持位",
             )
-            return _receipt("teleop_stopped", await self._flush_commands(now_mono))
+            commands = await self._flush_commands(now_mono)
+            if self.supervisor.running(RECORDER_PROCESS):
+                await asyncio.sleep(0.1)
+                await self._stop_recording(reason="teleop.stop")
+            return _receipt("teleop_stopped", commands)
 
         if action == "estop":
             self._forward_enabled = False
@@ -399,7 +553,11 @@ class Bridge:
             self._flush_alarms()
             # 急停的回执必须带上**跟随服务接没接受** —— 只说"桥听见了"没用，
             # 要停的是机械臂。这就是当初选 query 而不是 pub 的原因。
-            return _receipt("estop_sent", await self._flush_commands(now_mono))
+            commands = await self._flush_commands(now_mono)
+            if self.supervisor.running(RECORDER_PROCESS):
+                await asyncio.sleep(0.1)
+                await self._stop_recording(reason="estop")
+            return _receipt("estop_sent", commands)
 
         if action in ("process.start", "process.stop"):
             names = self._action_process_names(message)
@@ -410,8 +568,21 @@ class Bridge:
             for name in names:
                 if action == "process.start":
                     results.append(await self._start_process(name))
+                elif name == RECORDER_PROCESS:
+                    stop_reply = await self._stop_recording(reason="process.stop")
+                    results.append(stop_reply or {"ok": True, "already_stopped": True})
                 else:
                     results.append(await self._stop_process(name))
+            if (
+                action == "process.stop"
+                and self.supervisor.running(RECORDER_PROCESS)
+                and self._recording_upstreams
+                and not any(
+                    self.supervisor.running(u) for u in self._recording_upstreams
+                )
+            ):
+                await asyncio.sleep(0.05)
+                await self._stop_recording(reason="process.stop")
             ok = all(r.get("ok") for r in results)
             code = "process_started" if action == "process.start" else "process_stopped"
             if not ok:
@@ -817,7 +988,7 @@ class Bridge:
         return _receipt_error(code, message)
 
     async def _ensure_processes(
-        self, *, viewer: str | None = None
+        self, *, viewer: str | None = None, record: bool = False
     ) -> tuple[list[str], list[dict[str, str]]]:
         """teleop.start 时把链路需要的进程拉起来（只在配了命令时生效）。
 
@@ -831,6 +1002,19 @@ class Bridge:
         """
         started: list[str] = []
         failures: list[dict[str, str]] = []
+        avoid_telemetry: set[tuple[str, int]] = {
+            (_norm_loopback(self.cfg.bridge_host), self.cfg.bridge_port),
+            (_norm_loopback(self.cfg.teleop_host), self.cfg.teleop_port),
+            (_norm_loopback(self.cfg.follow_host), self.cfg.follow_port),
+        }
+        for ep in self._active_telemetry_endpoints.values():
+            try:
+                ep_h, ep_p = parse_endpoint(ep, 0)
+                if ep_p > 0:
+                    avoid_telemetry.add((_norm_loopback(ep_h), ep_p))
+            except ValueError:
+                pass
+
         # 先跟随服务，再状态汇总，最后 teleop：teleop 首次按 grip 会 movej 回 q_home
         # 再跟随真机，而它的真机客户端一启动就去连 9001 —— 所以要等 9001 真的在听了
         # 再拉 teleop。汇总服务只读轮询，晚一点/早一点都能自己重连，但它报的是
@@ -838,12 +1022,49 @@ class Bridge:
         for name in ("follow_server", "status_aggregator", "teleop"):
             if not self.supervisor.configured(name) or self.supervisor.running(name):
                 continue
-            argv = None
-            if name == "teleop" and viewer is not None:
-                spec = self.cfg.processes.get(name)
-                if spec is not None:
-                    argv = replace_viewer(spec.argv, viewer)
-            reply = await self._start_process(name, argv=argv)
+            spec = self.cfg.processes.get(name)
+            argv: tuple[str, ...] | None = None
+            env_overrides: dict[str, str] | None = None
+            telemetry_ep: str | None = None
+            if name == "teleop" and viewer is not None and spec is not None:
+                argv = replace_viewer(spec.argv, viewer)
+            if record and spec is not None:
+                base_argv = argv if argv is not None else spec.argv
+                base_spec = replace(spec, argv=base_argv)
+                try:
+                    if name == "follow_server":
+                        existing = option_value(base_argv, "--telemetry-tcp")
+                        resolved = existing or _resolve_telemetry_endpoint(
+                            self.cfg.follow_telemetry_tcp,
+                            explicit=self.cfg.follow_telemetry_tcp_explicit,
+                            avoid=avoid_telemetry,
+                        )
+                        argv, env_overrides, telemetry_ep = with_follow_telemetry(
+                            base_spec,
+                            resolved,
+                            arm_side=self.cfg.arm_side,
+                            arm_id=self.cfg.zenoh_arm_id,
+                        )
+                    elif name == "teleop":
+                        existing = option_value(base_argv, "--joint-tcp")
+                        resolved = existing or _resolve_telemetry_endpoint(
+                            self.cfg.teleop_telemetry_tcp,
+                            explicit=self.cfg.teleop_telemetry_tcp_explicit,
+                            avoid=avoid_telemetry,
+                        )
+                        argv, env_overrides, telemetry_ep = with_teleop_telemetry(
+                            base_spec, resolved
+                        )
+                except (ValueError, RuntimeError) as exc:
+                    failures.append({"process": name, "error": str(exc)})
+                    continue
+
+            reply = await self._start_process(
+                name,
+                argv=argv,
+                env_overrides=env_overrides,
+                telemetry_endpoint=telemetry_ep,
+            )
             if not reply.get("ok"):
                 failures.append({"process": name,
                                  "error": str(reply.get("error") or "启动失败")})
@@ -896,18 +1117,37 @@ class Bridge:
         return False
 
     async def _start_process(
-        self, name: str, *, argv: tuple[str, ...] | None = None
+        self,
+        name: str,
+        *,
+        argv: tuple[str, ...] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        telemetry_endpoint: str | None = None,
     ) -> dict[str, Any]:
         spec = self.cfg.processes.get(name)
-        if spec is not None and "--real" in spec.argv:
+        effective_argv = argv if argv is not None else (spec.argv if spec is not None else ())
+        if spec is not None and "--real" in effective_argv:
             self._add_event(
                 "warn", "teleop_real_warning",
                 "启动 teleop 已接真机桥接（--real）：首次按 grip 会 movej 回 q_home 并跟随真机，"
                 "请确认机械臂已上电、工作区无人、急停在手",
                 {"process": name},
             )
-        reply = await self.supervisor.start(name, argv=argv)
+        reply = await self.supervisor.start(
+            name, argv=argv, env_overrides=env_overrides
+        )
         ok = bool(reply.get("ok"))
+        if ok and not reply.get("already_running"):
+            detected_ep = telemetry_endpoint
+            if not detected_ep:
+                if name == "teleop":
+                    detected_ep = option_value(effective_argv, "--joint-tcp")
+                elif name == "follow_server":
+                    detected_ep = option_value(effective_argv, "--telemetry-tcp")
+            if detected_ep:
+                self._active_telemetry_endpoints[name] = detected_ep
+            else:
+                self._active_telemetry_endpoints.pop(name, None)
         self._add_event(
             "info" if ok else "danger",
             "process_started" if ok else "process_start_failed",
@@ -919,6 +1159,8 @@ class Bridge:
     async def _stop_process(self, name: str) -> dict[str, Any]:
         reply = await self.supervisor.stop(name)
         ok = bool(reply.get("ok"))
+        if ok:
+            self._active_telemetry_endpoints.pop(name, None)
         self._add_event(
             "info" if ok else "danger",
             "process_stopped" if ok else "process_stop_failed",
@@ -942,6 +1184,27 @@ class Bridge:
         return self.forwarder.subscribed
 
     def _on_process_exit(self, name: str, code: int | None, expected: bool) -> None:
+        self._active_telemetry_endpoints.pop(name, None)
+        if name == RECORDER_PROCESS:
+            if not expected:
+                tail = _tail_log(self.cfg.process_log_dir / f"{RECORDER_PROCESS}.log")
+                detail = f"code={code}" + (f"；{tail}" if tail else "")
+                self._recording_error = f"录制进程意外退出（{detail}）"
+                self._add_event(
+                    "danger",
+                    "recording_crashed",
+                    f"关节遥测录制意外退出（{detail}）",
+                    {
+                        "process": name,
+                        "exit_code": code,
+                        "path": (
+                            str(self._recording_path)
+                            if self._recording_path is not None
+                            else None
+                        ),
+                    },
+                )
+            return
         if expected:
             self._add_event("info", "process_exited", f"进程 {name} 已退出（code={code}）")
         else:
@@ -950,6 +1213,284 @@ class Bridge:
                 f"进程 {name} 意外退出（code={code}）；本服务不会自动重启它",
                 {"process": name, "exit_code": code},
             )
+
+    # ── 会话关节遥测自动录制 ────────────────────────────────────────────────
+    def _running_telemetry_endpoint(self, name: str) -> str | None:
+        if not self.supervisor.running(name):
+            return None
+        ep = self._active_telemetry_endpoints.get(name)
+        if ep:
+            return ep
+        spec = self.cfg.processes.get(name)
+        if spec is None:
+            return None
+        flag = "--joint-tcp" if name == "teleop" else "--telemetry-tcp"
+        return option_value(spec.argv, flag)
+
+    def _collect_telemetry_endpoints(self) -> tuple[str, ...]:
+        out: list[str] = []
+        for name, explicit_flag, fallback_ep in (
+            (
+                "teleop",
+                self.cfg.teleop_telemetry_tcp_explicit,
+                self.cfg.teleop_telemetry_tcp,
+            ),
+            (
+                "follow_server",
+                self.cfg.follow_telemetry_tcp_explicit,
+                self.cfg.follow_telemetry_tcp,
+            ),
+        ):
+            active = self._running_telemetry_endpoint(name)
+            if active and active not in out:
+                out.append(active)
+            elif (
+                not self.supervisor.configured(name)
+                and explicit_flag
+                and fallback_ep not in out
+            ):
+                out.append(fallback_ep)
+        return tuple(out)
+
+    def _precheck_recording_start(self, record_dir: Path) -> dict[str, Any] | None:
+        without_telemetry = [
+            name
+            for name in ("teleop", "follow_server")
+            if self.supervisor.configured(name)
+            and self.supervisor.running(name)
+            and not self._running_telemetry_endpoint(name)
+        ]
+        if without_telemetry:
+            err_msg = (
+                f"进程 {'、'.join(without_telemetry)} 已在未开启遥测端口的状态下运行；"
+                "请先停止链路（--ctl down 或 ./scripts/up.sh --stop）再以 --record 重新启动"
+            )
+            self._recording_enabled = True
+            self._recording_error = err_msg
+            self._add_event(
+                "danger",
+                "recording_start_failed",
+                err_msg,
+                {"processes": without_telemetry},
+            )
+            return _receipt_error(
+                "RecordingUnavailable",
+                err_msg,
+                {"processes": without_telemetry},
+            )
+
+        has_source = (
+            self.supervisor.configured("teleop")
+            or self.supervisor.configured("follow_server")
+            or self.cfg.teleop_telemetry_tcp_explicit
+            or self.cfg.follow_telemetry_tcp_explicit
+        )
+        if not has_source:
+            err_msg = (
+                "没有可录制的上游遥测源（teleop / follow_server 均未托管，"
+                "且未指定 TELEOP_TELEMETRY_TCP / FOLLOW_TELEMETRY_TCP）"
+            )
+            self._recording_enabled = True
+            self._recording_error = err_msg
+            self._add_event("danger", "recording_start_failed", err_msg)
+            return _receipt_error("RecordingUnavailable", err_msg)
+
+        try:
+            t_host, t_port = parse_endpoint(self.cfg.teleop_telemetry_tcp, 0)
+            f_host, f_port = parse_endpoint(self.cfg.follow_telemetry_tcp, 0)
+            if not (1 <= t_port <= 65535) or not (1 <= f_port <= 65535):
+                raise ValueError("遥测端口必须在 1..65535 之间")
+        except ValueError as exc:
+            err_msg = f"遥测 TCP 地址不合法：{exc}"
+            self._recording_enabled = True
+            self._recording_error = err_msg
+            self._add_event("danger", "recording_start_failed", err_msg)
+            return _receipt_error("RecordingStartFailed", err_msg)
+
+        if (
+            self.cfg.teleop_telemetry_tcp_explicit
+            and self.cfg.follow_telemetry_tcp_explicit
+            and (_norm_loopback(t_host), t_port) == (_norm_loopback(f_host), f_port)
+        ):
+            err_msg = (
+                f"TELEOP_TELEMETRY_TCP 与 FOLLOW_TELEMETRY_TCP 端口冲突：{t_host}:{t_port}"
+            )
+            self._recording_enabled = True
+            self._recording_error = err_msg
+            self._add_event("danger", "recording_start_failed", err_msg)
+            return _receipt_error("RecordingStartFailed", err_msg)
+
+        try:
+            resolved_dir = record_dir.expanduser().resolve()
+            resolved_dir.mkdir(parents=True, exist_ok=True)
+            if not resolved_dir.is_dir() or not os.access(
+                resolved_dir, os.W_OK | os.X_OK
+            ):
+                raise PermissionError(f"目录不可写：{resolved_dir}")
+        except OSError as exc:
+            err_msg = f"遥测录制目录不可用（{record_dir}）：{exc}"
+            self._recording_enabled = True
+            self._recording_error = err_msg
+            self._add_event("danger", "recording_start_failed", err_msg)
+            return _receipt_error("RecordingStartFailed", err_msg)
+
+        probe_spec = build_recorder_spec(
+            self.cfg, resolved_dir / "probe.jsonl", (self.cfg.teleop_telemetry_tcp,)
+        )
+        if probe_spec is None or (
+            probe_spec.kind == KIND_RECORDER
+            and probe_spec.probe_script
+            and not Path(probe_spec.probe_script).is_file()
+        ):
+            missing = (
+                probe_spec.probe_script
+                if probe_spec is not None and probe_spec.probe_script
+                else "joint_telemetry_tool.py"
+            )
+            err_msg = f"找不到关节遥测录制脚本：{missing}"
+            self._recording_enabled = True
+            self._recording_error = err_msg
+            self._add_event("danger", "recording_start_failed", err_msg)
+            return _receipt_error("RecordingStartFailed", err_msg)
+
+        return None
+
+    def _next_recording_path(self, target_dir: Path) -> Path:
+        resolved_dir = target_dir.expanduser().resolve()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        candidate = resolved_dir / f"joints_{stamp}.jsonl"
+        suffix = 2
+        while candidate.exists() or candidate == self._recording_path:
+            candidate = resolved_dir / f"joints_{stamp}_{suffix}.jsonl"
+            suffix += 1
+        return candidate
+
+    async def _start_recording(
+        self, target_dir: Path, endpoints: tuple[str, ...]
+    ) -> tuple[bool, str | None]:
+        if not endpoints:
+            return False, "没有可用的上游遥测 TCP 端点"
+        out_path = self._next_recording_path(target_dir)
+        rec_spec = build_recorder_spec(self.cfg, out_path, endpoints)
+        if rec_spec is None:
+            return False, "无法构造遥测录制进程命令"
+
+        self.supervisor.respec({RECORDER_PROCESS: rec_spec})
+        reply = await self.supervisor.start(RECORDER_PROCESS)
+        if not reply.get("ok"):
+            return False, str(reply.get("error") or "启动录制进程失败")
+
+        log_path = self.cfg.process_log_dir / f"{RECORDER_PROCESS}.log"
+        deadline = time.monotonic() + 3.0
+        file_ready = False
+        while time.monotonic() < deadline:
+            self.supervisor.refresh()
+            if not self.supervisor.running(RECORDER_PROCESS):
+                break
+            if out_path.is_file():
+                file_ready = True
+                break
+            await asyncio.sleep(0.05)
+
+        if file_ready:
+            await asyncio.sleep(0.1)
+            self.supervisor.refresh()
+
+        if not file_ready or not self.supervisor.running(RECORDER_PROCESS):
+            if self.supervisor.running(RECORDER_PROCESS):
+                await self.supervisor.stop(RECORDER_PROCESS, timeout_s=2.0)
+            if out_path.is_file():
+                try:
+                    if out_path.stat().st_size == 0:
+                        out_path.unlink()
+                except OSError:
+                    pass
+            tail = _tail_log(log_path)
+            reason = (
+                self._recording_error
+                or (f"录制进程退出：{tail}" if tail else "录制进程未保持运行或未创建输出文件")
+            )
+            return False, reason
+
+        self._recording_enabled = True
+        self._recording_path = out_path
+        self._recording_endpoints = endpoints
+        self._recording_error = None
+        self._recording_upstreams = {
+            name
+            for name in ("teleop", "follow_server")
+            if self.supervisor.running(name)
+        }
+        self._add_event(
+            "info",
+            "recording_started",
+            f"关节遥测录制已启动：{out_path}",
+            {
+                "path": str(out_path),
+                "endpoints": list(endpoints),
+                "pid": reply.get("pid"),
+            },
+        )
+        return True, None
+
+    async def _stop_recording(self, *, reason: str) -> dict[str, Any] | None:
+        self.supervisor.refresh()
+        if not self.supervisor.configured(RECORDER_PROCESS):
+            return None
+        if not self.supervisor.running(RECORDER_PROCESS):
+            self._recording_upstreams.clear()
+            return None
+        path = self._recording_path
+        reply = await self.supervisor.stop(RECORDER_PROCESS, timeout_s=5.0)
+        self._recording_upstreams.clear()
+        ok = bool(reply.get("ok"))
+        if ok:
+            self._add_event(
+                "info",
+                "recording_stopped",
+                f"关节遥测录制已保存：{path}（{reason}）",
+                {
+                    "path": str(path) if path is not None else None,
+                    "reason": reason,
+                    "forced": bool(reply.get("forced")),
+                },
+            )
+        else:
+            err = str(reply.get("error") or "停止录制失败")
+            self._recording_error = err
+            self._add_event(
+                "danger",
+                "recording_crashed",
+                f"关节遥测录制停止失败：{err}",
+                {"path": str(path) if path is not None else None, "reason": reason},
+            )
+        return reply
+
+    def _recording_state(self) -> dict[str, Any]:
+        active = self.supervisor.running(RECORDER_PROCESS)
+        sup_status = self.supervisor.statuses().get(RECORDER_PROCESS)
+        if active:
+            status = "running"
+        elif self._recording_error:
+            status = sup_status if sup_status == "crashed" else "failed"
+        elif self._recording_path is not None:
+            status = "stopped"
+        elif self._recording_enabled:
+            status = "idle"
+        else:
+            status = "disabled"
+        return {
+            "enabled": bool(self._recording_enabled or active),
+            "active": active,
+            "status": status,
+            "path": (
+                str(self._recording_path)
+                if self._recording_path is not None
+                else None
+            ),
+            "endpoints": list(self._recording_endpoints),
+            "error": self._recording_error,
+        }
 
     # ── 状态快照（DESIGN 4.1） ──────────────────────────────────────────────
     def snapshot(self) -> dict[str, Any]:
@@ -1048,6 +1589,7 @@ class Bridge:
             },
             "processes": processes,
             "processes_detail": self.supervisor.details(),
+            "recording": self._recording_state(),
             "owner": owner,
             "fallback": {
                 "active": self.governor.fallback_active,
@@ -1084,7 +1626,12 @@ class Bridge:
             "fallback": self.governor.fallback_active,
             "teleop_connected": self.forwarder.subscribed,
             "arm_source": self.cfg.arm_source,
-            "processes": self.supervisor.statuses(),
+            "processes": {
+                k: v
+                for k, v in self.supervisor.statuses().items()
+                if k != RECORDER_PROCESS
+            },
+            "recording": self._recording_state(),
             "zenoh": self._zenoh_state(),
         }
 
@@ -1138,9 +1685,72 @@ class Bridge:
                  cfg.frame_warn_ms, cfg.frame_fallback_ms,
                  "开" if cfg.fallback_enabled else "关")
         log.info("  真机状态来源  %s", cfg.arm_source)
+        if cfg.record_telemetry:
+            log.info(
+                "  会话遥测录制  开（输出目录 %s）",
+                (cfg.record_dir or cfg.process_log_dir),
+            )
         for name, spec in cfg.processes.items():
             log.info("  受管进程      %s → %s", name, spec.label())
         log.warning("本服务不做逆解、不驱动机械臂；兜底只会下发 hold/stop，绝不 movej/home")
+
+
+def _norm_loopback(host: str) -> str:
+    cleaned = (host or "").strip().lower()
+    if cleaned in ("", "localhost", "0.0.0.0", "::", "[::]", "*"):
+        return "127.0.0.1"
+    return cleaned
+
+
+def _port_bindable(host: str, port: int) -> bool:
+    check_host = _norm_loopback(host)
+    try:
+        with socket.create_connection((check_host, port), timeout=0.15):
+            return False
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_telemetry_endpoint(
+    endpoint: str,
+    *,
+    explicit: bool,
+    avoid: set[tuple[str, int]],
+) -> str:
+    host, port = parse_endpoint(endpoint, 0)
+    if port <= 0 or port > 65535:
+        raise ValueError(f"遥测端口非法: {endpoint!r}")
+    bind_host = "127.0.0.1" if host in ("", "localhost") else host
+    norm_key = (_norm_loopback(bind_host), port)
+    if norm_key not in avoid and _port_bindable(bind_host, port):
+        avoid.add(norm_key)
+        return format_endpoint(host or "127.0.0.1", port)
+    if explicit:
+        raise RuntimeError(f"遥测 TCP 端口不可绑定或已被占用：{endpoint}")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_host, 0))
+        free_port = int(sock.getsockname()[1])
+    avoid.add((_norm_loopback(bind_host), free_port))
+    return format_endpoint(host or "127.0.0.1", free_port)
+
+
+def _tail_log(path: Path, *, max_lines: int = 4) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return " | ".join(lines[-max_lines:])
 
 
 def _receipt(

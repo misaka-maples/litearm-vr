@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # litearm-vr-bridge 一键启动。
 #
-#   ./scripts/up.sh              # 预检 → 起桥 → 拉链路（见下面的"真机分档"）
-#   ./scripts/up.sh --link       # 显式接上真机链路（拉起 follow_server + teleop）
-#   ./scripts/up.sh --no-link    # 只起桥，不碰上游
-#   ./scripts/up.sh --status     # 看一眼链路现状
-#   ./scripts/up.sh --stop       # 停桥（走它自己的"先 latch 再收子进程"流程）
+#   ./scripts/up.sh                  # 预检 → 起桥 → 拉链路（见下面的"真机分档"）
+#   ./scripts/up.sh --link           # 显式接上真机链路（拉起 follow_server + teleop）
+#   ./scripts/up.sh --link --record  # 拉起链路并自动录制会话五路关节遥测 JSONL
+#   ./scripts/up.sh --no-link        # 只起桥，不碰上游
+#   ./scripts/up.sh --status         # 看一眼链路现状
+#   ./scripts/up.sh --stop           # 停桥（走它自己的"先 latch 再收子进程"流程）
 #
 # 真机分档（重要）：生成的 teleop 命令里带 `--real` 时，本脚本**不会**自动拉起上游 ——
 # 那一步要人明确敲 `--link`（非交互环境还要 `--yes`）。仿真（不带 --real）才一键到底。
 # 理由见 README：一条命令把"监控垫片"和"真机控制栈上电"耦合成一个动作，不合适。
 set -euo pipefail
 
+CALLER_PWD="$(pwd)"
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
@@ -25,6 +27,8 @@ DO_CHECK=1
 USE_SERVICE=auto
 LINK=auto          # auto | yes | no
 ASSUME_YES=0
+RECORD=0
+RECORD_DIR=""
 ACTION=up          # up | stop | status | check
 PY=""
 
@@ -32,7 +36,7 @@ die() { echo "错误：$*" >&2; exit 1; }
 note() { echo "[$1] ${*:2}"; }
 
 usage() {
-  sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 选项：
@@ -41,13 +45,27 @@ usage() {
   --link         接上真机链路：发 teleop.start，按配置拉起 follow_server + teleop
   --no-link      只起桥，不发 teleop.start
   --yes, -y      真机确认不问（非交互环境必须给）
+  --record       自动录制本次会话的五路关节遥测到时间戳 JSONL（默认落 logs/）
+  --record-dir DIR
+                 指定遥测 JSONL 输出目录（隐含开启 --record）
   --no-service   不用 systemd，就在本机后台起一个（日志与 pid 落在 logs/）
   --no-venv      不用 .venv，用系统 python3
   --no-check     跳过 --doctor 预检
   --check-only   只跑 --doctor 预检后退出（不起桥）
-  --stop         停桥
+  --stop         停桥（若在录制，同时刷盘并收掉录制进程）
   --status       打印一帧链路快照
 EOF
+}
+
+resolve_record_dir() {
+  local raw="$1"
+  [ -n "$raw" ] || die "--record-dir 需要目录路径"
+  case "$raw" in
+    "~")   printf '%s\n' "$HOME" ;;
+    "~/"*) printf '%s\n' "$HOME/${raw#~/}" ;;
+    /*)    printf '%s\n' "$raw" ;;
+    *)     printf '%s\n' "$CALLER_PWD/$raw" ;;
+  esac
 }
 
 while [ $# -gt 0 ]; do
@@ -56,6 +74,9 @@ while [ $# -gt 0 ]; do
     --link)       LINK=yes; shift ;;
     --no-link)    LINK=no; shift ;;
     --yes|-y)     ASSUME_YES=1; shift ;;
+    --record)     RECORD=1; shift ;;
+    --record-dir) [ $# -ge 2 ] || die "--record-dir 需要目录路径"; RECORD=1; RECORD_DIR="$(resolve_record_dir "$2")"; shift 2 ;;
+    --record-dir=*) RECORD=1; RECORD_DIR="$(resolve_record_dir "${1#*=}")"; shift ;;
     --no-service) USE_SERVICE=no; shift ;;
     --no-venv)    USE_VENV=0; shift ;;
     --no-check)   DO_CHECK=0; shift ;;
@@ -136,6 +157,14 @@ pick_python() {
 }
 
 load_env
+if [ "$RECORD" = 1 ]; then
+  export BRIDGE_RECORD=1
+  if [ -n "$RECORD_DIR" ]; then
+    export BRIDGE_RECORD_DIR="$RECORD_DIR"
+  elif [ -z "${BRIDGE_RECORD_DIR:-}${TELEMETRY_RECORD_DIR:-}" ]; then
+    export BRIDGE_RECORD_DIR="${PROCESS_LOG_DIR:-$LOG_DIR}"
+  fi
+fi
 pick_python
 # venv 里装了包就不用 PYTHONPATH；不然按 DEPLOY.md 的老办法指到 src/
 if ! "$PY" -c 'import litearm_vr_bridge' >/dev/null 2>&1; then
@@ -154,6 +183,20 @@ try:
         sys.exit(0 if r.status == 200 else 1)
 except Exception:
     sys.exit(1)
+EOF
+}
+
+active_recording_path() {
+  "$PY" - "${BRIDGE_PORT:-8765}" <<'EOF' 2>/dev/null || true
+import json, sys, urllib.request
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/healthz", timeout=1.0) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    rec = data.get("recording") or {}
+    if rec.get("active") and rec.get("path"):
+        print(rec["path"])
+except Exception:
+    pass
 EOF
 }
 
@@ -192,6 +235,7 @@ stop_local() {
 }
 
 if [ "$ACTION" = stop ]; then
+  rec_path="$(active_recording_path)"
   stopped=0
   case "$(service_kind)" in
     user)
@@ -210,7 +254,11 @@ if [ "$ACTION" = stop ]; then
       fi ;;
   esac
   if stop_local; then stopped=1; fi
-  if [ "$stopped" = 0 ]; then note 桥 "没有找到在跑的桥"; fi
+  if [ "$stopped" = 0 ]; then
+    note 桥 "没有找到在跑的桥"
+  elif [ -n "$rec_path" ]; then
+    note 录制 "关节遥测已保存：$rec_path"
+  fi
   exit 0
 fi
 
@@ -328,10 +376,22 @@ confirm_real() {
 real_arm=0
 [ "$(teleop_is_real)" = 1 ] && real_arm=1
 
+record_hint=""
+if [ "$RECORD" = 1 ]; then
+  record_hint=" --record"
+  if [ -n "$RECORD_DIR" ]; then
+    record_hint=" --record --record-dir $(printf '%q' "$RECORD_DIR")"
+  fi
+fi
+
 link_code=0
 case "$LINK" in
   no)
-    note 链路 "只起桥，没有接上游（--no-link）" ;;
+    note 链路 "只起桥，没有接上游（--no-link）"
+    if [ "$RECORD" = 1 ]; then
+      note 录制 "已开启录制配置；拉起链路（./scripts/up.sh --link${record_hint}）时开始写 JSONL"
+    fi
+    ;;
   yes)
     if [ "$real_arm" = 1 ]; then confirm_real || exit 0; fi
     echo
@@ -342,7 +402,7 @@ case "$LINK" in
       echo
       note 链路 "检测到 teleop 接了真机（--real）：不自动拉起上游。"
       echo "        确认工作区无人、急停在手之后，敲："
-      echo "            ./scripts/up.sh --link"
+      echo "            ./scripts/up.sh --link${record_hint}"
     else
       echo
       note 链路 "仿真模式：自动拉起上游"

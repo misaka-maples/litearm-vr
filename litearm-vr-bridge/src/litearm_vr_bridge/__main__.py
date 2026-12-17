@@ -59,6 +59,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "down=teleop.stop+latch 并停掉受管进程、status=打印一帧快照")
     parser.add_argument("--ctl-timeout", type=float, default=None,
                         help="--ctl 等待回执的超时秒数")
+    parser.add_argument("--record", action="store_true",
+                        help="自动录制本次 VR 会话五路关节遥测到 JSONL（BRIDGE_RECORD）")
+    parser.add_argument("--record-dir", default=None,
+                        help="会话遥测 JSONL 输出目录（BRIDGE_RECORD_DIR，默认 logs/）")
     return parser
 
 
@@ -72,6 +76,10 @@ def build_config(args: argparse.Namespace) -> Config:
         raise ValueError(
             f"FRAME_FALLBACK_MS（{fallback_ms:g}）不能小于 FRAME_WARN_MS（{warn_ms:g}）"
         )
+    record_dir = (
+        Path(args.record_dir).expanduser() if args.record_dir else None
+    )
+    record_telemetry = True if (args.record or record_dir is not None) else None
     return cfg.with_overrides(
         bridge_host=args.host,
         bridge_port=args.port,
@@ -86,6 +94,8 @@ def build_config(args: argparse.Namespace) -> Config:
         log_level=args.log_level,
         log_format=args.log_format,
         log_file=Path(args.log_file) if args.log_file else None,
+        record_telemetry=record_telemetry,
+        record_dir=record_dir,
     )
 
 
@@ -131,6 +141,8 @@ def _config_summary(cfg: Config, manifest: Manifest | None = None) -> dict[str, 
         "log_file": str(cfg.log_file) if cfg.log_file else None,
         "stop_processes_on_exit": cfg.stop_processes_on_exit,
         "process_log_dir": str(cfg.process_log_dir),
+        "record_telemetry": cfg.record_telemetry,
+        "record_dir": str(cfg.record_dir or cfg.process_log_dir),
         "processes": {name: spec.label() for name, spec in cfg.processes.items()},
         "overrides_file": str(cfg.overrides_path) if cfg.overrides_path else None,
         "manifest_file": str(cfg.manifest_path) if cfg.manifest_path else None,
