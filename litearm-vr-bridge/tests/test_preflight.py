@@ -515,6 +515,91 @@ class PreflightTest(unittest.TestCase):
         self.assertFalse(has_failures(checks))
         self.assertIn("确认后可以启动", format_report(checks))
 
+    # ── 会话遥测录制预检（--record / BRIDGE_RECORD） ─────────────────────────
+
+    def _enable_recording_repo(self) -> None:
+        (self.root / TELEOP_LAUNCHER).write_text(
+            TELEOP_LAUNCHER_SRC.replace(
+                "p.parse_args()",
+                'p.add_argument("--joint-telemetry", action=argparse.BooleanOptionalAction)\n'
+                'p.add_argument("--joint-tcp")\n'
+                "p.parse_args()",
+            ),
+            encoding="utf-8",
+        )
+        (self.root / FOLLOW_DIR / "arm_follow_server_stm32.py").write_text(
+            FOLLOW_STM32_SRC.replace(
+                "p.parse_args()",
+                'p.add_argument("--telemetry-tcp")\n'
+                'p.add_argument("--arm", choices=["left", "right"])\n'
+                'p.add_argument("--arm-id")\n'
+                "p.parse_args()",
+            ),
+            encoding="utf-8",
+        )
+        (self.root / TELEOP_SCRIPTS / "joint_telemetry_tool.py").write_text(
+            "import argparse\n"
+            "p = argparse.ArgumentParser()\n"
+            'p.add_argument("--no-zenoh", action="store_true")\n'
+            'p.add_argument("--out")\n'
+            'p.add_argument("--tcp", action="append")\n'
+            "p.parse_args()\n",
+            encoding="utf-8",
+        )
+
+    def test_recording_check_absent_by_default(self) -> None:
+        checks = self.run_checks()
+        self.assertFalse([c for c in checks if c.name == "recording"])
+
+    def test_recording_check_ok_when_scripts_and_dir_ready(self) -> None:
+        self._enable_recording_repo()
+        out_dir = self.root / "rec_out"
+        check = find(
+            self.run_checks(BRIDGE_RECORD="1", BRIDGE_RECORD_DIR=str(out_dir)),
+            "recording",
+        )
+        self.assertEqual(check.status, OK)
+        self.assertIn(str(out_dir), check.detail)
+
+    def test_recording_check_fails_when_recorder_script_missing(self) -> None:
+        out_dir = self.root / "rec_out"
+        check = find(
+            self.run_checks(BRIDGE_RECORD="1", BRIDGE_RECORD_DIR=str(out_dir)),
+            "recording",
+        )
+        self.assertEqual(check.status, FAIL)
+        self.assertIn("joint_telemetry_tool.py", check.detail)
+
+    def test_recording_check_fails_on_telemetry_endpoint_collision(self) -> None:
+        self._enable_recording_repo()
+        check = find(
+            self.run_checks(
+                BRIDGE_RECORD="1",
+                BRIDGE_RECORD_DIR=str(self.root / "rec_out"),
+                TELEOP_TELEMETRY_TCP="127.0.0.1:19100",
+                FOLLOW_TELEMETRY_TCP="127.0.0.1:19100",
+            ),
+            "recording",
+        )
+        self.assertEqual(check.status, FAIL)
+        self.assertIn("冲突", check.detail)
+
+    def test_recording_check_fails_when_explicit_telemetry_port_busy(self) -> None:
+        self._enable_recording_repo()
+        self.probes = probes(
+            bind_ok=lambda host, port: port != 19101,
+        )
+        check = find(
+            self.run_checks(
+                BRIDGE_RECORD="1",
+                BRIDGE_RECORD_DIR=str(self.root / "rec_out"),
+                TELEOP_TELEMETRY_TCP="127.0.0.1:19101",
+            ),
+            "recording",
+        )
+        self.assertEqual(check.status, FAIL)
+        self.assertIn("19101", check.detail)
+
 
 if __name__ == "__main__":
     unittest.main()

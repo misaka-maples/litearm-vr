@@ -33,7 +33,7 @@ import socket
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Callable
@@ -42,10 +42,15 @@ from .config import (
     KIND_CUSTOM,
     KIND_FOLLOW_SDK,
     KIND_FOLLOW_STM32,
+    KIND_RECORDER,
     KIND_TELEOP,
     SUBMODULES,
     Config,
     ProcessSpec,
+    build_recorder_spec,
+    parse_endpoint,
+    with_follow_telemetry,
+    with_teleop_telemetry,
 )
 
 __all__ = [
@@ -310,6 +315,8 @@ def run_checks(
     checks.append(_check_display(cfg, environ))
     checks.append(_check_lan_addr(cfg, world))
     checks.append(_check_real_arm(cfg))
+    if cfg.record_telemetry:
+        checks.extend(_check_recording(cfg, world))
     return checks
 
 
@@ -919,5 +926,147 @@ def _declared_flags(source: str) -> dict[str, list[str]]:
         match = _CHOICES_RE.search(rest)
         declared[flag] = _QUOTED_RE.findall(match.group(1)) if match else []
     return declared
+
+
+def _writable_target_dir(target: Path) -> bool:
+    current = target.expanduser().resolve(strict=False)
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+    return current.is_dir() and os.access(current, os.W_OK | os.X_OK)
+
+
+def _check_recording(cfg: Config, world: Probes) -> list[Check]:
+    """`--record` 开启时的预检：录制脚本、输出目录权限、遥测参数契约与显式端口。"""
+    out_dir = cfg.record_dir or cfg.process_log_dir
+    if not _writable_target_dir(out_dir):
+        return [
+            Check(
+                "recording",
+                FAIL,
+                f"录制输出目录不可写：{out_dir}",
+                "改用 --record-dir 指向可写目录，或检查目录权限",
+            )
+        ]
+
+    try:
+        t_host, t_port = parse_endpoint(cfg.teleop_telemetry_tcp, 0)
+        f_host, f_port = parse_endpoint(cfg.follow_telemetry_tcp, 0)
+        if t_port <= 0 or f_port <= 0:
+            raise ValueError("遥测端口必须大于 0")
+    except ValueError as exc:
+        return [
+            Check(
+                "recording",
+                FAIL,
+                f"遥测 TCP 地址不合法：{exc}",
+                "检查 TELEOP_TELEMETRY_TCP / FOLLOW_TELEMETRY_TCP（格式 host:port）",
+            )
+        ]
+
+    if (
+        "teleop" in cfg.processes
+        and "follow_server" in cfg.processes
+        and (t_host, t_port) == (f_host, f_port)
+    ):
+        return [
+            Check(
+                "recording",
+                FAIL,
+                f"teleop 与 follow_server 遥测端点冲突：{t_host}:{t_port}",
+                "为 TELEOP_TELEMETRY_TCP 与 FOLLOW_TELEMETRY_TCP 指定不同端口",
+            )
+        ]
+
+    bridge_running = _looks_like_bridge(
+        world.health(_client_host(cfg.bridge_host), cfg.bridge_port)
+    )
+    if not bridge_running:
+        for label, explicit, host, port in (
+            ("TELEOP_TELEMETRY_TCP", cfg.teleop_telemetry_tcp_explicit, t_host, t_port),
+            ("FOLLOW_TELEMETRY_TCP", cfg.follow_telemetry_tcp_explicit, f_host, f_port),
+        ):
+            if explicit and not world.bind_ok(host, port):
+                return [
+                    Check(
+                        "recording",
+                        FAIL,
+                        f"显式指定的遥测端口 {host}:{port}（{label}）已被占用",
+                        f"查占用：ss -tlnp | grep {port}；或换一个端口",
+                    )
+                ]
+
+    spec = build_recorder_spec(
+        cfg, out_dir / "probe.jsonl", (cfg.teleop_telemetry_tcp,)
+    )
+    if spec is None:
+        return [
+            Check(
+                "recording",
+                FAIL,
+                "推导不出关节遥测录制脚本路径",
+                "初始化 submodules/litearm-vr-teleop，或设 TELEOP_REPO / TELEMETRY_RECORDER_CMD",
+            )
+        ]
+
+    files_check = _check_process_files("telemetry_recorder", spec, world)
+    if files_check.status == FAIL:
+        return [Check("recording", FAIL, files_check.detail, files_check.hint)]
+
+    warnings: list[str] = []
+    if spec.kind == KIND_RECORDER:
+        rec_flags = _check_flag_contract(
+            "telemetry_recorder", spec, script=spec.probe_script
+        )
+        if rec_flags.status == WARN:
+            warnings.append(rec_flags.detail)
+
+    teleop_spec = cfg.processes.get("teleop")
+    if teleop_spec is not None and teleop_spec.kind == KIND_TELEOP:
+        t_argv, _, _ = with_teleop_telemetry(teleop_spec, cfg.teleop_telemetry_tcp)
+        t_flags = _check_flag_contract(
+            "teleop_telemetry",
+            replace(teleop_spec, argv=t_argv),
+            script=_launcher_py_of(teleop_spec),
+        )
+        if t_flags.status == WARN:
+            warnings.append(t_flags.detail)
+
+    follow_spec = cfg.processes.get("follow_server")
+    if follow_spec is not None and follow_spec.kind in (
+        KIND_FOLLOW_STM32,
+        KIND_FOLLOW_SDK,
+    ):
+        f_argv, _, _ = with_follow_telemetry(
+            follow_spec,
+            cfg.follow_telemetry_tcp,
+            arm_side=cfg.arm_side,
+            arm_id=cfg.zenoh_arm_id,
+        )
+        f_flags = _check_flag_contract(
+            "follow_telemetry", replace(follow_spec, argv=f_argv)
+        )
+        if f_flags.status == WARN:
+            warnings.append(f_flags.detail)
+
+    if warnings:
+        return [
+            Check(
+                "recording",
+                WARN,
+                "；".join(warnings),
+                "上游脚本可能较旧或被改动，核对遥测录制相关命令行参数",
+            )
+        ]
+
+    return [
+        Check(
+            "recording",
+            OK,
+            f"五路关节遥测自动录制已启用（输出目录 {out_dir}）",
+        )
+    ]
 
 

@@ -277,7 +277,7 @@ python -m litearm_teleop.teleop_sim --dual --upright --viewer gui --ik pin
 # 1) 最小实时订阅示例（也支持 --no-zenoh --tcp 127.0.0.1:9101 --tcp 127.0.0.1:9102）
 python teleop/scripts/joint_subscribe_example.py
 
-# 2) 实时录制到 JSONL
+# 2) 实时录制到 JSONL（通过桥一键启动会话时可直接用 ./scripts/up.sh --no-service --link --yes --record 自动全链路录制）
 python teleop/scripts/joint_telemetry_tool.py record --out /tmp/joints.jsonl
 
 # 3) 离线统计与按时序回放

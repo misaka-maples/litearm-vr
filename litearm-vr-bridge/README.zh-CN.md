@@ -45,11 +45,14 @@ sudo ./scripts/install.sh     # 一次性：建 venv、装 systemd、生成 /etc
 
 ./scripts/up.sh               # 之后日常就这一条
 ./scripts/up.sh --link        # 接真机链路（见下面的"真机分档"）
+./scripts/up.sh --link --record  # 接链路并自动录制本次会话的五路关节遥测（默认落 logs/joints_*.jsonl）
 ./scripts/up.sh --status      # 看一眼链路现状
-./scripts/up.sh --stop        # 停（它会先 latch 就地持位，再收掉子进程）
+./scripts/up.sh --stop        # 停（它会先 latch 就地持位，刷盘收掉录制进程与子进程）
 ```
 
 `up.sh` 依次做：加载 env → 预检（`--doctor`）→ 起桥 → 按规则拉链路 → 打印头显该填的地址。
+
+加 `--record`（或 `--record-dir DIR` 指定输出目录）时，桥会在本次会话启动时自动为托管的 `teleop` 与 `follow_server` 开启本地 TCP 遥测端口（无需手改 `teleop.yaml`、`follow.yaml` 或 env 文件），并在后台托管 `joint_telemetry_tool.py record`，把 `ik`、`sim_current`、`sim_command`、`follow_command`、`real_measured` 五路流一并写入带时间戳的 `joints_YYYYMMDD_HHMMSS.jsonl`。无论是 `./scripts/up.sh --stop`、`Ctrl-C` 还是 `teleop.stop` / `estop`，录制文件都会优雅刷盘关闭，可直接交给 `joint_telemetry_tool.py summary`、`plot` 与 `replay` 分析。
 
 **双臂真机**时桥管不了两个 follow 端点（它只持有 `FOLLOW_SERVER_ENDPOINT` 一个），
 `scripts/start.sh` 把"起两个 follow server + `up.sh --link`"合成一条：

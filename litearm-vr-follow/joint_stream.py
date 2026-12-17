@@ -889,7 +889,7 @@ class JointStreamSubscriber:
                         if line.strip():
                             self._ingest_json(line.decode("utf-8", "replace"))
             except OSError:
-                self._stop_evt.wait(0.5)
+                self._stop_evt.wait(0.15)
             finally:
                 if sock is not None:
                     try:

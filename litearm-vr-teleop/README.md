@@ -321,7 +321,7 @@ Teleop and Follow asynchronously publish per-arm joint streams at their native r
 # 1) Minimal live subscriber example (also supports --no-zenoh --tcp 127.0.0.1:9101 --tcp 127.0.0.1:9102)
 python teleop/scripts/joint_subscribe_example.py
 
-# 2) Record live streams to JSONL
+# 2) Record live streams to JSONL (or pass --record to litearm-vr-bridge/scripts/up.sh to auto-record the whole session)
 python teleop/scripts/joint_telemetry_tool.py record --out /tmp/joints.jsonl
 
 # 3) Offline summary and timed replay

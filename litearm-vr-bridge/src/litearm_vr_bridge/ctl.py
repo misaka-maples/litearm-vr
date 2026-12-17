@@ -83,15 +83,31 @@ async def run_ctl(action: str, cfg: Config, *, timeout_s: float | None = None) -
 
 
 async def ctl_up(cfg: Config, timeout_s: float) -> Result:
-    """`teleop.start`：打开转发 + 按配置拉起上游进程。"""
+    """`teleop.start`：打开转发 + 按配置拉起上游进程（及可选遥测录制）。"""
     try:
         async with _session(cfg) as ws:
             events = _Events(await _snapshot(ws, 3.0))
-            await ws.send(json.dumps({"action": "teleop.start"}, ensure_ascii=False))
+            payload: dict[str, Any] = {"action": "teleop.start"}
+            if cfg.record_telemetry:
+                payload["record"] = True
+                target_dir = cfg.record_dir or cfg.process_log_dir
+                payload["record_dir"] = str(target_dir.resolve())
+            reply = await ws.send(json.dumps(payload, ensure_ascii=False))
+            if isinstance(reply, dict) and not reply.get("ok", True):
+                snap = await _snapshot(ws, 1.0)
+                if snap is not None:
+                    events.absorb(snap)
+                return _up_error_result(cfg, snap, events, reply)
 
             def done(snap: dict) -> bool:
                 codes = events.codes()
-                if codes & {"process_start_failed", "process_crashed"}:
+                if codes & {
+                    "process_start_failed",
+                    "process_crashed",
+                    "teleop_start_failed",
+                    "recording_start_failed",
+                    "recording_crashed",
+                }:
                     return True
                 if "teleop_started" not in codes:
                     return False
@@ -99,6 +115,10 @@ async def ctl_up(cfg: Config, timeout_s: float) -> Result:
                 # 而 start 是随后才下发的（bridge.handle_action 里的顺序）。
                 if not codes & _START_RESULTS:
                     return False
+                if cfg.record_telemetry:
+                    rec = snap.get("recording") or {}
+                    if "recording_started" not in codes or not rec.get("active"):
+                        return False
                 if not cfg.processes:
                     return True
                 statuses = snap.get("processes") or {}
@@ -111,7 +131,7 @@ async def ctl_up(cfg: Config, timeout_s: float) -> Result:
 
 
 async def ctl_down(cfg: Config, timeout_s: float) -> Result:
-    """`teleop.stop`（latch）→ `process.stop` 逐个收掉受管进程。"""
+    """`teleop.stop`（latch + 停录制）→ `process.stop` 逐个收掉受管进程。"""
     budget = max(timeout_s, 1.0)
     try:
         async with _session(cfg) as ws:
@@ -171,6 +191,7 @@ def status_lines(snap: dict[str, Any]) -> list[str]:
     link = snap.get("link") or {}
     fallback = snap.get("fallback") or {}
     processes = snap.get("processes") or {}
+    recording = snap.get("recording") or {}
 
     forward = "开" if link.get("forward_enabled") else "关"
     if link.get("recenter_required"):
@@ -181,7 +202,7 @@ def status_lines(snap: dict[str, Any]) -> list[str]:
         rearm = ""
     procs = "  ".join(f"{name}={state}" for name, state in processes.items()) or "—"
 
-    return [
+    lines = [
         f"链路   : state={link.get('state')}  owner={snap.get('owner')}  转发={forward}{rearm}",
         f"头显   : {'在线' if head.get('online') else '离线'}  "
         f"fps={_num(head.get('fps'))}  延迟={_num(head.get('latency_ms'), 'ms')}  "
@@ -193,6 +214,29 @@ def status_lines(snap: dict[str, Any]) -> list[str]:
         f"进程   : {procs}",
         f"兜底   : {'生效中（' + str(fallback.get('reason')) + '）' if fallback.get('active') else '未生效'}",
     ]
+    if recording.get("enabled") or recording.get("path") or recording.get("error"):
+        rec_err = f"  错误={recording.get('error')}" if recording.get("error") else ""
+        lines.append(
+            f"录制   : state={recording.get('status') or 'unknown'}  "
+            f"文件={recording.get('path') or '—'}{rec_err}"
+        )
+    return lines
+
+
+def _up_error_result(
+    cfg: Config,
+    snap: dict | None,
+    events: _Events,
+    reply: dict[str, Any],
+) -> Result:
+    lines = [_format_event(ev) for ev in events.all() if ev.get("code") in _UP_CODES]
+    err = reply.get("error")
+    err_msg = err.get("message") if isinstance(err, dict) else None
+    if err_msg and not any(err_msg in ln for ln in lines):
+        lines.append(f"[danger] {err_msg}")
+    if snap is not None:
+        lines += status_lines(snap)
+    return Result(1, lines or ["[danger] teleop.start 被拒绝"])
 
 
 def _up_result(cfg: Config, snap: dict | None, events: _Events) -> Result:
@@ -205,7 +249,21 @@ def _up_result(cfg: Config, snap: dict | None, events: _Events) -> Result:
 
     statuses = snap.get("processes") or {}
     missing = [name for name in cfg.processes if statuses.get(name) != "running"]
-    failed = bool(codes & {"process_start_failed", "process_crashed"})
+    failed = bool(
+        codes & {
+            "process_start_failed",
+            "process_crashed",
+            "teleop_start_failed",
+            "recording_start_failed",
+            "recording_crashed",
+        }
+    )
+
+    if cfg.record_telemetry:
+        rec = snap.get("recording") or {}
+        if not rec.get("active") and not failed:
+            lines.append("[警告] 关节遥测录制进程未处于运行态")
+            failed = True
 
     if not cfg.processes:
         lines.append("[提示] 本机没配受管进程：桥只负责转发，teleop / follow_server 请自己启动")
@@ -222,6 +280,7 @@ def _up_result(cfg: Config, snap: dict | None, events: _Events) -> Result:
 
 def _down_result(cfg: Config, snap: dict | None, events: _Events) -> Result:
     orders = ("teleop_stopped", "latch_done", "latch_failed",
+              "recording_stopped", "recording_crashed",
               "process_stopped", "process_stop_failed", "process_crashed")
     lines = [_format_event(ev) for ev in events.all() if ev.get("code") in orders]
 
@@ -230,15 +289,16 @@ def _down_result(cfg: Config, snap: dict | None, events: _Events) -> Result:
     if still:
         lines.append(f"[警告] 还没停下来：{', '.join(still)}")
     if snap is not None:
-        lines.append(f"进程   : " + ("  ".join(f"{k}={v}" for k, v in statuses.items()) or "—"))
+        lines.append("进程   : " + ("  ".join(f"{k}={v}" for k, v in statuses.items()) or "—"))
 
     failed = bool(events.codes() & {"latch_failed", "process_stop_failed"})
     return Result(1 if (failed or still) else 0, lines)
 
 
 _UP_CODES = {
-    "teleop_started", "teleop_start_needs_regrip", "teleop_real_warning",
+    "teleop_started", "teleop_start_failed", "teleop_start_needs_regrip", "teleop_real_warning",
     "start_done", "start_failed",
+    "recording_started", "recording_start_failed", "recording_stopped", "recording_crashed",
     "process_started", "process_start_failed", "process_stopped",
     "process_stop_failed", "process_crashed",
 }

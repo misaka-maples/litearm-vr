@@ -155,9 +155,13 @@ class ProcessSupervisor:
 
     # ── 启停 ────────────────────────────────────────────────────────────────
     async def start(
-        self, name: str, *, argv: tuple[str, ...] | None = None
+        self,
+        name: str,
+        *,
+        argv: tuple[str, ...] | None = None,
+        env_overrides: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """启动一个受管进程。`argv` 只覆盖**这一次**启动的命令行（配置不变）。"""
+        """启动一个受管进程。`argv` / `env_overrides` 只覆盖**这一次**启动（配置不变）。"""
         spec = self._specs.get(name)
         if spec is None:
             return {
@@ -180,8 +184,11 @@ class ProcessSupervisor:
                 rt.last_error = f"日志文件打不开: {exc}"
                 return {"ok": False, "error": rt.last_error}
 
+            merged_spec_env = dict(spec.env)
+            if env_overrides:
+                merged_spec_env.update(env_overrides)
             env = dict(os.environ)
-            env.update(spec.env)
+            env.update(merged_spec_env)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *command,
@@ -209,7 +216,7 @@ class ProcessSupervisor:
             rt.stopped_by_us = False
             rt.starts += 1
             log.info("已启动 %s (pid=%s)：%s", name, proc.pid,
-                     replace(spec, argv=command).label())
+                     replace(spec, argv=command, env=merged_spec_env).label())
             return {"ok": True, "pid": proc.pid, "log": str(log_path)}
 
     async def stop(self, name: str, *, timeout_s: float | None = None) -> dict[str, Any]:
