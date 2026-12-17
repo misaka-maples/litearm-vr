@@ -380,7 +380,7 @@ Precedence: **`overrides.json` > `config.toml` > factory defaults**.
 | Key | Type / values | Default | Apply | Editable in UI | Description |
 | --- | --- | --- | --- | --- | --- |
 | `mode` | enum: `stm32` / `sdk` | `stm32` | respec | Yes | `stm32` = serial; `sdk` = CAN |
-| `ctrl_mode` | text: `jf` / `js` / `j` / `mit` | `jf` | respec | Yes | Corresponds to upstream `--mode`; `jf` requires board firmware ≥ 1.9.0 |
+| `ctrl_mode` | text: `jf` / `js` / `j` / `mit` | `js` | respec | Yes | Corresponds to upstream `--mode`; `jf` requires board firmware ≥ 1.9.0 |
 | `serial` | text | empty | respec | Yes | Shorthand for the hardware port of a single arm; **must not** be set together with `[arms.*].device` |
 | `dry_run` | bool | `false` | respec | Yes | Solve normally but do not send commands to the arm |
 

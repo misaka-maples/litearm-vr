@@ -15,7 +15,7 @@
 目标位置和姿态使用按时间换算的一阶低通；姿态滤波在SO(3)进行。
 `deadband.t_in/t_out`现在单位是米，`r_in/r_out`是弧度，均不是每帧增量。
 平移和旋转独立滞回，比较完整滤波目标与保持输出；小动作累积超过容差会更新。
-`smooth_alpha`保留60Hz下的权重含义；`rest_confirm_frames`按60Hz换算为与控制频率无关的空间静止确认驻留时间（避免低速或头显掉帧拍频单拍重锁死区）。
+`smooth_alpha`保留60Hz下的权重含义；`rest_confirm_frames`仅为旧配置兼容项。
 
 控制的是配置中的TCP；交给法兰IK前仍计算
 `p_flange = p_tcp - R_target @ tcp_offset`，纯旋转不会故意平移工具尖。

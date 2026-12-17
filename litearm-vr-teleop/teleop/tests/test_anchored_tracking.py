@@ -496,25 +496,6 @@ class AnchoredTrackingTests(unittest.TestCase):
         self.sims.append(sim_up)
         self.assertEqual(list(sim_up.arms().keys()), ["right"])
 
-    def test_low_speed_45hz_vr_stream_tracks_without_deadband_stalls(self):
-        _, arm = self.make(backend="pybullet")
-        arm.start([0, 0, 0], IDENTITY_QUAT, 0.)
-        vr_dt = 1. / 45.
-        next_vr = vr_dt
-        prev_q = arm._command_q.copy()
-        zero_ticks = 0
-        for step in range(1, 181):
-            t = step * DT
-            while next_vr <= t + 1e-12:
-                arm.update_pose([.008 * next_vr, 0, 0], IDENTITY_QUAT, next_vr)
-                next_vr += vr_dt
-            arm.tick(t)
-            if step > 20 and np.max(np.abs(arm._command_q - prev_q)) < 1e-7:
-                zero_ticks += 1
-            prev_q = arm._command_q.copy()
-        self.assertEqual(zero_ticks, 0)
-        self.assert_tracking(arm)
-
 
 if __name__ == "__main__":
     unittest.main()

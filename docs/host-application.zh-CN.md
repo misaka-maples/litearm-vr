@@ -372,7 +372,7 @@ systemctl --user restart litearm-vr-bridge
 | 键 | 类型 / 取值 | 默认 | 生效 | 页面可改 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `mode` | enum：`stm32` / `sdk` | `stm32` | respec | 是 | `stm32` = 串口；`sdk` = CAN |
-| `ctrl_mode` | text：`jf`／`js`／`j`／`mit` | `jf` | respec | 是 | 对应上游 `--mode`；`jf` 需板上固件 ≥ 1.9.0 |
+| `ctrl_mode` | text：`jf`／`js`／`j`／`mit` | `js` | respec | 是 | 对应上游 `--mode`；`jf` 需板上固件 ≥ 1.9.0 |
 | `serial` | text | 空 | respec | 是 | 单臂硬件口的简写；**不能**与 `[arms.*].device` 同时写 |
 | `dry_run` | bool | `false` | respec | 是 | 正常解算，但不下发到机械臂 |
 

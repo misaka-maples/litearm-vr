@@ -269,11 +269,11 @@ class PreflightTest(unittest.TestCase):
         self.assertNotIn("--real-right", check.detail)
 
     def test_flag_contract_choice_mismatch_is_flagged(self) -> None:
-        """stm32 的 --mode 只认 j/mit，而本服务默认传 jf。"""
+        """stm32 的 --mode 只认 jf/j，而本服务默认传 js。"""
         self.write_repo(follow=FOLLOW_STM32_SRC.replace('"jf", "js", ', ""))
         check = find(self.run_checks(), "flags:follow_server")
         self.assertEqual(check.status, WARN)
-        self.assertIn("--mode=jf", check.detail)
+        self.assertIn("--mode=js", check.detail)
 
     def test_flag_contract_skipped_for_custom_command(self) -> None:
         """FOLLOW_SERVER_CMD 换成非 .py 的东西时不该瞎报。"""
