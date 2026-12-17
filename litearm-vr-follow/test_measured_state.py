@@ -149,6 +149,131 @@ class HoldTests(unittest.TestCase):
         server.handle({"cmd": "hold"})
         self.assertIsNone(server._q_target)
 
+    def test_stm32_hold_error_does_not_deadlock_and_keeps_serving_requests(self):
+        class TransportTimeoutError(RuntimeError):
+            """Simulates a LiteArmError subclass such as TransportError / MotionTimeoutError."""
+
+        cls = server_class("arm_follow_server_stm32.py", LiteArmError= RuntimeError)
+        stream_methods = {
+            "js": "move_js_stream",
+            "jf": "joint_follow_stream",
+            "j": "move_j_stream",
+            "mit": "send_mit_all",
+        }
+        for mode, method_name in stream_methods.items():
+            for lock_factory in (threading.RLock, threading.Lock):
+                server = cls.__new__(cls)
+                server._lock = lock_factory()
+                server._arm = Mock()
+                server._arm.measured_state.return_value = {
+                    "ok": True, "cmd": "state", "request_id": 1,
+                    "valid": True, "q": [0.15]*7, "age_s": 0.01,
+                }
+                server._arm.get_state.return_value = {
+                    "seq": 2, "mode": 3, "mode_name": "MOVE_JS",
+                    "flags": [], "n": 7, "enabled": True, "joint_fault": 0,
+                    "joints": [(0.15, 0.0, 0.0, 30.0, 31.0, 0)] * 7,
+                }
+                server._arm.get_q.return_value = [0.15]*7
+                server._arm.home.return_value = True
+                getattr(server._arm, method_name).side_effect = TransportTimeoutError(
+                    f"{mode} ACK timeout"
+                )
+                server._joint_pub = Mock()
+                server._arm_name = "left"
+                server._arm_id = "armA"
+                server._port = "/dev/ttyACM0"
+                server._q_min, server._q_max = [-2.0]*7, [2.0]*7
+                server._q_cmd = [0.1]*7
+                server._dq_cmd = [0.0]*7
+                server._anchor = [0.1]*7
+                server._last_target = [0.2]*7
+                server._following = True
+                server._holding = False
+                server._mode = mode
+                server._sp = 0.5
+                server._kp, server._kd = [50.0]*7, [2.0]*7
+
+                result_box = {}
+
+                def run_hold():
+                    result_box["hold"] = server.handle({"cmd": "hold"})
+
+                t = threading.Thread(target=run_hold, daemon=True)
+                t.start()
+                t.join(timeout=1.0)
+                self.assertFalse(
+                    t.is_alive(),
+                    f"hold error path deadlocked in mode={mode} with {lock_factory.__name__}",
+                )
+                self.assertEqual(
+                    result_box["hold"],
+                    {"ok": False, "cmd": "hold", "error": f"{mode} ACK timeout"},
+                )
+                server._joint_pub.publish.assert_called_once()
+                _, kwargs = server._joint_pub.publish.call_args
+                self.assertFalse(kwargs["valid"])
+                self.assertEqual(kwargs["state"], "send_failed")
+
+                # Subsequent ping / state / stop / home requests on other threads must respond immediately.
+                follow_up = {}
+
+                def run_follow_ups():
+                    follow_up["ping"] = server.handle({"cmd": "ping"})
+                    follow_up["state"] = server.handle({"cmd": "state", "request_id": 2})
+                    follow_up["stop"] = server.handle({"cmd": "stop"})
+                    follow_up["home"] = server.handle({"cmd": "home"})
+
+                t2 = threading.Thread(target=run_follow_ups, daemon=True)
+                t2.start()
+                t2.join(timeout=1.0)
+                self.assertFalse(t2.is_alive(), "subsequent requests blocked on self._lock")
+                self.assertTrue(follow_up["ping"]["ok"])
+                self.assertTrue(follow_up["state"]["valid"])
+                self.assertTrue(follow_up["stop"]["ok"])
+                self.assertTrue(follow_up["home"]["ok"])
+
+    def test_no_self_lock_reentry_in_follow_servers(self):
+        for filename in ("arm_follow_server_stm32.py", "arm_follow_server_sdk.py"):
+            tree = ast.parse((Path(__file__).parent / filename).read_text(encoding="utf-8"))
+            cls_node = next(
+                n for n in tree.body
+                if isinstance(n, ast.ClassDef) and n.name == "ArmFollowServer"
+            )
+            methods = {
+                n.name: n for n in cls_node.body if isinstance(n, ast.FunctionDef)
+            }
+            locks_self = set()
+            for name, mnode in methods.items():
+                for sub in ast.walk(mnode):
+                    if isinstance(sub, ast.With) and any(
+                        ast.unparse(it.context_expr) == "self._lock"
+                        for it in sub.items
+                    ):
+                        locks_self.add(name)
+            reentries = []
+            for name, mnode in methods.items():
+                for sub in ast.walk(mnode):
+                    if not isinstance(sub, ast.With):
+                        continue
+                    if not any(
+                        ast.unparse(it.context_expr) == "self._lock"
+                        for it in sub.items
+                    ):
+                        continue
+                    for inner in ast.walk(sub):
+                        if (
+                            isinstance(inner, ast.Call)
+                            and isinstance(inner.func, ast.Attribute)
+                            and isinstance(inner.func.value, ast.Name)
+                            and inner.func.value.id == "self"
+                            and inner.func.attr in locks_self
+                        ):
+                            reentries.append(
+                                f"{filename}:{inner.lineno} {name} -> self.{inner.func.attr}()"
+                            )
+            self.assertEqual(reentries, [])
+
 
 if __name__ == "__main__":
     unittest.main()

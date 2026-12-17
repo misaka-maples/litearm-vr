@@ -177,10 +177,17 @@ class Stm32Arm:
                 time.sleep(0.05)
             return False
 
-        self._arm.clear_faults()
+        try:
+            self._arm.clear_faults()
+        except LiteArmError as e:
+            print(f"[真机] clear_faults 被拒: {e}", flush=True)
         if _try():
             return True
-        self._arm.reset()
+        try:
+            self._arm.reset()
+        except LiteArmError as e:
+            print(f"[真机] reset 被拒: {e}", flush=True)
+            return False
         return _try()
 
     def home(self, timeout=30.0):
@@ -330,7 +337,7 @@ class ArmFollowServer:
 
         self._following = False
         self._holding = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._q_cmd = None
         self._dq_cmd = [0.0] * 7
         self._last_t = None
@@ -705,6 +712,7 @@ class ArmFollowServer:
 
         if cmd == "hold":
             measured = self._arm.measured_state(msg.get("request_id"))
+            send_err = None
             with self._lock:
                 q = (self._q_cmd if getattr(self, "_holding", False) else
                      measured["q"] if measured["valid"] else self._q_cmd)
@@ -725,9 +733,14 @@ class ArmFollowServer:
                         else:
                             self._arm.send_mit_all(q, self._kp, self._kd)
                     except LiteArmError as exc:
-                        self._emit_follow_cmd(None, valid=False, state="send_failed",
-                                              meta={"error": str(exc)})
-                        return {"ok": False, "cmd": cmd, "error": str(exc)}
+                        send_err = str(exc)
+            if send_err is not None:
+                print(f"[真机] hold ({self._mode}) 帧被拒: {send_err}", flush=True)
+                self._emit_follow_cmd(
+                    None, valid=False, state="send_failed",
+                    meta={"error": send_err, "mode": self._mode},
+                )
+                return {"ok": False, "cmd": cmd, "error": send_err}
             self._emit_follow_cmd(None, valid=False, state="hold")
             return {"ok": True, "cmd": cmd, "measured": measured["valid"]}
 
@@ -841,7 +854,17 @@ class ArmFollowServer:
                     except (ValueError, TypeError):
                         resp = {"ok": False, "error": "bad json"}
                     else:
-                        resp = self.handle(msg)
+                        if not isinstance(msg, dict):
+                            resp = {"ok": False, "error": "bad json"}
+                        else:
+                            try:
+                                resp = self.handle(msg)
+                            except LiteArmError as e:
+                                print(f"[真机] {msg.get('cmd')} 失败: {e}", flush=True)
+                                resp = {"ok": False, "cmd": msg.get("cmd"), "error": str(e)}
+                            except Exception as e:
+                                print(f"[服务] 处理 {msg.get('cmd')!r} 异常: {e!r}", flush=True)
+                                resp = {"ok": False, "cmd": msg.get("cmd"), "error": repr(e)}
                     try:
                         conn.sendall((json.dumps(resp) + "\n").encode())
                     except OSError:
