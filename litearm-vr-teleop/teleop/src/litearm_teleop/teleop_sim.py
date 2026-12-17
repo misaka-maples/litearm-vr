@@ -99,6 +99,27 @@ REST_CONFIRM_FRAMES = 3        # 旧配置兼容项，位姿滞回不再依赖�
 IK_POS_TOL = 3e-3     # m
 IK_ROT_TOL = 0.05     # rad（rotvec 范数）
 
+# ---- J4 近伸直奇异脊内收重播种脱困（仅 --ik pybullet；不改物理限位、不污染其余关节零空间） ----
+# LiteArm V4 肘部存在连杆偏置，6D 定向肩到末端径向最大伸展奇异脊在 J4 ≈ -14.5°；越过该脊
+# 进入 (-14.5°, q_max] 后局部 ∂r/∂J4 变号，以当前构型为迭代起点时原生高斯-牛顿会向 +q_max
+# 反推而锁死。向外伸展、边界驻留、切向滑动或纯转腕时 100% 保持原生 PyBullet IK（无外边界
+# 弹簧抖动、无人工软上限锁轴引起的其余关节翻转）；仅当 J4 > -18°、目标到肩部径向距离真实
+# 收缩且原解仍滞留在奇异脊外侧时，将迭代起点切到屈肘侧并保持其余关节 restPoses=q_cur。
+J4_ESCAPE_ACTIVE_RAD = float(np.deg2rad(-18.0))
+J4_ESCAPE_ACTIVE_SPAN_RAD = float(np.deg2rad(3.5))
+J4_ESCAPE_DONE_RAD = float(np.deg2rad(-16.0))
+J4_ESCAPE_PRIMARY_SEED_RAD = float(np.deg2rad(-30.0))
+J4_ESCAPE_DEEP_LIMIT_RAD = float(np.deg2rad(-8.0))
+J4_ESCAPE_DEEP_SEED_RAD = float(np.deg2rad(-32.0))
+J4_ESCAPE_DEEP_REST_RAD = float(np.deg2rad(-16.5))
+J4_ESCAPE_MIN_FLEX_GAIN_RAD = float(np.deg2rad(3.0))
+J4_ESCAPE_ACCEPT_CEIL_RAD = float(np.deg2rad(-10.0))
+J4_ESCAPE_ALIGN_START = 0.35
+J4_ESCAPE_ALIGN_SPAN = 0.30
+J4_ESCAPE_SPEED_START = 0.02        # m/s，内收速度平滑起点
+J4_ESCAPE_SPEED_SPAN = 0.07         # m/s，内收速度满门控跨度
+
+
 # ---- 遥操语义常数（实测调定，单臂正装基准 = 左臂） ----
 # 手柄→机器人旋转映射：恒等（不做轴对应）。
 # ⚠ 它**不等于**「末端绕世界轴转」。恒等 + `tgt_R = cur_R @ exp(rel_rotvec)`（右乘）
@@ -828,6 +849,9 @@ class Arm:
                   for i in self._joint_ids]
         self._model_lower, self._model_upper = np.asarray(limits, float).T
         self._lower, self._upper = self._model_lower, self._model_upper
+        self._j4_guard_enabled = True
+        self._j4_escape_enabled = True
+        self._reset_j4_state()
         # 末端 link：ee_joint（fixed）的子 link <prefix><ee_link_name>
         self._ee_link = next(
             i for i in range(n_j)
@@ -940,6 +964,14 @@ class Arm:
         if self._wrist_anchor_q is not None:
             self._wrist_anchor_q = np.clip(self._wrist_anchor_q, lower, upper)
 
+    def _reset_j4_state(self):
+        self._j4_guard_latched = False
+        self._j4_stuck_ticks = 0
+        self._j4_escape_active = False
+        self._j4_tick_counter = 0
+        self._j4_trigger_tick = None
+        self._j4_first_use_tick = None
+
     def _get_robot_state_vector(self):
         pos, quat = self._eef_pose()
         return np.concatenate([[0.0, 0.0], pos, quat])
@@ -969,6 +1001,7 @@ class Arm:
         self._wrist_anchor_q = None
         self._progress_t = None
         self._best_error = float("inf")
+        self._reset_j4_state()
         self.update_marker()
         return self._get_robot_state_vector()
 
@@ -1005,61 +1038,67 @@ class Arm:
             self._marker.close()
 
     # ---------- 运动学 ----------
-    def ik(self, pos_d, R_d, q_seed=None, info=None):
+    def ik(self, pos_d, R_d, q_seed=None, info=None, state_seed=False, rest_q=None):
         q_cur = self._get_q()
-        seed = q_cur if q_seed is None else np.asarray(q_seed, float)
+        seed = (q_cur if q_seed is None
+                else np.clip(np.asarray(q_seed, float), self._lower, self._upper))
+        rest_poses = (seed if rest_q is None
+                      else np.clip(np.asarray(rest_q, float), self._lower, self._upper))
+        try:
+            if state_seed and q_seed is not None:
+                self._set_q(seed)
+            # 构造全可动关节（双臂=14）维参数：本臂自由，其余关节 lo=up=当前值 锁死。
+            # pybullet 的 calculateInverseKinematics 只对可动关节返回解（跳过 fixed），
+            # 故参数/输出维度 = len(self._all_rev_ids)。
+            cur_all = self._get_q_all()
+            # 其它关节（另一臂）的上下限都固定为当前值。
+            lo = cur_all.copy()
+            up = cur_all.copy()
+            rest = cur_all.copy()
+            lo[self._ik_index] = self._lower
+            up[self._ik_index] = self._upper
+            rest[self._ik_index] = rest_poses
 
-        # 构造全可动关节（双臂=14）维参数：本臂自由，其余关节 lo=up=当前值 锁死。
-        # pybullet 的 calculateInverseKinematics 只对可动关节返回解（跳过 fixed），
-        # 故参数/输出维度 = len(self._all_rev_ids)。
-        cur_all = self._get_q_all()
-        # 其它关节（另一臂）的上下限都固定为当前值。
-        lo = cur_all.copy()
-        up = cur_all.copy()
-        rest = cur_all.copy()
-        lo[self._ik_index] = self._lower
-        up[self._ik_index] = self._upper
-        rest[self._ik_index] = np.clip(seed, self._lower, self._upper)
+            quat_d = R.from_matrix(R_d).as_quat()
+            # PyBullet's residualThreshold only checks position error, not orientation:
+            # 1e-4 exits after 1 iteration on pure rotations (causing >30mm TCP drift).
+            # 1e-9 forces orientation convergence as well (~1ms per solve).
+            q_all = np.asarray(p.calculateInverseKinematics(
+                self._robot, self._ee_link,
+                targetPosition=list(np.asarray(pos_d, float)),
+                targetOrientation=list(quat_d),
+                lowerLimits=lo.tolist(),
+                upperLimits=up.tolist(),
+                jointRanges=(up - lo).tolist(),
+                restPoses=rest.tolist(),
+                jointDamping=[0.01] * cur_all.size,
+                maxNumIterations=200,
+                residualThreshold=1e-9,
+                physicsClientId=self._cid), float)
+            # 取本臂的 7 维解
+            candidate = q_all[self._ik_index]
+            if not np.all(np.isfinite(candidate)):
+                if info is not None:
+                    info["invalid_candidate"] = True
+                return q_cur, False
+            q_tgt = np.clip(candidate, self._lower, self._upper)
+            outside_limits = bool(np.any(np.abs(q_tgt - candidate) > 1e-8))
 
-        quat_d = R.from_matrix(R_d).as_quat()
-        # PyBullet's residualThreshold only checks position error, not orientation:
-        # 1e-4 exits after 1 iteration on pure rotations (causing >30mm TCP drift).
-        # 1e-9 forces orientation convergence as well (~1ms per solve).
-        q_all = np.asarray(p.calculateInverseKinematics(
-            self._robot, self._ee_link,
-            targetPosition=list(np.asarray(pos_d, float)),
-            targetOrientation=list(quat_d),
-            lowerLimits=lo.tolist(),
-            upperLimits=up.tolist(),
-            jointRanges=(up - lo).tolist(),
-            restPoses=rest.tolist(),
-            jointDamping=[0.01] * cur_all.size,
-            maxNumIterations=200,
-            residualThreshold=1e-9,
-            physicsClientId=self._cid), float)
-        # 取本臂的 7 维解
-        candidate = q_all[self._ik_index]
-        if not np.all(np.isfinite(candidate)):
+            pos, quat = self._fk(q_tgt)
+            err_pos = np.linalg.norm(pos - np.asarray(pos_d, float))
+            err_rot = np.linalg.norm(R.from_matrix(
+                R_d.T @ R.from_quat(quat).as_matrix()
+            ).as_rotvec())
             if info is not None:
-                info["invalid_candidate"] = True
-            return q_cur, False
-        q_tgt = np.clip(candidate, self._lower, self._upper)
-        outside_limits = bool(np.any(np.abs(q_tgt - candidate) > 1e-8))
-
-        pos, quat = self._fk(q_tgt)
-        self._set_q(q_cur)
-        err_pos = np.linalg.norm(pos - np.asarray(pos_d, float))
-        err_rot = np.linalg.norm(R.from_matrix(
-            R_d.T @ R.from_quat(quat).as_matrix()
-        ).as_rotvec())
-        if info is not None:
-            info["err_pos"] = float(err_pos)
-            info["err_rot"] = float(err_rot)
-            info["pos_tol"] = self._cfg.ik_pos_tol
-            info["rot_tol"] = self._cfg.ik_rot_tol
-            info["outside_limits"] = outside_limits
-        return q_tgt, (not outside_limits and err_pos < self._cfg.ik_pos_tol
-                       and err_rot < self._cfg.ik_rot_tol)
+                info["err_pos"] = float(err_pos)
+                info["err_rot"] = float(err_rot)
+                info["pos_tol"] = self._cfg.ik_pos_tol
+                info["rot_tol"] = self._cfg.ik_rot_tol
+                info["outside_limits"] = outside_limits
+            return q_tgt, (not outside_limits and err_pos < self._cfg.ik_pos_tol
+                           and err_rot < self._cfg.ik_rot_tol)
+        finally:
+            self._set_q(q_cur)
 
     def sigma_min(self, q):
         """雅可比最小奇异值（本臂 7 关节）。
@@ -1110,6 +1149,7 @@ class Arm:
         self._wrist_anchor_q = None
         self._translation_reference = self._progress_target[0].copy()
         self._last_translation_t = -np.inf
+        self._reset_j4_state()
         print("[遥操][%s] grip 按下：固定锚点跟踪" % self.name)
 
     def pause(self):
@@ -1120,6 +1160,7 @@ class Arm:
         self._ik_q = None
         self._ik_valid = False
         self._ik_state = "idle"
+        self._reset_j4_state()
         # A pause discards the grip anchor and every cached hand sample. Recenter
         # relies on this: the next grip press must re-anchor on the new frame,
         # never on a pose from before the coordinate jump.
@@ -1138,6 +1179,7 @@ class Arm:
     def start_homing(self, now=None, max_joint_vel=None):
         """平滑回零（S-curve Cosine Profile）。"""
         now = time.monotonic() if now is None else now
+        self._reset_j4_state()
         q_cur = np.clip(self._get_q(), self._lower, self._upper)
         home = np.clip(self._home, self._lower, self._upper)
         delta = home - q_cur
@@ -1386,6 +1428,7 @@ class Arm:
         self._last_ik_info = {}
         self._raw_ik_q = None
         if wrist_tracking:
+            self._reset_j4_state()
             self._step_wrist(q_before, cur_tcp, tgt_tcp, dr, dt)
         elif self._ik_backend == "exact":
             self._step_exact(dp, dr, dt)
@@ -1698,19 +1741,190 @@ class Arm:
         self._last_ik_info = info
         self._set_q(q_cur + np.clip(q_new - q_cur, -limit, limit))
 
+    def _shoulder_position(self):
+        return np.asarray(
+            p.getLinkState(self._robot, self._joint_ids[1],
+                           computeForwardKinematics=True,
+                           physicsClientId=self._cid)[4],
+            float,
+        )
+
+    @staticmethod
+    def _smoothstep(x):
+        u = float(np.clip(x, 0.0, 1.0))
+        return u * u * (3.0 - 2.0 * u)
+
+    def _solve_j4_bent_seed(self, q_all, q_cur, step_p, step_R):
+        """Re-seed native PyBullet IK onto the flexed-elbow side without disturbing roll null-space."""
+        j4 = float(q_cur[3])
+        accept_limit = min(j4 - J4_ESCAPE_MIN_FLEX_GAIN_RAD, J4_ESCAPE_ACCEPT_CEIL_RAD)
+
+        # Stage 1: pure J4 iterate seed with restPoses anchored strictly to q_cur on all 7 joints.
+        seed1 = q_cur.copy()
+        seed1[3] = float(np.clip(J4_ESCAPE_PRIMARY_SEED_RAD, self._lower[3], self._upper[3]))
+        info1 = {}
+        q_b1, _ = self.ik(step_p, step_R, q_seed=seed1, info=info1,
+                          state_seed=True, rest_q=q_cur)
+        if not info1.get("invalid_candidate") and float(q_b1[3]) < accept_limit:
+            return q_b1, info1
+
+        # Stage 2: when deeply wedged near the upper stop (j4 > -8 deg), compensate planar pitch
+        # axes [J2, J5, J7] at the midpoint chord while keeping roll/yaw [J1, J3, J6] at q_cur.
+        if j4 > J4_ESCAPE_DEEP_LIMIT_RAD:
+            j4_seed = float(np.clip(J4_ESCAPE_DEEP_SEED_RAD, self._lower[3], self._upper[3]))
+            dq4 = j4_seed - j4
+            q_mid_all = q_all.copy()
+            q_mid = q_cur.copy()
+            q_mid[3] = 0.5 * (j4 + j4_seed)
+            q_mid_all[self._ik_index] = q_mid
+            J_mid = self._jacobian_at_tcp(q_mid_all)
+            pitch_idx = [1, 4, 6]
+            Jp = J_mid[:, pitch_idx]
+            dqp = np.linalg.solve(
+                Jp.T @ Jp + (0.08 ** 2) * np.eye(len(pitch_idx)),
+                -Jp.T @ (J_mid[:, 3] * dq4),
+            )
+            seed2 = q_cur.copy()
+            seed2[3] = j4_seed
+            seed2[pitch_idx] = q_cur[pitch_idx] + dqp
+            seed2 = np.clip(seed2, self._lower, self._upper)
+            rest2 = q_cur.copy()
+            rest2[3] = float(np.clip(min(j4, J4_ESCAPE_DEEP_REST_RAD),
+                                     self._lower[3], self._upper[3]))
+            info2 = {}
+            q_b2, _ = self.ik(step_p, step_R, q_seed=seed2, info=info2,
+                              state_seed=True, rest_q=rest2)
+            if not info2.get("invalid_candidate") and float(q_b2[3]) < accept_limit:
+                return q_b2, info2
+
+        return None, None
+
+    def _j4_select_step(self, q_all, q_cur, q_orig_raw, step_p, step_R, dt, ik_info):
+        """Non-invasive inward pull-back escape from the J4 near-extension singularity ridge."""
+        self._j4_tick_counter += 1
+        if not bool(getattr(self, "_j4_escape_enabled", True)):
+            return q_orig_raw
+
+        def _leave_orig(reason, latched=False):
+            self._j4_guard_latched = bool(latched)
+            self._j4_escape_active = False
+            self._j4_stuck_ticks = 0
+            ik_info.update(
+                j4_guard_weight=0.0,
+                j4_guard_latched=self._j4_guard_latched,
+                j4_escape_active=False,
+                j4_selected="orig",
+                j4_alt_reason=reason,
+                j4_trigger_tick=self._j4_trigger_tick,
+                j4_first_use_tick=self._j4_first_use_tick,
+            )
+            return q_orig_raw
+
+        j4 = float(q_cur[3])
+        if j4 <= J4_ESCAPE_ACTIVE_RAD:
+            return _leave_orig("below_threshold")
+
+        if float(q_orig_raw[3]) <= J4_ESCAPE_DONE_RAD and float(q_orig_raw[3]) < j4 - 1e-3:
+            return _leave_orig("native_flexing")
+
+        cur_pos, cur_quat = self._eef_pose()
+        cur_R = R.from_quat(cur_quat).as_matrix()
+        cur_tcp = cur_pos + cur_R @ self._tcp_offset
+        step_tcp = step_p + step_R @ self._tcp_offset
+        if (getattr(self, "_target", None) is not None
+                and self._target.started
+                and self._last_step_t is not None):
+            tgt_tcp, _ = self._target.target(self._last_step_t)
+        else:
+            tgt_tcp = step_tcp
+
+        dp_full = tgt_tcp - cur_tcp
+        disp = float(np.linalg.norm(dp_full))
+        if self._resting or disp <= 1.5e-4:
+            return _leave_orig("stationary")
+
+        sh_p = self._shoulder_position()
+        r_vec = cur_tcp - sh_p
+        r_cur = float(np.linalg.norm(r_vec))
+        r_tgt = float(np.linalg.norm(tgt_tcp - sh_p))
+        r_step = float(np.linalg.norm(step_tcp - sh_p))
+        if r_tgt >= r_cur - 5e-4 or r_step >= r_cur - 1e-4:
+            return _leave_orig("not_shrinking_radius")
+
+        u_ext = r_vec / max(r_cur, 1e-9)
+        inward_full = float(-np.dot(dp_full, u_ext))
+        inward_step = float(-np.dot(step_tcp - cur_tcp, u_ext))
+        align_ratio = inward_full / max(disp, 1e-9)
+        g_align = self._smoothstep((align_ratio - J4_ESCAPE_ALIGN_START) / J4_ESCAPE_ALIGN_SPAN)
+        g_speed = self._smoothstep(
+            (inward_step / max(dt, 1e-6) - J4_ESCAPE_SPEED_START) / J4_ESCAPE_SPEED_SPAN
+        )
+        g_j4 = self._smoothstep((j4 - J4_ESCAPE_ACTIVE_RAD) / J4_ESCAPE_ACTIVE_SPAN_RAD)
+        alpha = g_align * g_speed * g_j4
+        if alpha <= 1e-6:
+            return _leave_orig("below_inward_gate")
+
+        q_bent, _ = self._solve_j4_bent_seed(q_all, q_cur, step_p, step_R)
+        if q_bent is None:
+            return _leave_orig("bent_seed_rejected")
+
+        try:
+            pos_o, quat_o = self._fk(q_orig_raw)
+            pos_b, quat_b = self._fk(q_bent)
+        finally:
+            self._set_q(q_cur)
+        tcp_o = pos_o + R.from_quat(quat_o).as_matrix() @ self._tcp_offset
+        tcp_b = pos_b + R.from_quat(quat_b).as_matrix() @ self._tcp_offset
+        if np.linalg.norm(tcp_b - step_tcp) > np.linalg.norm(tcp_o - step_tcp) + 0.008:
+            return _leave_orig("bent_tcp_residual")
+
+        dq_max = self._cfg.max_step_rad
+        dq_o = q_orig_raw - q_cur
+        s_o = min(1.0, dq_max / max(float(np.max(np.abs(dq_o))), 1e-12))
+        q_o_step = q_cur + s_o * dq_o
+
+        dq_b = q_bent - q_cur
+        s_b = min(1.0, dq_max / max(float(np.max(np.abs(dq_b))), 1e-12))
+        q_b_step = q_cur + s_b * dq_b
+
+        chosen = np.clip((1.0 - alpha) * q_o_step + alpha * q_b_step, self._lower, self._upper)
+        esc_active = bool(alpha >= 0.20)
+        self._j4_escape_active = esc_active
+        self._j4_guard_latched = esc_active
+        self._j4_stuck_ticks = (self._j4_stuck_ticks + 1) if esc_active else 0
+        if esc_active and self._j4_trigger_tick is None:
+            self._j4_trigger_tick = self._j4_tick_counter
+        if alpha > 0.05 and self._j4_first_use_tick is None:
+            self._j4_first_use_tick = self._j4_tick_counter
+        ik_info.update(
+            j4_guard_weight=round(alpha, 4),
+            j4_guard_latched=self._j4_guard_latched,
+            j4_escape_active=esc_active,
+            j4_selected="escape_seed" if esc_active else "orig",
+            j4_alt_reason="blended",
+            j4_trigger_tick=self._j4_trigger_tick,
+            j4_first_use_tick=self._j4_first_use_tick,
+        )
+        return chosen
+
     def _step_pybullet(self, tgt_pos, tgt_R, dt):
         """PyBullet candidate IK; shared tick applies physical-time limits.
 
         A best-effort candidate never replaces the persistent TCP target.
         """
-        q_cur = self._get_q()
+        q_all = self._get_q_all()
+        q_cur = q_all[self._ik_index].copy()
         ik_info = {}
         q_tgt, ok = self.ik(tgt_pos, tgt_R, q_seed=q_cur, info=ik_info)
         if not ok:
             self._warn_ik(q_cur)
         if ik_info.get("outside_limits") or ik_info.get("invalid_candidate"):
             # Bullet 的 null-space limits 是软约束。改用行程盒内的候选。
-            q_tgt = self._bounded_pose_step(self._get_q_all(), tgt_pos, tgt_R, dt)
+            q_tgt = self._bounded_pose_step(q_all, tgt_pos, tgt_R, dt)
+        if not ik_info.get("invalid_candidate"):
+            q_tgt = self._j4_select_step(
+                q_all, q_cur, q_tgt, tgt_pos, tgt_R, dt, ik_info
+            )
         if ik_info.get("invalid_candidate"):
             self._raw_ik_q = np.full(7, np.nan)
         else:
