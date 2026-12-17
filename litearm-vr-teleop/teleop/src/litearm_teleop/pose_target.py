@@ -65,6 +65,14 @@ class AnchoredPoseTarget:
                 or not 0 <= self.t_in <= self.t_out
                 or not 0 <= self.r_in <= self.r_out):
             raise ValueError("deadband thresholds must satisfy 0 <= in <= out")
+        rest_frames = getattr(tuning, "rest_confirm_frames", 3)
+        if (isinstance(rest_frames, bool)
+                or not isinstance(rest_frames, (int, np.integer))
+                or int(rest_frames) < 1):
+            raise ValueError("rest_confirm_frames must be an integer >= 1")
+        self.rest_confirm_frames = int(rest_frames)
+        # Preserve the 60 Hz frame-count meaning as a rate-invariant rest dwell (s).
+        self.rest_dwell = self.rest_confirm_frames / 60.
         self.started = False
 
     def start(self, hand_pos, hand_quat, tcp_pos, tcp_R, now):
@@ -76,6 +84,8 @@ class AnchoredPoseTarget:
         self.tcp_p0, self.tcp_R0 = tp, tr
         self._raw_p, self._filtered_p, self._output_p = tp.copy(), tp.copy(), tp.copy()
         self._raw_R, self._filtered_R, self._output_R = tr.copy(), tr.copy(), tr.copy()
+        self._rest_p, self._rest_R = tp.copy(), tr.copy()
+        self._rest_dt_t = self._rest_dt_r = 0.
         self._last_tick = self._last_sample = now
         self._moving_t = self._moving_r = False
         self.started = True
@@ -112,12 +122,41 @@ class AnchoredPoseTarget:
         self._filtered_p += weight * (self._raw_p - self._filtered_p)
         rv = Rotation.from_matrix(self._filtered_R.T @ self._raw_R).as_rotvec()
         self._filtered_R = self._filtered_R @ Rotation.from_rotvec(weight * rv).as_matrix()
-        # Compare complete poses with the held output; never discard accumulated
-        # subthreshold input. Translation and orientation have separate latches.
-        et = np.linalg.norm(self._filtered_p - self._output_p)
-        er = np.linalg.norm(Rotation.from_matrix(self._output_R.T @ self._filtered_R).as_rotvec())
-        self._moving_t = et > (self.t_in if self._moving_t else self.t_out)
-        self._moving_r = er > (self.r_in if self._moving_r else self.r_out)
+        # Compare complete poses with the held output while resting so subthreshold
+        # input accumulates without drift. Once moving, re-latch rest only after the
+        # filtered pose stays within the spatial t_in/r_in ball for rest_dwell seconds,
+        # avoiding single-tick freeze/jump staircases during slow motion or 45 Hz VR beats.
+        if self._moving_t:
+            if np.linalg.norm(self._filtered_p - self._rest_p) > self.t_in:
+                self._rest_p = self._filtered_p.copy()
+                self._rest_dt_t = 0.
+            else:
+                self._rest_dt_t += dt
+                if self._rest_dt_t >= self.rest_dwell - 1e-12:
+                    self._moving_t = False
+        elif np.linalg.norm(self._filtered_p - self._output_p) > self.t_out:
+            self._moving_t = True
+            self._rest_p = self._filtered_p.copy()
+            self._rest_dt_t = 0.
+
+        if self._moving_r:
+            er_rest = np.linalg.norm(
+                Rotation.from_matrix(self._rest_R.T @ self._filtered_R).as_rotvec())
+            if er_rest > self.r_in:
+                self._rest_R = self._filtered_R.copy()
+                self._rest_dt_r = 0.
+            else:
+                self._rest_dt_r += dt
+                if self._rest_dt_r >= self.rest_dwell - 1e-12:
+                    self._moving_r = False
+        else:
+            er_out = np.linalg.norm(
+                Rotation.from_matrix(self._output_R.T @ self._filtered_R).as_rotvec())
+            if er_out > self.r_out:
+                self._moving_r = True
+                self._rest_R = self._filtered_R.copy()
+                self._rest_dt_r = 0.
+
         if self._moving_t:
             self._output_p = self._filtered_p.copy()
         if self._moving_r:

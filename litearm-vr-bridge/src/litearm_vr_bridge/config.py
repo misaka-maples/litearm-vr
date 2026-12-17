@@ -114,9 +114,9 @@ KIND_CUSTOM = "custom"
 DEFAULT_AGGREGATOR_LAUNCHER = "run_status_aggregator.sh"
 DEFAULT_AGGREGATOR_SCRIPT = "status_aggregator.py"
 
-# 上游 follow_server 的 --mode 默认是 jf；桥这边一直显式传 js（免调增益跟随）。
-# 现场要换控制律用 FOLLOW_SERVER_CTRL_MODE 覆盖，别改代码。
-DEFAULT_FOLLOW_CTRL_MODE = "js"
+# 上游 follow_server 的 --mode 默认是 jf（固件内伺服环 + 重力前馈，需板上固件 ≥ 1.9.0）；
+# 桥默认与之保持一致，使 follow.yaml 的分级增益开箱生效。旧固件或换控制律用 FOLLOW_SERVER_CTRL_MODE 覆盖。
+DEFAULT_FOLLOW_CTRL_MODE = "jf"
 
 _SCHEMES = ("ws://", "wss://", "tcp://", "http://", "https://")
 

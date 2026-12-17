@@ -52,12 +52,12 @@ The four settings of the upstream `arm_follow_server_stm32.py --mode` (from its
 | `j` | MOVE_J trajectory solving |
 | `mit` | MOVE_MIT_ALL passthrough (**no gravity compensation; use with care**) |
 
-The bridge passes **`js`** by default (chosen in a previous session when
-"aligning real-arm parameters"). If the board firmware is 1.9.0 or newer, try
-the upstream-recommended `jf`:
+The bridge passes **`jf`** by default (matching upstream `follow.yaml` and its
+graded joint servo gains; requires board firmware >= 1.9.0). Only if the board
+runs older firmware that lacks `JOINT_FOLLOW` (`0x08`), fall back to `js`:
 
 ```bash
-FOLLOW_SERVER_CTRL_MODE=jf ./scripts/up.sh --link
+FOLLOW_SERVER_CTRL_MODE=js ./scripts/up.sh --link
 ```
 
 **Read the firmware version from the board first** (do not guess):
