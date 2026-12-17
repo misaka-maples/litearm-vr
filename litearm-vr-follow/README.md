@@ -367,6 +367,18 @@ default to motor-tier graded gains `kp = [160, 180, 100, 90, 50, 50, 50]` and
 `kd = [4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0]` (within Damiao MIT frame bounds
 `kp <= 500`, `kd <= 5`), matching the higher inertia and torque rating of the
 proximal joints (J1–J4) while keeping the wrist joints (J5–J7) overdamped.
+Software slew limits are likewise graded by joint tier to `max_speed = [3.2,
+3.2, 3.8, 3.8, 4.8, 4.8, 4.8]` rad/s and `max_accel = [12.0, 12.0, 16.0, 16.0,
+24.0, 24.0, 24.0]` rad/s² so fast pulls and reversals track without multi-hundred-ms
+backlog tails.
+
+For `jf` / `js` / `mit`, incoming `q` frames advance immediately on arrival and
+are continuously resampled by a background thread at `--stream-hz` (default 200 Hz,
+`stream_hz` in `follow.yaml`). The firmware sees small, continuous target steps
+instead of a 60 Hz zero-order-hold staircase, removing most of the `Kp·Δq` /
+`B·Δdq` torque stepping. `j` keeps one frame per command because `MOVE_J`
+replans its S-curve. Re-sending stops after 0.25 s without a new `q`/`hold`, so
+the firmware watchdog still fails soft when the control link dies.
 
 Note: **the serial port is exclusive**. Do not run `cat /dev/ttyACM0` or leave
 another serial tool holding the port while the service runs.

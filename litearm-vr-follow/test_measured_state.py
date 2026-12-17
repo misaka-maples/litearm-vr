@@ -38,6 +38,7 @@ import ast
 import math
 from pathlib import Path
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -46,7 +47,7 @@ def server_class(filename, **dependencies):
     tree = ast.parse((Path(__file__).parent / filename).read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ArmFollowServer")
     namespace = {"sdk_response": sdk_response, "LiteArmError": RuntimeError,
-                 "math": math, "threading": threading, **dependencies}
+                 "math": math, "threading": threading, "time": time, **dependencies}
     exec(compile(ast.Module(body=[node], type_ignores=[]), filename, "exec"), namespace)
     return namespace["ArmFollowServer"]
 
