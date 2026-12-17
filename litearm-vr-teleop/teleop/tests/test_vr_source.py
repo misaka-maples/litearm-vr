@@ -144,7 +144,31 @@ def test_queue_discipline():
         before = source.frames_dropped
         assert source._on_sample(_Sample(payload)) is False
         assert source.frames_dropped == before + 1
-    print("[4] 队列：最新位姿、首帧锚点、控制边沿与溢出失效屏障通过")
+
+    # drain() 非阻塞保序排空，且 on_frame 仅在有效帧入队后唤醒（回调抛错不污染收帧）。
+    notifications = []
+    source = ZenohFrameSource("t", queue_size=8,
+                              on_frame=lambda: notifications.append(1))
+    assert source.drain() == []
+    source._on_sample(_Sample(b""))
+    assert notifications == []
+    push(True, 10)
+    push(True, 11)
+    push(True, 12)
+    push(False, 13)
+    assert len(notifications) == 4
+    drained = [json.loads(item)["rightController"] for item in source.drain()]
+    assert [f["position"]["x"] for f in drained] == [10, 12, 13]
+    assert [f["gripActive"] for f in drained] == [True, True, False]
+    assert source.drain() == []
+
+    def _boom():
+        raise RuntimeError("callback failure must not drop sample")
+
+    source.set_frame_callback(_boom)
+    push(True, 20)
+    assert json.loads(source.drain()[0])["rightController"]["position"]["x"] == 20
+    print("[4] 队列：最新位姿、首帧锚点、控制边沿、drain 保序与溢出失效屏障通过")
 
 
 def _free_port():

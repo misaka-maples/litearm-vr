@@ -496,6 +496,56 @@ class AnchoredTrackingTests(unittest.TestCase):
         self.sims.append(sim_up)
         self.assertEqual(list(sim_up.arms().keys()), ["right"])
 
+    def test_low_speed_45hz_vr_stream_tracks_without_deadband_stalls(self):
+        _, arm = self.make(backend="pybullet")
+        arm.start([0, 0, 0], IDENTITY_QUAT, 0.)
+        vr_dt = 1. / 45.
+        next_vr = vr_dt
+        prev_q = arm._command_q.copy()
+        zero_ticks = 0
+        for step in range(1, 181):
+            t = step * DT
+            while next_vr <= t + 1e-12:
+                arm.update_pose([.008 * next_vr, 0, 0], IDENTITY_QUAT, next_vr)
+                next_vr += vr_dt
+            arm.tick(t)
+            if step > 20 and np.max(np.abs(arm._command_q - prev_q)) < 1e-7:
+                zero_ticks += 1
+            prev_q = arm._command_q.copy()
+        self.assertEqual(zero_ticks, 0)
+        self.assert_tracking(arm)
+
+    def test_normal_speed_wireless_packet_gaps_avoid_mid_sweep_stalls_and_overshoot(self):
+        _, arm = self.make(backend="pybullet")
+        arm.start([0, 0, 0], IDENTITY_QUAT, 0.)
+        # Deterministic 41 Hz wireless pattern with 2- and 3-tick Wi-Fi gaps
+        # during a 150 mm/s cruise, followed by an abrupt stop at t=1.2s.
+        gap_ticks = (1, 1, 2, 1, 3, 1, 2, 1)
+        next_sample_step = 1
+        gap_idx = 0
+        stop_step = 72
+        final_x = .15 * (stop_step * DT)
+        cmds = [arm._command_q.copy()]
+        for step in range(1, 130):
+            t = step * DT
+            if step <= stop_step and step >= next_sample_step:
+                arm.update_pose([.15 * t, 0, 0], IDENTITY_QUAT, t)
+                next_sample_step = step + gap_ticks[gap_idx % len(gap_ticks)]
+                gap_idx += 1
+            elif step > stop_step:
+                arm.update_pose([final_x, 0, 0], IDENTITY_QUAT, t)
+            arm.tick(t)
+            cmds.append(arm._command_q.copy())
+        cmds = np.asarray(cmds)
+        speeds = np.linalg.norm(np.diff(cmds, axis=0) / DT, axis=1)
+        cruise_speeds = speeds[18:stop_step]
+        self.assertGreater(float(np.min(cruise_speeds) / np.mean(cruise_speeds)), .40)
+        direction = cmds[-1] - cmds[0]
+        direction /= np.linalg.norm(direction)
+        overshoot = float(np.max((cmds[stop_step:] - cmds[-1]) @ direction))
+        self.assertLessEqual(overshoot, 1e-4)
+        self.assert_tracking(arm)
+
 
 if __name__ == "__main__":
     unittest.main()

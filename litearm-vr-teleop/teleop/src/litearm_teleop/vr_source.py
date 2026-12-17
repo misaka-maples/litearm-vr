@@ -134,18 +134,23 @@ class ZenohFrameSource:
     """
 
     def __init__(self, topic, mode=DEFAULT_ZENOH_MODE, connect=(),
-                 listen=(), queue_size=DEFAULT_QUEUE_SIZE):
+                 listen=(), queue_size=DEFAULT_QUEUE_SIZE, on_frame=None):
         self._topic = topic
         self._mode = mode
         self._connect = parse_endpoints(connect)
         self._listen = parse_endpoints(listen)
         self._queue = _LatestFrameQueue(maxsize=queue_size)
+        self._on_frame = on_frame
         self._session = None
         self._subscriber = None
         self.frames_received = 0
         self.frames_dropped = 0
         self.last_error = None
         self.last_frame_mono = None
+
+    def set_frame_callback(self, callback):
+        """设置新帧入队后的轻量唤醒钩子（在 zenoh 回调线程触发，切勿做重活）。"""
+        self._on_frame = callback
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     def start(self):
@@ -244,6 +249,12 @@ class ZenohFrameSource:
             self.last_error = "合并旧位姿或队列溢出（%d 帧）" % discarded
         self.frames_received += 1
         self.last_frame_mono = time.monotonic()
+        callback = self._on_frame
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
 
     def _reject(self, reason):
         """记一次丢帧。`last_error` 只留最近一条，够现场判「为什么没跟上」。"""
@@ -253,12 +264,17 @@ class ZenohFrameSource:
 
     # ── 取帧（主线程） ──────────────────────────────────────────────────────
     def recv(self, timeout=None):
-        """取一帧原始 JSON 文本；超时返回 None。
-
-        服务端用带超时的轮询（`asyncio.to_thread`）：被 Ctrl-C 打断时线程最多再
-        等一个 timeout 就结束，不会卡住 asyncio 解释器关闭时的线程 join。
-        """
+        """取一帧原始 JSON 文本；超时返回 None。"""
         try:
             return self._queue.get(timeout=timeout)
         except queue.Empty:
             return None
+
+    def drain(self):
+        """非阻塞排空当前已入队的全部帧（严格保序：边沿首帧在前、最新位姿在后）。"""
+        items = []
+        while True:
+            try:
+                items.append(self._queue.get_nowait())
+            except queue.Empty:
+                return items

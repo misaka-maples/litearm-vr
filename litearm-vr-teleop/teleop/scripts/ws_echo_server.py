@@ -255,13 +255,14 @@ class TeleopBridge:
     def __init__(self, sim, ros_pub=None, real_client=None, hand=None, gripper=None,
                  trigger_threshold=TRIGGER_THRESHOLD, debounce_s=DEBOUNCE_S,
                  min_close_s=MIN_CLOSE_S, double_click_s=DOUBLE_CLICK_S,
-                 joint_pub=None):
+                 joint_pub=None, input_drain=None):
         self._sim = sim
         self._ros_pub = ros_pub
         self._real = real_client
         self._hand = hand
         self._gripper = gripper
         self._joint_pub = joint_pub
+        self._input_drain = input_drain
         self._last_idle_cmd_pub = {"left": -1e9, "right": -1e9}
         self._trigger_threshold = float(trigger_threshold)
         self._debounce_s = float(debounce_s)
@@ -291,6 +292,15 @@ class TeleopBridge:
         self._trigger_since = {"left": 0.0, "right": 0.0}      # 原始状态变化时刻
         self._last_close = {"left": -1e9, "right": -1e9}       # 上次闭合时刻
         self._n = 0
+
+    def set_input_drain(self, drain_fn):
+        """注册主线程非阻塞输入排空钩子，在每个控制拍前同步摄取已入队的帧。"""
+        self._input_drain = drain_fn
+
+    def drain_input(self):
+        """在采样控制时刻与执行 tick 前同步排空待处理输入帧，消除异步唤醒跨拍抖动。"""
+        if self._input_drain is not None:
+            self._input_drain()
 
     def hold(self, side, reason):
         arm = self._sim.arms()[side]
@@ -701,6 +711,7 @@ class TeleopBridge:
 async def _control_loop(bridge):
     period = 1.0 / bridge._sim._cfg.freq
     while True:
+        bridge.drain_input()
         started = time.monotonic()
         bridge.tick(started)
         await asyncio.sleep(max(0.001, period-(time.monotonic()-started)))
@@ -811,24 +822,42 @@ async def _serve_ws(bridge, host, port):
 
 
 async def _serve_zenoh(bridge, arm_id, mode, connect, listen, joint_pub=None):
-    """订阅中间层帧流，逐帧喂 TeleopBridge。
+    """订阅中间层帧流，在事件循环主线程保序排空并喂给 TeleopBridge。
 
-    取帧走 `asyncio.to_thread`：zenoh 回调只在队列里放货（见 vr_source），真正的
-    解析与 IK 仍在**主线程**（pybullet 不能在别的线程调）。
+    zenoh 回调线程只把样本排进 _LatestFrameQueue 并通过 call_soon_threadsafe 置位
+    唤醒事件；出队始终在主线程单点执行（事件到达时立即排空，且每个控制拍 tick 前
+    再同步排空一次），消除 asyncio.to_thread 线程池跨拍调度抖动与乱序竞争。
     """
-    source = ZenohFrameSource(frame_topic(arm_id), mode=mode,
-                              connect=connect, listen=listen)
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    source = ZenohFrameSource(
+        frame_topic(arm_id),
+        mode=mode,
+        connect=connect,
+        listen=listen,
+        on_frame=lambda: loop.call_soon_threadsafe(ready.set),
+    )
     source.start()
     if joint_pub is not None and source._session is not None:
         joint_pub.set_zenoh_session(source._session)
     print("数据源: 中间层 zenoh 订阅 %s" % source.describe())
     state = {"n": 0}
+
+    def drain():
+        for raw in source.drain():
+            _handle_raw(bridge, raw, state)
+
+    bridge.set_input_drain(drain)
     try:
         while True:
-            raw = await asyncio.to_thread(source.recv, RECV_TIMEOUT_S)
-            if raw is not None:
-                _handle_raw(bridge, raw, state)
+            ready.clear()
+            drain()
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=RECV_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                pass
     finally:
+        bridge.set_input_drain(None)
         if joint_pub is not None:
             joint_pub.detach_zenoh()
         source.stop()
