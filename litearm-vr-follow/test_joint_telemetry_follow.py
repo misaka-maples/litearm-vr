@@ -52,7 +52,9 @@ def _load_server_class(filename: str, **deps):
     ns = {
         "sdk_response": sdk_response,
         "LiteArmError": RuntimeError,
+        "json": json,
         "math": math,
+        "socket": socket,
         "threading": threading,
         "time": time,
         "_to7": _to7,
@@ -74,7 +76,9 @@ class FakeStm32Backend:
         self.joint_fault = 0
         self.link_err = None
         self.sent_jf = []
+        self.sent_js = []
         self.fail_send = False
+        self.fail_stop = False
 
     def get_joint_limits(self):
         return ([-2.5] * 7, [2.5] * 7)
@@ -123,6 +127,21 @@ class FakeStm32Backend:
 
     def enable(self):
         return True
+
+    def home(self):
+        return True
+
+    def movej(self, q7, sp=0.5):
+        return True
+
+    def emergency(self):
+        if self.fail_stop:
+            raise RuntimeError("serial emergency error")
+
+    def move_js_stream(self, q7, dq7):
+        if self.fail_send:
+            raise RuntimeError("move_js ACK timeout")
+        self.sent_js.append(list(q7))
 
     def joint_follow_stream(self, q7, dq7, kp7, kd7):
         if self.fail_send:
@@ -458,6 +477,90 @@ class FollowJointTelemetryTests(unittest.TestCase):
         aligner.prepare_batch([rec_a, rec_b])
         self.assertAlmostEqual(aligner.align_s(rec_a), 0.0, places=6)
         self.assertAlmostEqual(aligner.align_s(rec_b), 0.015, places=6)
+
+    def test_stm32_tcp_hold_send_error_does_not_wedge_tcp_clients(self):
+        """端到端 TCP 复现 Issue #48：`js` 模式下 `hold` 抛错绝不能锁死后续 `ping`/`state`/`home`/`stop`。"""
+        fake_hw = FakeStm32Backend()
+        cls = _load_server_class(
+            "arm_follow_server_stm32.py",
+            Stm32Arm=lambda *a, **kw: fake_hw,
+        )
+        collected = []
+        pub = AsyncJointPublisher(
+            arm_id="armA", zenoh_enabled=False, on_sample=collected.append
+        ).start()
+        server = cls(
+            "/dev/fake0",
+            mode="js",
+            joint_publisher=pub,
+            default_arm="left",
+        )
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            tcp_port = probe.getsockname()[1]
+
+        serve_thread = threading.Thread(
+            target=server.serve, args=("127.0.0.1", tcp_port), daemon=True
+        )
+        serve_thread.start()
+
+        def rpc(raw_payload: str) -> dict:
+            with socket.create_connection(("127.0.0.1", tcp_port), timeout=1.0) as conn:
+                conn.settimeout(1.0)
+                conn.sendall((raw_payload + "\n").encode("utf-8"))
+                stream = conn.makefile("r", encoding="utf-8")
+                line = stream.readline()
+                self.assertTrue(line, f"no reply for {raw_payload}")
+                return json.loads(line)
+
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    if rpc('{"cmd":"ping"}').get("ok"):
+                        break
+                except OSError:
+                    time.sleep(0.02)
+
+            self.assertTrue(rpc('{"cmd":"start"}')["ok"])
+            self.assertTrue(
+                rpc('{"cmd":"q","q":[0.1,-0.1,0.2,-0.2,0.3,-0.3,0.4],"seq":11}')["ok"]
+            )
+
+            # 松开 grip 触发 bridge 下发 hold，同时串口 move_js_stream 抛 LiteArmError
+            fake_hw.fail_send = True
+            hold_resp = rpc('{"cmd":"hold"}')
+            self.assertFalse(hold_resp["ok"])
+            self.assertEqual(hold_resp["cmd"], "hold")
+            self.assertIn("move_js ACK timeout", hold_resp["error"])
+
+            # 后续来自 bridge / status_aggregator / teleop 的新连接必须照常秒回，且线程不堆积
+            self.assertTrue(rpc('{"cmd":"ping"}')["ok"])
+            self.assertTrue(rpc('{"cmd":"state","request_id":42}')["valid"])
+            self.assertTrue(rpc('{"cmd":"home"}')["ok"])
+
+            # 非 dict JSON 与命令抛错也必须回标准错误 JSON，不断链无死锁
+            self.assertFalse(rpc('"not_an_object"')["ok"])
+            fake_hw.fail_stop = True
+            stop_err = rpc('{"cmd":"stop"}')
+            self.assertFalse(stop_err["ok"])
+            self.assertIn("serial emergency error", stop_err["error"])
+            fake_hw.fail_stop = False
+            self.assertTrue(rpc('{"cmd":"stop"}')["ok"])
+
+            deadline = time.monotonic() + 1.0
+            while not any(
+                r["stream"] == STREAM_FOLLOW_COMMAND and r["state"] == "send_failed"
+                for r in collected
+            ):
+                if time.monotonic() >= deadline:
+                    self.fail("missing send_failed follow_command telemetry on hold error")
+                time.sleep(0.01)
+        finally:
+            server.request_shutdown()
+            serve_thread.join(timeout=2.0)
+            pub.close()
 
 
 if __name__ == "__main__":
