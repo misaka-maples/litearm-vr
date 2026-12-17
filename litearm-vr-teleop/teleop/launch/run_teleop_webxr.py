@@ -319,7 +319,7 @@ OPTION_PATHS = {
     "ik": ("tuning.ik", "pybullet"),
     "tcp_offset": ("tuning.tcp_offset", list(DEFAULT_TCP_OFFSET)),
     "deadband_scale": ("tuning.deadband_scale", 1.0),
-    "smooth_alpha": ("tuning.smooth_alpha", 0.5),
+    "smooth_alpha": ("tuning.smooth_alpha", 0.35),
     "resume_margin": ("tuning.resume_margin", 1.0),
     "task_residual_tolerance": ("tuning.task_residual_tolerance", 1e-3),
     "manip_weight": ("tuning.manip_weight", 0.0),

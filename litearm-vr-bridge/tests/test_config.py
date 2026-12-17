@@ -175,11 +175,12 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertEqual(teleop.probe_script, str(self.root / TELEOP_SCRIPT))
 
         follow = cfg.processes["follow_server"]
+        self.assertEqual(cfg.follow_ctrl_mode, "jf")
         self.assertEqual(
             follow.argv,
             ("bash", str(self.root / FOLLOW_LAUNCHER),
              "--host", "127.0.0.1", "--tcp-port", "9001",
-             "--mode", "js", "--port", "/dev/ttyACM0"),
+             "--mode", "jf", "--port", "/dev/ttyACM0"),
         )
         self.assertEqual(follow.kind, KIND_FOLLOW_STM32)
         self.assertEqual(follow.probe_script, str(self.root / FOLLOW_SCRIPT))
@@ -323,6 +324,11 @@ class ConfigFromEnvTest(unittest.TestCase):
         follow = cfg.processes["follow_server"]
         self.assertEqual(follow.argv[follow.argv.index("--port") + 1], "/dev/ttyUSB0")
         self.assertEqual(follow.argv[follow.argv.index("--mode") + 1], "mit")
+
+        js_cfg = Config.from_env(self.env(FOLLOW_SERVER_CTRL_MODE="js"))
+        self.assertEqual(js_cfg.follow_ctrl_mode, "js")
+        js_follow = js_cfg.processes["follow_server"]
+        self.assertEqual(js_follow.argv[js_follow.argv.index("--mode") + 1], "js")
 
     def test_sdk_mode_and_dry_run(self) -> None:
         cfg = Config.from_env(

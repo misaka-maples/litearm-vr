@@ -438,6 +438,60 @@ class ControlBridgeTest(unittest.TestCase):
         self.assertTrue(self.sim.arm._active)
         self.assertEqual(self.bridge._recenter_prev, None)
 
+    def test_control_loop_drains_queued_zenoh_frames_before_tick(self):
+        import asyncio
+        import json
+        from litearm_teleop.vr_source import ZenohFrameSource
+
+        self.sim._cfg = SimpleNamespace(freq=60.0)
+        source = ZenohFrameSource("litearm/v4/armA/vr_frame", queue_size=8)
+        state = {"n": 0}
+        self.bridge.set_input_drain(
+            lambda: [_SERVER._handle_raw(self.bridge, raw, state)
+                     for raw in source.drain()]
+        )
+
+        # Complete start handshake first.
+        self.feed()
+        self.assertTrue(self.bridge._engaged["right"])
+
+        # Enqueue two coalesced pose frames and a timestamp advance directly into
+        # ZenohFrameSource before _control_loop ticks once, advancing monotonic
+        # clock inside drain so started >= frame arrival time is verified.
+        class _Sample:
+            def __init__(self, payload):
+                self.payload = payload
+
+        source._on_sample(_Sample(json.dumps(frame(grip=True, x=0.12)).encode("utf-8")))
+        source._on_sample(_Sample(json.dumps(frame(grip=True, x=0.18)).encode("utf-8")))
+
+        orig_handle = self.bridge.handle_frame
+        order = []
+
+        def tracked_handle(data):
+            self.now += 0.0005
+            order.append(("frame", data["rightController"]["position"]["x"], self.now))
+            return orig_handle(data)
+
+        orig_tick = self.bridge.tick
+
+        def tracked_tick(now=None):
+            order.append(("tick", None, now))
+            return orig_tick(now)
+
+        self.bridge.handle_frame = tracked_handle
+        self.bridge.tick = tracked_tick
+
+        with patch.object(_SERVER.asyncio, "sleep", side_effect=asyncio.CancelledError):
+            try:
+                asyncio.run(_SERVER._control_loop(self.bridge))
+            except asyncio.CancelledError:
+                pass
+
+        self.assertEqual([item[0] for item in order], ["frame", "frame", "tick"])
+        self.assertEqual([item[1] for item in order[:2]], [0.12, 0.18])
+        self.assertGreaterEqual(order[2][2], order[1][2])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,11 +43,11 @@ STM32 实操笔记）。所以"真机在哪台机器上调试"取决于机械臂
 | `j` | MOVE_J 轨迹解算 |
 | `mit` | MOVE_MIT_ALL 透传（**无重力补偿，慎用**） |
 
-桥默认传 **`js`**（上一个会话"对齐真机参数"时定的）。板上固件如果是 1.9.0 及以上，
-应该试上游推荐的 `jf`：
+桥默认与上游 `follow.yaml` 一致传 **`jf`**（启用固件内伺服环与分级增益，需板上固件 ≥ 1.9.0）。
+仅当板上仍是未支持 `JOINT_FOLLOW`（`0x08`）的旧固件时，才退回 `js`：
 
 ```bash
-FOLLOW_SERVER_CTRL_MODE=jf ./scripts/up.sh --link
+FOLLOW_SERVER_CTRL_MODE=js ./scripts/up.sh --link
 ```
 
 **先读板上固件版本**（别猜）：
