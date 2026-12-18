@@ -170,9 +170,12 @@ class Stm32FollowGainsTests(unittest.TestCase):
         fake_arm = _make_fake_arm()
         cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm)
         server = cls("/dev/fake0", mode="jf")
+        self.addCleanup(server._stop_stream)
 
         self.assertEqual(server._kp, [160.0, 180.0, 100.0, 90.0, 50.0, 50.0, 50.0])
         self.assertEqual(server._kd, [4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0])
+        self.assertEqual(server._max_speed, [3.2, 3.2, 3.8, 3.8, 4.8, 4.8, 4.8])
+        self.assertEqual(server._max_accel, [12.0, 12.0, 16.0, 16.0, 24.0, 24.0, 24.0])
         for kp_i, kd_i in zip(server._kp, server._kd):
             self.assertGreater(kp_i, 0.0)
             self.assertLessEqual(kp_i, cls.MIT_KP_MAX)
@@ -184,11 +187,17 @@ class Stm32FollowGainsTests(unittest.TestCase):
         self.assertGreater(min(server._kp[2], server._kp[3]), max(server._kp[4:]))
         self.assertGreater(min(server._kd[0], server._kd[1]), max(server._kd[2], server._kd[3]))
         self.assertGreater(min(server._kd[2], server._kd[3]), max(server._kd[4:]))
+        # Speed and acceleration bounds scale inversely with link inertia (shoulder < elbow < wrist)
+        self.assertLess(max(server._max_speed[0], server._max_speed[1]), min(server._max_speed[2], server._max_speed[3]))
+        self.assertLess(max(server._max_speed[2], server._max_speed[3]), min(server._max_speed[4:]))
+        self.assertLess(max(server._max_accel[0], server._max_accel[1]), min(server._max_accel[2], server._max_accel[3]))
+        self.assertLess(max(server._max_accel[2], server._max_accel[3]), min(server._max_accel[4:]))
 
         # Dispatched jf frames carry the graded defaults unless overridden.
         self.assertTrue(server.handle({"cmd": "start"})["ok"])
         self.assertTrue(server.handle({"cmd": "q", "q": [0.05] * 7})["ok"])
-        fake_arm.joint_follow_stream.assert_called_once()
+        server._stop_stream()
+        self.assertGreaterEqual(fake_arm.joint_follow_stream.call_count, 1)
         _, _, sent_kp, sent_kd = fake_arm.joint_follow_stream.call_args[0]
         self.assertEqual(sent_kp, list(cls.DEFAULT_KP))
         self.assertEqual(sent_kd, list(cls.DEFAULT_KD))
@@ -199,6 +208,7 @@ class Stm32FollowGainsTests(unittest.TestCase):
         custom_kp = [120, 140, 85, 75, 45, 45, 45]
         custom_kd = [3.5, 4.0, 3.0, 2.5, 1.8, 1.8, 1.8]
         server = cls("/dev/fake0", mode="jf", kp=custom_kp, kd=custom_kd)
+        self.addCleanup(server._stop_stream)
         self.assertEqual(server._kp, [float(x) for x in custom_kp])
         self.assertEqual(server._kd, [float(x) for x in custom_kd])
 
@@ -206,8 +216,14 @@ class Stm32FollowGainsTests(unittest.TestCase):
             cls("/dev/fake0", mode="jf", kp=[-10, 50, 50, 50, 50, 50, 50])
         with self.assertRaises(ValueError):
             cls("/dev/fake0", mode="jf", kd=[2, 2, float("nan"), 2, 2, 2, 2])
+        with self.assertRaises(ValueError):
+            cls("/dev/fake0", mode="jf", max_speed=[0, 2, 2, 2, 2, 2, 2])
+        with self.assertRaises(ValueError):
+            cls("/dev/fake0", mode="jf", max_accel=[-1, 6, 6, 6, 6, 6, 6])
+        with self.assertRaises(ValueError):
+            cls("/dev/fake0", mode="jf", stream_hz=0)
 
-    def test_follow_yaml_leaves_kp_kd_unset_so_graded_defaults_apply(self):
+    def test_follow_yaml_leaves_kp_kd_unset_and_forwards_graded_slew_and_stream_hz(self):
         out = subprocess.check_output(
             [sys.executable, "follow_config.py", "--print", "arm_stm32"],
             cwd=str(HERE),
@@ -215,6 +231,9 @@ class Stm32FollowGainsTests(unittest.TestCase):
         ).strip()
         self.assertNotIn("--kp", out)
         self.assertNotIn("--kd", out)
+        self.assertIn("--max-speed 3.2 3.2 3.8 3.8 4.8 4.8 4.8", out)
+        self.assertIn("--max-accel 12.0 12.0 16.0 16.0 24.0 24.0 24.0", out)
+        self.assertIn("--stream-hz 200.0", out)
 
     def test_graded_gains_suppress_abrupt_high_speed_stop_oscillation(self):
         legacy = _simulate_abrupt_stop(kp=50.0, kd=2.0)
