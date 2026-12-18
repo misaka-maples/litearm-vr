@@ -546,6 +546,249 @@ class AnchoredTrackingTests(unittest.TestCase):
         self.assertLessEqual(overshoot, 1e-4)
         self.assert_tracking(arm)
 
+    def _make_upright_bench_arm(self, guard=True, escape=True):
+        tune = Tuning(tracking={"input_timeout": 100., "stall_timeout": 100.})
+        sim = LiteArmTeleopSim(viewer="rviz", dual=False, upright=True,
+                               tuning=tune, ik_backend="pybullet")
+        self.sims.append(sim)
+        arm = sim.arms()["right"]
+        lo = arm._model_lower.copy()
+        hi = arm._model_upper.copy()
+        hi[3] = 0.017547  # bench STM32 J4 upper limit (+1.0 deg)
+        arm.set_hardware_limits(lo, hi)
+        arm._j4_guard_enabled = guard
+        arm._j4_escape_enabled = escape
+        return arm
+
+    def test_j4_pullback_after_outward_extension_flexes_and_returns_to_start(self):
+        def run_wedging_push_pull(enabled):
+            arm = self._make_upright_bench_arm(guard=enabled, escape=enabled)
+            arm.start([0., 0., 0.], IDENTITY_QUAT, 0.)
+            q_start_deg = np.rad2deg(arm._command_q.copy())
+            start_tcp, _ = self.tcp(arm)
+            sh_p = arm._shoulder_position()
+            u_out = (start_tcp - sh_p) / np.linalg.norm(start_tcp - sh_p)
+            push_steps, hold_steps, pull_steps, settle_steps = 80, 30, 80, 60
+            prev_v = np.zeros(7)
+            cfg = arm._tuning.tracking
+            q_hist = []
+            for s in range(1, push_steps + hold_steps + 1):
+                frac = min(1., s / push_steps)
+                rot_q = R.from_rotvec([-0.35 * frac, 0., 0.]).as_quat()
+                hand_d = arm._target.translation.T @ (u_out * (.26 * frac))
+                arm.update_pose(hand_d, rot_q, s * DT)
+                arm.tick(s * DT)
+                v = arm._command_velocity.copy()
+                self.assertLessEqual(np.max(np.abs(v)), cfg["max_joint_velocity"] + 1e-9)
+                self.assertLessEqual(np.max(np.abs(v - prev_v)) / DT, cfg["max_joint_acceleration"] + 1e-6)
+                prev_v = v
+                q_hist.append(np.rad2deg(arm._command_q.copy()))
+            j4_peak = arm._command_q[3]
+            resp_ticks = None
+            for k in range(1, pull_steps + settle_steps + 1):
+                s = push_steps + hold_steps + k
+                frac = max(0., 1. - k / pull_steps)
+                rot_q = R.from_rotvec([-0.35 * frac, 0., 0.]).as_quat()
+                hand_d = arm._target.translation.T @ (u_out * (.26 * frac))
+                arm.update_pose(hand_d, rot_q, s * DT)
+                arm.tick(s * DT)
+                v = arm._command_velocity.copy()
+                self.assertLessEqual(np.max(np.abs(v)), cfg["max_joint_velocity"] + 1e-9)
+                self.assertLessEqual(np.max(np.abs(v - prev_v)) / DT, cfg["max_joint_acceleration"] + 1e-6)
+                prev_v = v
+                q_hist.append(np.rad2deg(arm._command_q.copy()))
+                if resp_ticks is None and (j4_peak - arm._command_q[3]) > .02:
+                    resp_ticks = k
+            q_arr = np.asarray(q_hist)
+            vel_deg = np.diff(q_arr, axis=0) / DT
+            revs = ((vel_deg[:-1] * vel_deg[1:] < 0.) & (np.abs(np.diff(vel_deg, axis=0)) > 5.)).sum(axis=0)
+            end_tcp, _ = self.tcp(arm)
+            posture_drift_deg = float(np.max(np.abs(q_arr[-1] - q_start_deg)))
+            return resp_ticks, float(np.linalg.norm(end_tcp - start_tcp)), revs, posture_drift_deg, arm
+
+        off_ticks, off_return_err, _, _, _ = run_wedging_push_pull(False)
+        on_ticks, on_return_err, on_revs, on_drift_deg, arm_on = run_wedging_push_pull(True)
+        self.assertIsNone(off_ticks)
+        self.assertGreater(off_return_err, .15)
+        self.assertIsNotNone(on_ticks)
+        self.assertLessEqual(int(np.max(on_revs)), 2)
+        self.assertLess(on_return_err, .0012)
+        self.assertLess(on_drift_deg, 0.1)
+        self.assert_tracking(arm_on)
+
+    def test_j4_compensation_has_no_chatter_during_extended_hold_across_mounts(self):
+        dts = (0.013, 0.020, 0.014, 0.019, 0.016, 0.018)
+        for side_mount, arm_key in ((False, "right"), (True, "left")):
+            reaches = {}
+            for enabled in (False, True):
+                tune = Tuning(tracking={"input_timeout": 100., "stall_timeout": 100.})
+                sim = LiteArmTeleopSim(
+                    viewer="rviz", dual=False, side=side_mount, upright=(not side_mount),
+                    tuning=tune, ik_backend="pybullet",
+                )
+                self.sims.append(sim)
+                arm = sim.arms()[arm_key]
+                lo = arm._model_lower.copy()
+                hi = arm._model_upper.copy()
+                hi[3] = 0.017547
+                arm.set_hardware_limits(lo, hi)
+                arm._j4_guard_enabled = enabled
+                arm._j4_escape_enabled = enabled
+                arm.start([0., 0., 0.], IDENTITY_QUAT, 0.)
+                q_start_deg = np.rad2deg(arm._command_q.copy())
+                start_tcp, _ = self.tcp(arm)
+                sh_p = arm._shoulder_position()
+                u_out = (start_tcp - sh_p) / np.linalg.norm(start_tcp - sh_p)
+                max_reach = 0.
+                q_hist = []
+                t_hist = []
+                t = 0.
+                for s in range(1, 231):
+                    t += dts[s % len(dts)]
+                    if s <= 60:
+                        f = s / 60.
+                    elif s <= 120:
+                        f = 1.
+                    elif s <= 180:
+                        f = max(0., 1. - (s - 120) / 60.)
+                    else:
+                        f = 0.
+                    hand_d = arm._target.translation.T @ (u_out * (.45 * f))
+                    arm.update_pose(hand_d, IDENTITY_QUAT, t)
+                    arm.tick(t)
+                    cur_tcp, _ = self.tcp(arm)
+                    max_reach = max(max_reach, float(np.linalg.norm(cur_tcp - sh_p)))
+                    q_hist.append(np.rad2deg(arm._command_q.copy()))
+                    t_hist.append(t)
+                reaches[enabled] = max_reach
+                if enabled:
+                    q_arr = np.asarray(q_hist)
+                    dt_arr = np.diff(np.asarray(t_hist))[:, None]
+                    hold_steps_deg = np.diff(q_arr[85:118], axis=0)
+                    hold_flips = ((hold_steps_deg[:-1] * hold_steps_deg[1:] < 0.)
+                                  & (np.abs(np.diff(hold_steps_deg, axis=0)) > 1e-3)).sum()
+                    self.assertEqual(int(hold_flips), 0)
+                    self.assertLess(float(np.max(np.abs(np.diff(q_arr[100:118], axis=0)))), 0.005)
+                    self.assertLess(float(np.max(np.abs(np.diff(q_arr[85:118, 3])))), 0.001)
+                    vel_deg = np.diff(q_arr, axis=0) / dt_arr
+                    j4_revs = int(((vel_deg[:-1, 3] * vel_deg[1:, 3] < 0.)
+                                   & (np.abs(np.diff(vel_deg[:, 3])) > 5.)).sum())
+                    self.assertLessEqual(j4_revs, 2)
+                    end_tcp, _ = self.tcp(arm)
+                    self.assertLess(float(np.linalg.norm(end_tcp - start_tcp)), .0012)
+                    self.assertLess(float(np.max(np.abs(q_arr[-1] - q_start_deg))), 0.1)
+            self.assertLess(reaches[False] - reaches[True], .001)
+
+    def test_j4_escape_recovers_from_already_stuck_extension_limit_pose(self):
+        # Field stuck poses (indices 3921 and 4056 from 20261217-091114 bench log)
+        stuck_poses_deg = [
+            [4.83, 20.37, 13.22, 1.005, -111.27, -13.76, 52.68],
+            [-13.46, 2.94, 24.73, 1.005, -101.45, -13.14, 80.34],
+        ]
+        for q_deg in stuck_poses_deg:
+            for enabled in (False, True):
+                arm = self._make_upright_bench_arm(guard=enabled, escape=enabled)
+                q_init = np.clip(np.radians(q_deg), arm._lower, arm._upper)
+                arm._set_q(q_init)
+                arm.start([0., 0., 0.], IDENTITY_QUAT, 0.)
+                sh_p = arm._shoulder_position()
+                ee_0, _ = self.tcp(arm)
+                u_in = (sh_p - ee_0) / np.linalg.norm(sh_p - ee_0)
+                j4_0 = arm._command_q[3]
+                resp_tick = None
+                q_hist = []
+                for step in range(1, 55):
+                    t = step * DT
+                    hand_d = arm._target.translation.T @ (u_in * min(.15, .30 * t))
+                    arm.update_pose(hand_d, IDENTITY_QUAT, t)
+                    arm.tick(t)
+                    q_hist.append(np.rad2deg(arm._command_q.copy()))
+                    if resp_tick is None and (j4_0 - arm._command_q[3]) > .02:
+                        resp_tick = step
+                if not enabled:
+                    self.assertIsNone(resp_tick)
+                else:
+                    q_arr = np.asarray(q_hist)
+                    vel_deg = np.diff(q_arr, axis=0) / DT
+                    revs = ((vel_deg[:-1] * vel_deg[1:] < 0.)
+                            & (np.abs(np.diff(vel_deg, axis=0)) > 5.)).sum(axis=0)
+                    self.assertIsNotNone(resp_tick)
+                    self.assertLessEqual(resp_tick, 4)
+                    self.assertLess(arm._command_q[3], np.deg2rad(-50.0))
+                    self.assertLessEqual(int(np.max(revs)), 2)
+                    self.assertIsNotNone(arm._j4_trigger_tick)
+
+    def test_j4_guard_and_escape_ignore_static_wrist_rotation_and_tangential_motion(self):
+        arm = self._make_upright_bench_arm(guard=True, escape=True)
+        q_near = np.clip(np.radians([0.0, 15.0, 0.0, -2.0, -90.0, 0.0, 0.0]),
+                         arm._lower, arm._upper)
+        arm._set_q(q_near)
+        arm.start([0., 0., 0.], IDENTITY_QUAT, 0.)
+
+        # 1) Static pose: neither escape nor candidate replacement triggers.
+        for step in range(1, 15):
+            arm.update_pose([0., 0., 0.], IDENTITY_QUAT, step * DT)
+            arm.tick(step * DT)
+            self.assertFalse(arm._last_ik_info.get("j4_escape_active", False))
+            self.assertEqual(arm._last_ik_info.get("j4_selected", "orig"), "orig")
+
+        # 2) Pure wrist rotation: never triggers escape.
+        for step in range(15, 45):
+            rot_q = R.from_rotvec([0., 0., .15 * ((step - 14) / 30.)]).as_quat()
+            arm.update_pose([0., 0., 0.], rot_q, step * DT)
+            arm.tick(step * DT)
+            self.assertFalse(arm._j4_escape_active)
+
+        # 3) Tangential motion orthogonal to shoulder-TCP ray: never triggers escape.
+        sh_p = arm._shoulder_position()
+        cur_tcp, _ = self.tcp(arm)
+        u_ext = (cur_tcp - sh_p) / np.linalg.norm(cur_tcp - sh_p)
+        u_tan = np.cross(u_ext, [1., 0., 0.])
+        u_tan /= np.linalg.norm(u_tan)
+        for step in range(45, 75):
+            hand_d = arm._target.translation.T @ (u_tan * (.02 * ((step - 44) / 30.)))
+            arm.update_pose(hand_d, rot_q, step * DT)
+            arm.tick(step * DT)
+            self.assertFalse(arm._j4_escape_active)
+
+        # 4) state_seed=True + rest_q restores PyBullet joint state even on NaN solver return,
+        # and pause() clears all J4 latches.
+        q_saved = arm._get_q().copy()
+        seed_far = np.clip(q_saved - 0.5, arm._lower, arm._upper)
+        with patch.object(p, "calculateInverseKinematics", return_value=[float("nan")] * 7):
+            q_out, ok = arm.ik([0.2, 0.2, 0.4], np.eye(3),
+                               q_seed=seed_far, state_seed=True, rest_q=q_saved)
+        self.assertFalse(ok)
+        np.testing.assert_allclose(q_out, q_saved, atol=1e-12)
+        np.testing.assert_allclose(arm._get_q(), q_saved, atol=1e-12)
+        arm._j4_guard_latched = True
+        arm._j4_escape_active = True
+        arm._j4_stuck_ticks = 3
+        arm.pause()
+        self.assertFalse(arm._j4_guard_latched)
+        self.assertFalse(arm._j4_escape_active)
+        self.assertEqual(arm._j4_stuck_ticks, 0)
+
+    def test_medium_high_speed_tracking_retains_full_upstream_bandwidth(self):
+        arm = self._make_upright_bench_arm(guard=True, escape=True)
+        arm.start([0., 0., 0.], IDENTITY_QUAT, 0.)
+        peak_speed = 0.
+        peak_accel = 0.
+        prev_v = np.zeros(7)
+        for step in range(1, 131):
+            t = step * DT
+            y = .22 * np.sin(2. * np.pi * 1.2 * min(t, 1.25))
+            arm.update_pose([0., float(y), 0.], IDENTITY_QUAT, t)
+            arm.tick(t)
+            v = arm._command_velocity.copy()
+            peak_speed = max(peak_speed, float(np.max(np.abs(v))))
+            peak_accel = max(peak_accel, float(np.max(np.abs(v - prev_v)) / DT))
+            prev_v = v
+        # Must not be throttled down to follow_server's 12 rad/s^2 acceleration cap.
+        self.assertGreater(peak_speed, 2.2)
+        self.assertGreater(peak_accel, 20.0)
+        self.assert_tracking(arm)
+
 
 if __name__ == "__main__":
     unittest.main()
