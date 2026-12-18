@@ -48,6 +48,7 @@ from .config import (
     Config,
     ProcessSpec,
     build_recorder_spec,
+    option_value,
     parse_endpoint,
     with_follow_telemetry,
     with_teleop_telemetry,
@@ -677,7 +678,7 @@ def _check_hardware(cfg: Config) -> Check:
     variant = _follow_variant(spec)
 
     if variant == "sdk":
-        iface = _value_of(argv, "--iface") or "can0"
+        iface = option_value(spec.argv, "--iface") or "can0"
         sysfs = Path("/sys/class/net") / iface
         if not sysfs.exists():
             return Check(
@@ -694,7 +695,7 @@ def _check_hardware(cfg: Config) -> Check:
                      f"sudo ip link set {iface} up type can bitrate 1000000")
 
     if variant == "stm32":
-        device = _value_of(argv, "--port") or "/dev/ttyACM0"
+        device = option_value(spec.argv, "--port") or "/dev/ttyACM0"
         if not os.path.exists(device):
             return Check(
                 "hardware", FAIL, f"串口 {device} 不存在",
@@ -839,11 +840,11 @@ def _check_real_arm(cfg: Config) -> Check:
         return Check("real_arm", INFO, "未托管 teleop，未知是否接真机")
     if not cfg.real_arm:
         return Check("real_arm", INFO, "teleop 只跑仿真，不会碰真机")
-    argv = list(spec.argv)
-    target = _value_of(argv, "--real-left") or _value_of(argv, "--real-right") or cfg.follow_endpoint
+    argv = spec.argv
+    target = option_value(argv, "--real-left") or option_value(argv, "--real-right") or cfg.follow_endpoint
     return Check(
         "real_arm", WARN, f"teleop 接真机：--real → {target}",
-        "首次按 grip 会 movej 回 q_home 并跟随真机；确认已上电、工作区无人、急停在手",
+        "按住 grip 将以当前关节姿态锚定并驱动真机（A 键回零）；确认已上电、工作区无人、急停在手",
     )
 
 
@@ -901,16 +902,7 @@ def _follow_variant(spec: ProcessSpec) -> str | None:
 
 def _viewer_of(spec: ProcessSpec) -> str | None:
     """teleop 用哪个显示后端 —— 2026-10-15 起是命令行参数，不再走环境变量。"""
-    return _value_of(list(spec.argv), "--viewer")
-
-
-def _value_of(argv: list[str], flag: str) -> str | None:
-    for index, token in enumerate(argv):
-        if token == flag and index + 1 < len(argv):
-            return argv[index + 1]
-        if token.startswith(flag + "="):
-            return token.split("=", 1)[1]
-    return None
+    return option_value(spec.argv, "--viewer")
 
 
 _DECL_RE = re.compile(r"add_argument\(\s*[\"'](--[A-Za-z0-9_-]+)[\"']([^)]*)")

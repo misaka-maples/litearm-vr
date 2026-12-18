@@ -3,11 +3,11 @@
 """真机桥接客户端：仿真关节角 → 真机跟随服务（TCP/JSON 协议）。
 
 连两条 TCP 长连接（左右臂各一个 arm_follow_server 实例），把仿真 IK 解算的
-关节角逐帧下发，gripActive 边沿映射为 start / latch。
+关节角逐帧下发，gripActive 边沿映射为 start / hold。
 
 协议（与 arm_follow_server_stm32.py / arm_follow_server_sdk.py 完全一致）：
   {"cmd":"start"}       开始跟随
-  {"cmd":"latch"}       就地持位
+  {"cmd":"hold"}        撤回目标、停止追踪并清保活（不切模式）
   {"cmd":"q","q":[7]}   一帧 7 关节角目标（逐帧跟随）
 
 真机服务对每条命令都会回一行 JSON 响应；本客户端在后台线程解析实测反馈并读空响应，
@@ -16,7 +16,7 @@
 用法（由 ws_echo_server.py --real 内部实例化，一般不单独运行）：
   from real_arm_client import RealArmClient
   client = RealArmClient()
-  client.start("left"); client.send_q("left", q7); client.latch("left")
+  client.start("left"); client.send_q("left", q7); client.hold("left")
   client.close()
 """
 import json
@@ -191,10 +191,6 @@ class RealArmClient:
         with self._lock:
             return self._command_error[side]
 
-    def movej(self, side, q7):
-        """movej 快速回到目标构型（阻塞在真机侧，本客户端 fire-and-forget）。"""
-        self._send(side, {"cmd": "movej", "q": [round(float(x), 6) for x in q7]})
-
     def hold(self, side):
         """Discard pursuit of the old target without switching control mode."""
         with self._lock:
@@ -205,11 +201,6 @@ class RealArmClient:
         ok = self._send(side, {"cmd": "hold", "arm": side, "arm_id": self._arm_id})
         self._emit_sim_cmd(side, None, valid=False,
                            state="hold" if ok else "disconnected")
-
-    def latch(self, side):
-        ok = self._send(side, {"cmd": "latch", "arm": side, "arm_id": self._arm_id})
-        self._emit_sim_cmd(side, None, valid=False,
-                           state="latch" if ok else "disconnected")
 
     def send_q(self, side, q7):
         now = time.time()

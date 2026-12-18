@@ -103,7 +103,6 @@ class TeleopGovernor:
         self._stalled = False
         self._stall_peak_ms = 0.0
         self._fallback_active = False
-        self._fallback_since_ms: float | None = None
         self._fallback_noop_warned = False
         self._fallback_reason: str | None = None
 
@@ -128,7 +127,6 @@ class TeleopGovernor:
         if self._fallback_active:
             # 恢复 ≠ 恢复跟随：teleop 需要重新按 grip 才会重新锚定
             self._fallback_active = False
-            self._fallback_since_ms = None
             self._fallback_reason = None
             self._rearm_required = True
             self._following = False
@@ -201,7 +199,6 @@ class TeleopGovernor:
             return  # 幂等：同一次掉线只下一次 hold
 
         self._fallback_active = True
-        self._fallback_since_ms = age
         self._fallback_reason = f"no_frame>{self._fallback_ms:.0f}ms"
         self._following = False
         self._state = TeleopState.FALLBACK
@@ -220,7 +217,6 @@ class TeleopGovernor:
         """操作员启用遥操：允许转发；是否同时 arming 跟随服务取决于是否处于 rearm 态。"""
         self._enabled = True
         self._fallback_active = False
-        self._fallback_since_ms = None
         self._fallback_reason = None
         self._fallback_noop_warned = False
         self._stalled = False

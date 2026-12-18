@@ -8,7 +8,12 @@ teleop/
 ├── config/
 │   └── teleop.yaml                    # 全部可选项的唯一真源（启动脚本与服务端都读它）
 ├── src/litearm_teleop/                # 自有源码（唯一 PC 端程序）
-│   ├── teleop_sim.py                  # pybullet 遥操仿真：遥操语义 → IK → 驱动
+│   ├── teleop_sim.py                  # pybullet 遥操仿真：J4 奇异脱困、IK 调度与速度/加速度限幅
+│   ├── pose_target.py                 # 固定锚点映射、自适应二阶滤波与空间滞回
+│   ├── vr_source.py                   # Zenoh 帧流订阅与队列
+│   ├── joint_stream.py                # 异步关节角遥测发布
+│   ├── pin_ik.py                      # pinocchio + pink 微分 IK
+│   ├── exact_ik.py                    # 精确任务速度 + 受限阻尼跟随
 │   ├── config.py                      # 配置文件读取（stdlib-only YAML 子集解析器）
 │   └── setup.py                       # 包定义（editable 安装，不打包 URDF）
 ├── models/                            # 模型描述（几何真源，每个都是独立的 ROS2 包）
@@ -97,22 +102,22 @@ make test         # 全部
 
 | 配置文件里的键 | 作用 |
 |---|---|
-| `robot.dual` / `robot.upright` | 双臂侧装立柱 / 双臂正装（无立柱）；都不给 = 单臂正装 |
-| `robot.side` | 单臂侧装 = 单左臂（home/映射取双臂侧装左臂，真机走 :9001） |
+| `robot.dual` / `robot.upright` | 双臂侧装立柱 / 双臂正装（无立柱）；都不给且 `robot.side=false` = 单臂正装 |
+| `robot.side` | 单臂侧装 = 单左臂（YAML 出厂 `true`：home/映射取双臂侧装左臂，真机走 `:9001`） |
 | `mapping.axis_remap` | 手柄→机器人旋转映射（pinv(H_R)·R·H_R 约定） |
 | `mapping.translation_remap` | 手柄→机器人平移映射（单臂正装基准） |
 | `mapping.dual_translation_remap_left` / `_right` | 双臂侧装平移映射（镜像协作，左右臂各自独立） |
 | `mapping.upright_translation_remap_left` / `_right` | 双臂正装平移映射（出厂＝单臂正装基准；右臂**尚未上真机标定**） |
 | `mapping.rotation_signs` | 逐轴旋转符号（俯仰 Y 与摆腕 Z 翻转，滚转 X 保持） |
 | `mapping.base_link_rotation_signs` | `control_frame=base_link` 专用的那组符号（**换坐标系必须换符号**） |
-| `tuning.smooth_alpha` | 增量 EMA 平滑的新样本权重，取值 (0,1]（1.0=不平滑，出厂 0.5） |
-| `sim.max_step_rad` | 每帧最大关节步长（rad，出厂 0.2 = metavr 的值，防 IK 跳变；与速度无关。`--ik pybullet` 与 `--ik pin` 共用） |
-| `exact_ik.max_joint_vel` | **只管 `--ik exact`** 的关节速度上限（rad/s，出厂 10.0；调到 99.0 ≈ 关掉这一界）。metavr 无此量 ⇒ 不放在全局 `sim:` 段 |
-| `pin_ik.velocity_limit` | `--ik pin` 自己的速度上限（rad/s，出厂 1.0 = URDF 值，= metavr 的 `VelocityLimit(model)`） |
+| `tuning.smooth_alpha` | 自适应二阶临界阻尼低通在 60Hz 下的基础响应权重，取值 (0,1]（1.0=不平滑，出厂 0.35） |
+| `sim.max_step_rad` | 每帧单步候选增量兜底（rad，出厂 0.2，防 IK 跳变；实际物理速度/加速度由 `tracking` 约束） |
+| `exact_ik.max_joint_vel` | `--ik exact` 速度盒上限（rad/s，出厂 10.0；超出时退化为 `bounded_task_velocity` 受限阻尼跟随） |
+| `pin_ik.velocity_limit` | `--ik pin` 自己的速度上限（rad/s，出厂 1.0 = URDF 值） |
 | `sim.q_home` / `sim.single_q_home` | 双臂侧装 / 单臂正装 的初始构型（双臂正装复用后者） |
 | `sim.mirror_signs` | 双臂右臂 home = 左臂 × 镜像符号 |
 | `sim.ik_pos_tol` / `sim.ik_rot_tol` | IK 收敛判定残差（m / rad） |
-| `tuning.deadband.*` | 静止死区的四个原始阈值（乘 `tuning.deadband_scale`） |
+| `tuning.deadband.*` | 空间滞回死区的四个阈值 m/rad（乘 `tuning.deadband_scale`） |
 | `vr.source` | VR 数据源：`zenoh`（出厂，订阅中间层帧流）/ `ws`（自建 WS 监听，头显直连） |
 | `vr.arm_id` | zenoh 话题里的 arm 段（`litearm/v4/{arm_id}/vr_frame`，出厂 `armA`）。**与桥填得不一样不会报错，只是收不到帧** |
 | `vr.zenoh_mode` / `vr.zenoh_connect` / `vr.zenoh_listen` | zenoh 会话：模式（出厂 `peer`）/ 主动连的端点（出厂 = 同机桥的 `tcp/127.0.0.1:7447`）/ 监听端点（出厂空 —— 同机的桥已占 7447） |

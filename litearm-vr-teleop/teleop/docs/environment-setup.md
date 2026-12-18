@@ -100,7 +100,7 @@ make teleop     # or ./launch/run_teleop_webxr.py (single arm) / ... --dual (dua
 ## 6. Quick start (after configuration)
 
 ```bash
-make teleop          # one command: clean leftovers -> robot_state_publisher + rviz2 -> teleoperation service (zenoh subscription by default)
+make teleop          # one command: follows config/teleop.yaml (default: pybullet GUI + zenoh subscription; pass ARGS="--viewer rviz" for RViz2)
                      # frames need a source first: run litearm-vr-bridge in another terminal (it receives the headset on ws 8765)
 make teleop ARGS="--source ws"   # no bridge: this repository listens on 8765 and the headset connects directly
 make stop            # stop

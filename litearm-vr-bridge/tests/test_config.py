@@ -342,6 +342,29 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertEqual(follow.kind, KIND_FOLLOW_SDK)
         self.assertEqual(follow.probe_script, str(self.root / FOLLOW_SDK_SCRIPT))
 
+    def test_stm32_no_slew_limit_env_forwarding(self) -> None:
+        unset_argv = Config.from_env(self.env()).processes["follow_server"].argv
+        self.assertNotIn("--no-slew-limit", unset_argv)
+        self.assertNotIn("--slew-limit", unset_argv)
+
+        blank_argv = Config.from_env(self.env(FOLLOW_SERVER_NO_SLEW_LIMIT="  ")).processes["follow_server"].argv
+        self.assertNotIn("--no-slew-limit", blank_argv)
+        self.assertNotIn("--slew-limit", blank_argv)
+
+        on_argv = Config.from_env(self.env(FOLLOW_SERVER_NO_SLEW_LIMIT="1")).processes["follow_server"].argv
+        self.assertIn("--no-slew-limit", on_argv)
+        self.assertNotIn("--slew-limit", on_argv)
+
+        off_argv = Config.from_env(self.env(FOLLOW_SERVER_NO_SLEW_LIMIT="0")).processes["follow_server"].argv
+        self.assertIn("--slew-limit", off_argv)
+        self.assertNotIn("--no-slew-limit", off_argv)
+
+        sdk_argv = Config.from_env(
+            self.env(FOLLOW_SERVER_MODE="sdk", FOLLOW_SERVER_NO_SLEW_LIMIT="1")
+        ).processes["follow_server"].argv
+        self.assertNotIn("--no-slew-limit", sdk_argv)
+        self.assertNotIn("--slew-limit", sdk_argv)
+
     # ── 自定义命令与不托管 ──────────────────────────────────────────────────
 
     def test_explicit_commands_win(self) -> None:

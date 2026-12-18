@@ -127,7 +127,7 @@ Order of operations:
    - **press trigger = close gripper (make a fist), release trigger = open gripper**
    - **both grips released + hold the left menu button (or both thumbstick clicks) for 1.2 s = recenter** to the current facing; release and press grip again to resume. The link panel shows "re-grip required" until you do. No `mapping.*` recalibration is needed.
 
-> The first grip press runs `movej` back to the zero position first, then starts following. This is the arm's own motion, not real-time controller input.
+> Holding grip anchors directly to the arm's current joint posture and starts following immediately; press button **`A`** on the active controller when you want the arm to `movej` back to zero.
 > Make sure the arm is powered, nobody is in the workspace, and the emergency stop is within reach before pressing.
 
 If teleoperation exited unexpectedly earlier (the page shows "兜底持位", fallback hold): **click "开始遥操" once more** to bring it back up.
@@ -522,7 +522,7 @@ page will not come up, read the bridge's own output with `journalctl`.
 
 ## 8. Safety notes
 
-- The first grip press performs a **`movej` back to the zero position**; confirm that nobody is in the workspace and the emergency stop is within reach.
+- Holding grip anchors directly to the current posture (`A` button performs **`movej` back to zero**); confirm that nobody is in the workspace and the emergency stop is within reach before operating.
 - The **emergency stop** on the page sends a stop command to follow.
 - In real-hardware mode (`real = true`), "开始遥操" really drives the arm; when trying out the interface, use `litearm-studio --fake` first.
 - Releasing grip only pauses following, it does not cut power; if the arm needs to stay put, let it hold position itself.

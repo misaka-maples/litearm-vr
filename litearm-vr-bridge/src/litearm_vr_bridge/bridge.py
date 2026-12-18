@@ -69,7 +69,6 @@ class Bridge:
     def __init__(self, cfg: Config, manifest: Manifest | None = None) -> None:
         self.cfg = cfg
         self.started_mono = time.monotonic()
-        self.started_wall_ms = int(time.time() * 1000)
 
         # 臂映射记录（哪条串口接在哪条臂）：启动时套进受管进程的命令行，
         # `arms.set` 之后重建。没有记录文件时是内存里的 config 默认值。
@@ -130,7 +129,6 @@ class Bridge:
         self._tasks: list[asyncio.Task[None]] = []
         self._fallback_hold_ok = False
         self._last_hold_try_mono = 0.0
-        self._forward_blocked_total = 0
 
         # 会话关节遥测自动录制状态（up.sh --record / teleop.start record=true）
         self._active_telemetry_endpoints: dict[str, str] = {}
@@ -249,7 +247,6 @@ class Bridge:
             # 见 `_on_frame_sent` / `_on_frame_dropped`。
             self.forwarder.offer(raw)
         else:
-            self._forward_blocked_total += 1
             self.metrics.on_blocked()
 
         # 命令下发走旁路任务，不占转发路径
@@ -1015,8 +1012,8 @@ class Bridge:
             except ValueError:
                 pass
 
-        # 先跟随服务，再状态汇总，最后 teleop：teleop 首次按 grip 会 movej 回 q_home
-        # 再跟随真机，而它的真机客户端一启动就去连 9001 —— 所以要等 9001 真的在听了
+        # 先跟随服务，再状态汇总，最后 teleop：teleop 真机客户端启动即连 9001
+        # （按住 grip 以当前关节角锚定跟随、A 键回零）—— 所以要等 9001 真的在听了
         # 再拉 teleop。汇总服务只读轮询，晚一点/早一点都能自己重连，但它报的是
         # `vr_arm` / `vr_grip`（负载、温度、夹爪面板的数据），跟着一起起来最省事。
         for name in ("follow_server", "status_aggregator", "teleop"):
@@ -1129,7 +1126,7 @@ class Bridge:
         if spec is not None and "--real" in effective_argv:
             self._add_event(
                 "warn", "teleop_real_warning",
-                "启动 teleop 已接真机桥接（--real）：首次按 grip 会 movej 回 q_home 并跟随真机，"
+                "启动 teleop 已接真机桥接（--real）：按住 grip 将以当前关节姿态锚定并驱动真机（A 键回零），"
                 "请确认机械臂已上电、工作区无人、急停在手",
                 {"process": name},
             )
@@ -1662,7 +1659,7 @@ class Bridge:
         message: str,
         data: dict[str, Any] | None = None,
     ) -> None:
-        event = self.events.add(
+        self.events.add(
             level, code, message, data,
             now_wall_ms=int(time.time() * 1000),
             now_mono=time.monotonic(),

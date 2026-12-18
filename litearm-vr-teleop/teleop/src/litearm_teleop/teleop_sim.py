@@ -1,13 +1,13 @@
-"""LiteArm V4 七轴机械臂的 pybullet 遥操仿真（单进程，无 zenoh，单/双臂）。
+"""LiteArm V4 七轴机械臂的 pybullet 遥操仿真（单进程，单/双臂）。
 
-架构（无 ZMQ / 无 Open-Teach / 无 zenoh / 纯手柄输入）：
+架构（无 ZMQ / 无 Open-Teach / 纯手柄输入）：
 
-  Quest 3 WebXR 页面（gripSpace 手柄位姿）→ ws :8765
-    → scripts/ws_echo_server.py（解析 left/rightController，gripActive 边沿=启动/暂停）
+  Quest 3 WebXR 页面（gripSpace 手柄位姿）→ bridge (:8765 → zenoh) 或直连 ws :8765
+    → scripts/ws_echo_server.py（解析 left/rightController，gripActive 边沿=start/hold）
     → 本模块：固定握持锚点/位姿滤波/受约束跟踪
-    → IK（--ik pin 默认：pinocchio+pink 微分 IK；--ik pybullet：
-      calculateInverseKinematics）→ 驱动关节
-    → pybullet GUI 窗口渲染
+    → IK（--ik pybullet 默认：calculateInverseKinematics；--ik pin：pinocchio+pink；
+      --ik exact：精确任务速度）→ 驱动关节
+    → pybullet GUI 窗口或 RViz2 / 无窗口 DIRECT
 
 双臂（侧装立柱）：左右臂关节链完全相同（复用 litearm_macro），差异仅在
 mount_joint 的 rpy——左臂 X 轴朝上、右臂 X 轴朝下（镜像背靠背）。因此
@@ -30,7 +30,7 @@ from scipy.spatial.transform import Rotation as R
 
 from .pose_target import AnchoredPoseTarget
 
-from .exact_ik import (NEAR_SINGULAR_SIGMA, box_binding, describe_failure,
+from .exact_ik import (NEAR_SINGULAR_SIGMA, box_binding,
                        exact_task_velocity, bounded_task_velocity)
 # pink 后端的 metavr 策略常量（**单一真源在 pin_ik.py**，这里只当 SimConfig 的工厂默认，
 # 避免同一组数字在两处各写一份而漂移）。pin_ik 模块级只 import numpy，不会带出 pinocchio。
@@ -76,10 +76,7 @@ MIRROR_SIGNS = np.array([-1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
 # 单次IK候选步长兜底（pin/pybullet）；绝对目标不被裁剪结果覆盖。
 # 实际执行另受tracking中的关节速度/加速度限制。
 MAX_STEP_RAD = 0.20
-# 关节速度上限（rad/s）。**只被 --ik exact 用**（速度盒的一半，另一半是「行程/dt」）。
-# 出厂 10.0：60Hz 下 10·dt ≈ 0.167 rad/帧，是一个真会起作用的界（手速快时 exact
-# 会因此就地持位并印 [持位][box]）。要**关掉**这一界就调到 99.0
-# （99·dt ≈ 1.65 rad/帧，已远超单帧能走的行程 ⇒ 等价关掉）。
+# 关节速度上限（rad/s），只被 --ik exact 使用；超出盒子时退化为受限阻尼雅可比跟随。
 MAX_JOINT_VEL = 10.0
 FREQ = 60.0           # 遥操主循环上限频率（Hz）
 # ⚠ 已停用（留作回退）：关节目标低通只服务 --ik pybullet，而该路径已整体回退到
@@ -93,7 +90,7 @@ DELTA_DEADBAND_T_IN = 1.5e-4   # m       进入静止（冻结）
 DELTA_DEADBAND_T_OUT = 3.0e-4  # m       退出静止（破冰）
 DELTA_DEADBAND_R_IN = 1.5e-3   # rad    进入静止
 DELTA_DEADBAND_R_OUT = 3.0e-3  # rad    退出静止
-REST_CONFIRM_FRAMES = 3        # 旧配置兼容项，位姿滞回不再依赖帧数
+REST_CONFIRM_FRAMES = 3        # 静止驻留时间基线：按 rest_confirm_frames / 60s 传给 AnchoredPoseTarget
 
 # IK 收敛判定（pybullet 无 ok 标志，用 FK 残差检查）
 IK_POS_TOL = 3e-3     # m
@@ -233,25 +230,6 @@ UPRIGHT_CONFIG = {
 
 
 
-def ema_smooth(values, state, alpha):
-    """增量的一阶低通（EMA）平滑。`state` = 单元素 list，`None` 表示未初始化。
-
-    对速度式 delta 映射的口味：相比箱式移动平均，群延迟小一个量级
-    （≈(1-α)/α 帧），且对单帧尖峰（快挥/急停）的总位移不稀释 —— 几何级数收敛到原值，
-    而箱式要等旧样本滑出窗口才补得回来。首次调用直接返回原值（无滞后）。
-
-    `alpha` 是新样本权重（见 `SMOOTH_ALPHA`）：1.0 = 不平滑。
-    """
-    x = np.asarray(values, float)
-    if state[0] is None:
-        state[0] = x.copy()
-    else:
-        state[0] = alpha * x + (1.0 - alpha) * state[0]
-    return state[0]
-
-
-# 出厂末端偏移量（米，本体系）：默认直接控制七轴末端法兰 [0, 0, 0]。
-# 沿 tip link 的 +z（工具轴朝外）。若装夹爪/灵巧手可配为如 [0, 0, 0.18]。
 DEFAULT_TCP_OFFSET = (0.0, 0.0, 0.0)
 
 
@@ -647,18 +625,14 @@ class ArmVisualMarker:
     """PyBullet 3D visual markers for current TCP and Target TCP.
 
     Visualizes:
-      - End-Effector (TCP): Solid Green sphere + RGB coordinate triad (X=Red, Y=Green, Z=Blue) + Label
-      - Target TCP: Semi-transparent Orange sphere + RGB coordinate triad + Label
+      - End-Effector (TCP): Solid Green sphere + RGB coordinate triad (X=Red, Y=Green, Z=Blue)
+      - Target TCP: Semi-transparent Orange sphere + RGB coordinate triad
       - Tracking error: Connection line between current TCP and Target TCP
     """
 
-    # GUI 调试绘制是同步 IPC，且每次都会带着整臂场景重渲染（实测双臂 URDF 下
-    # 一次重画 ~50 ms，其中文字网格重建更贵）。若随控制周期（60 Hz）重画，会把
-    # 控制环拖到 ~5 Hz、饿死固件 100 ms 跟随看门狗。故几何限到 5 Hz、文字限到
-    # 1 Hz，且两条臂的文字刷新错开相位（见 __init__）：单拍 GUI 开销 ~50 ms，
-    # 稳态控制周期仍 ~20 ms；控制/下发路径完全不受影响。
+    # GUI 调试绘制是同步 IPC，且每次都会带着整臂场景重渲染；线段和连线限频到 5 Hz
+    # 避免控制环拖慢；球体 resetBasePositionAndOrientation 仅微秒级，可随控制周期更新。
     GEOM_INTERVAL = 0.2
-    TEXT_INTERVAL = 1.0
 
     def __init__(self, cid, name):
         self._cid = cid
@@ -675,13 +649,7 @@ class ArmVisualMarker:
         self._lines_ee = [-1, -1, -1]
         self._lines_tgt = [-1, -1, -1]
         self._line_err = -1
-        self._text_ee = -1
-        self._text_tgt = -1
         self._last_geom = -1e9
-        # 左右臂错开半个文字周期：两条臂同时重建文字网格会叠成 ~90 ms 的单拍卡顿，
-        # 逼近固件 100 ms 跟随看门狗。右臂延迟首画，此后各按自己的时间滚动。
-        self._last_text = (-1e9 if name.endswith("left")
-                           else time.monotonic() - self.TEXT_INTERVAL * 0.5)
 
     def _ensure_visual_bodies(self):
         if not self._is_gui or self._mb_ee is not None:
@@ -707,7 +675,7 @@ class ArmVisualMarker:
         except Exception:
             pass
 
-    def update(self, cur_tcp, cur_R, tgt_tcp=None, tgt_R=None, active=False, force=False):
+    def update(self, cur_tcp, cur_R, tgt_tcp=None, tgt_R=None, force=False):
         if not self._is_gui:
             return
         now = time.monotonic()
@@ -784,14 +752,12 @@ class ArmVisualMarker:
             if self._mb_tgt is not None:
                 p.removeBody(self._mb_tgt, physicsClientId=self._cid)
                 self._mb_tgt = None
-            for lid in self._lines_ee + self._lines_tgt + [self._line_err, self._text_ee, self._text_tgt]:
+            for lid in self._lines_ee + self._lines_tgt + [self._line_err]:
                 if lid != -1:
                     p.removeUserDebugItem(lid, physicsClientId=self._cid)
             self._lines_ee = [-1, -1, -1]
             self._lines_tgt = [-1, -1, -1]
             self._line_err = -1
-            self._text_ee = -1
-            self._text_tgt = -1
         except Exception:
             pass
 
@@ -816,7 +782,6 @@ class Arm:
         # 轴映射（左右臂各自独立，见 SIDE_CONFIG）
         self._axis_remap = config["axis_remap"]
         self._translation_remap = config["translation_remap"]
-        self._rotation_signs = config["rotation_signs"]
         self._tcp_offset = as_tcp_offset(tcp_offset)
         self._tuning = tuning if tuning is not None else Tuning()
         # 仿真/限幅/容忍层的可调量。None = 出厂常量（逐位等于改动前）。
@@ -849,7 +814,6 @@ class Arm:
                   for i in self._joint_ids]
         self._model_lower, self._model_upper = np.asarray(limits, float).T
         self._lower, self._upper = self._model_lower, self._model_upper
-        self._j4_guard_enabled = True
         self._j4_escape_enabled = True
         self._reset_j4_state()
         # 末端 link：ee_joint（fixed）的子 link <prefix><ee_link_name>
@@ -874,22 +838,17 @@ class Arm:
 
         # ---- 遥操状态 ----
         self._active = False
-        self._a_held = False
-        self._b_held = False
         self._homing = False
         self._homing_start_q = None
         self._homing_start_t = 0.0
         self._homing_duration = 0.0
-        self._ctrl_prev_H = None
-        self._smooth = [None]      # 增量 EMA 平滑状态（三后端共用）
         self._last_singular_warn = 0.0
-        self._last_step_t = None   # 上次 _step_teleop 时刻（pin/exact 需要）
-        self._resting = True       # 静止死区状态（True=判为静止，增量置 0）
-        self._rest_confirm = 0     # 连续低于进入阈值 IN 的帧计数
+        self._last_step_t = None   # 上次 tick 控制时刻
+        self._resting = True       # 静止死区状态（True=判为静止，输出保持）
 
         # ---- IK 后端 ----
-        # "pybullet" = calculateInverseKinematics（出厂，= metavr 的默认）；
-        # "pin" = pinocchio + pink，metavr 的策略（逐拍积分到收敛，见 pin_ik.py）；
+        # "pybullet" = calculateInverseKinematics（出厂）；
+        # "pin" = pinocchio + pink（逐拍积分到收敛，见 pin_ik.py）；
         # "exact" = 优先精确任务速度，不可行时使用受限阻尼跟随。
         self._ik_backend = ik_backend
         # 所有后端共享固定锚点映射；求解器不再决定手柄控制语义。
@@ -897,7 +856,6 @@ class Arm:
                                          self._axis_remap, self._rot_signs,
                                          self._control_frame)
         self._pin = None
-        self._exact_held = False   # exact 后端的 hold 滞回状态
         if ik_backend == "pin":
             from .pin_ik import PinIKSolver
             self._pin = PinIKSolver(
@@ -972,23 +930,13 @@ class Arm:
         self._j4_trigger_tick = None
         self._j4_first_use_tick = None
 
-    def _get_robot_state_vector(self):
-        pos, quat = self._eef_pose()
-        return np.concatenate([[0.0, 0.0], pos, quat])
-
     def reset(self):
         self._set_q(np.clip(self._home, self._lower, self._upper))
         self._active = False
-        self._a_held = False
-        self._b_held = False
         self._homing = False
         self._homing_start_q = None
-        self._ctrl_prev_H = None
-        self._smooth = [None]
         self._last_step_t = None
         self._resting = True
-        self._rest_confirm = 0
-        self._exact_held = False
         self._hold_reason = None
         self._last_input_t = None
         self._last_hand = None
@@ -1003,7 +951,6 @@ class Arm:
         self._best_error = float("inf")
         self._reset_j4_state()
         self.update_marker()
-        return self._get_robot_state_vector()
 
     def update_marker(self):
         if getattr(self, "_marker", None) is None:
@@ -1023,15 +970,14 @@ class Arm:
         cur_tcp = cur_pos + cur_R @ self._tcp_offset
         if getattr(self, "_homing", False):
             tgt_tcp, tgt_R = cur_tcp, cur_R
-            self._marker.update(cur_tcp, cur_R, tgt_tcp, tgt_R, active=True)
+            self._marker.update(cur_tcp, cur_R, tgt_tcp, tgt_R)
             return
         if getattr(self, "_target", None) is not None and self._target.started and self._active:
             tgt_tcp, tgt_R = self._target.raw_target()
         else:
             tgt_tcp, tgt_R = cur_tcp, cur_R
         # 停止跟随那一次强制重画，把标记从旧目标位置收回到当前 TCP。
-        self._marker.update(cur_tcp, cur_R, tgt_tcp, tgt_R, active=self._active,
-                            force=not live)
+        self._marker.update(cur_tcp, cur_R, tgt_tcp, tgt_R, force=not live)
 
     def close(self):
         if getattr(self, "_marker", None) is not None:
@@ -1107,8 +1053,7 @@ class Arm:
         这里取整臂雅可比后只保留本臂的 7 列（ik_index），再求最小奇异值。
         """
         n_all = len(self._all_rev_ids)
-        cur_all = np.array([p.getJointState(self._robot, j, physicsClientId=self._cid)[0]
-                            for j in self._all_rev_ids])
+        cur_all = self._get_q_all()
         # 把 q 写回本臂关节，其它臂关节保持当前值
         for k, idx in enumerate(self._ik_index):
             cur_all[idx] = float(np.asarray(q, float)[k])
@@ -1120,12 +1065,6 @@ class Arm:
         return float(np.linalg.svd(J, compute_uv=False)[-1])
 
     # ---------- 遥操语义 ----------
-    @staticmethod
-    def _pose_to_homo(pos, quat):
-        H = np.eye(4)
-        H[:3, 3] = pos
-        H[:3, :3] = R.from_quat(quat).as_matrix()
-        return H
 
     def start(self, pos, quat, now=None):
         """固定手柄/当前 TCP 锚点；重新握持是唯一重锚入口。"""
@@ -1192,7 +1131,6 @@ class Arm:
             return False
 
         self._active = False
-        self._exact_held = False
         self._hold_reason = None
         self._raw_ik_q = None
         self._ik_q = None
@@ -1285,14 +1223,6 @@ class Arm:
             self._last_input_t = now
         except (ValueError, TypeError):
             self.hold("无效手柄位姿")
-
-    def feed_pose(self, pos, quat):
-        """程序化兼容入口：输入后执行一步；服务端使用 update_pose + tick。"""
-        self.update_pose(pos, quat)
-        self.tick()
-
-    def _step_teleop(self, pos, quat):
-        self.feed_pose(pos, quat)
 
     def suspend_tracking(self, now):
         """Short input occlusion: keep command/anchor, discard motion velocity."""
@@ -1435,7 +1365,7 @@ class Arm:
         elif self._ik_backend == "pin":
             self._step_pin(step_p, step_R, dt)
         else:
-            self._step_pybullet(step_p, step_R, dt)
+            self._step_pybullet(step_p, step_R, dt, cur_tcp, tgt_tcp)
         candidate = self._get_q()
         raw_ik = candidate if self._raw_ik_q is None else np.asarray(self._raw_ik_q, float)
         if raw_ik.shape == (7,) and np.all(np.isfinite(raw_ik)):
@@ -1486,10 +1416,8 @@ class Arm:
                                   measured_q=None if measured_q is None else list(measured_q))
         if self._probe is not None:
             self._emit_probe(dt, self._last_hand[0], self._last_hand[1].as_quat(),
-                             self._last_hand[0], dp, dr, dp, dr,
-                             np.linalg.norm(dp), np.linalg.norm(dr), False,
-                             q_before, cur_pos, cur_quat,
-                             tgt_tcp-tgt_R @ self._tcp_offset, tgt_R)
+                             dp, dr, q_before, cur_pos, cur_quat,
+                             tgt_tcp - tgt_R @ self._tcp_offset)
         self.update_marker()
 
     def _use_wrist_tracking(self, raw_p, position_error, rotation_error, now):
@@ -1576,29 +1504,20 @@ class Arm:
         q_all_cur = self._get_q_all()
         q_cur = q_all_cur[self._ik_index]
         twist = np.concatenate([rel_pos, rel_rot_world]) / dt
-        lo, hi = self._velocity_box(q_cur, dt)
-        # No stop/resume hysteresis: constraints reduce the requested motion
-        # continuously and the outer governor bounds acceleration.
-        margin = 1.0
-        box_lo, box_hi = lo, hi
-        # J 只算一次，喂给求解器也算给 σ_min —— 告警里的 σ 必须与规则看到的同一个 J。
-        # （早先告警取的是 sigma_min()：ee_link、零偏移，与带 tcp_offset 的 J 不是同一个。）
+        box_lo, box_hi = self._velocity_box(q_cur, dt)
         J = self._jacobian_at_tcp(q_all_cur)
         sol = exact_task_velocity(J, twist, box_lo, box_hi,
                                   rank_tolerance=self._cfg.rank_tolerance,
                                   residual_tolerance=t.task_residual_tolerance)
-        speed_limit = margin * self._cfg.max_joint_vel
+        speed_limit = self._cfg.max_joint_vel
         sigma = float(np.linalg.svd(J, compute_uv=False)[-1])
-        # 探针：held_before 是**进入本帧时**的滞回状态，用来区分「一直不动」与
-        # 「刚从持位恢复」（后者会在恢复那一帧突然把积压的手部动作放出来）。
         self._last_ik_info = {
             "backend": "exact", "achieved": bool(sol.achieved),
             "failure": sol.failure, "residual": float(sol.residual),
             "worst_joint": int(sol.worst_joint),
             "worst_excess": float(sol.worst_excess),
-            # ↓ 判「速度上限还是行程」的两个量：哪一界被顶，那一界的盒值是多少。
-            # box_lo_min/box_hi_max 是**全体关节**的极值（保留旧键，probe 在用）；
-            # box_lo_worst/box_hi_worst 才定位到违约的那个关节。
+            # box_lo_min/box_hi_max 是全体关节极值（probe 使用）；
+            # box_lo_worst/box_hi_worst 定位到违约关节。
             "worst_side": int(sol.worst_side),
             "binding": box_binding(sol, box_lo, box_hi, speed_limit),
             "sigma_min": sigma,
@@ -1608,15 +1527,14 @@ class Arm:
                              if sol.worst_joint >= 0 else None),
             "box_hi_worst": (float(box_hi[sol.worst_joint])
                              if sol.worst_joint >= 0 else None),
-            "held_before": bool(self._exact_held),
-            "margin": float(margin),
+            "held_before": False,
+            "margin": 1.0,
             "box_lo_min": float(np.min(box_lo)),
             "box_hi_max": float(np.max(box_hi)),
         }
         velocity = sol.velocity
         if not sol.achieved:
             velocity = bounded_task_velocity(J, twist, box_lo, box_hi)
-        self._exact_held = False
         self._last_ik_info["limited"] = not sol.achieved
         self._last_ik_info["delivered_residual"] = float(
             np.linalg.norm(J @ velocity - twist) / max(np.linalg.norm(twist), 1e-9))
@@ -1626,54 +1544,36 @@ class Arm:
         self._raw_ik_q = q_new[self._ik_index].copy()
         self._set_q(q_new[self._ik_index])
 
-    def _warn_exact(self, sol, binding, sigma):
-        """exact 后端持位告警（限频 2s）。
-
-        前缀是「持位」而不是「奇异」：这条规则每一次失败都是就地持位，而失败原因
-        多数与奇异无关（实测 σ_min=0.16 的良态位姿照样报 box）。把前缀写死成「奇异」
-        会把人只往奇异点引 —— 措辞本身就是一次归因，也得被数据管着。
-        """
-        now = time.time()
-        if now - self._last_singular_warn <= 2.0:
-            return
-        self._last_singular_warn = now
-        print("[持位]%s（sigma_min=%.4f，限频 2s）"
-              % (describe_failure(sol, self.name, binding, sigma,
-                                  near_singular_sigma=self._cfg.near_singular_sigma),
-                 sigma))
-
     # ---------- 数据探针 ----------
-    def _emit_probe(self, dt, hand_p, hand_q, prev_pos, rel_pre_t, rel_pre_r,
-                    rel_t, rel_r, mag_t, mag_r, zeroed, q_before,
-                    cur_pos, cur_quat, tgt_pos, tgt_R):
-        """把本帧**各阶段**的量打包交给探针（诊断用；关掉时零开销）。
-
-        为什么要全给：单看最终关节角无法归属一次跳变的原因 ——
-        手柄增量小但解出的 dq 大 = IK/奇异；dq 大但 ``ik`` 里 ``achieved=False`` = 策略持位；
-        ``zeroed`` 翻转 = 死区解冻；``dq`` 大而末端几乎没动 = 零空间换分支（不是真在动）。
-        所以这里把「手 → 映射 → 平滑 → 死区 → 目标 → IK → 关节 → 末端」整条都留下。
+    def _emit_probe(self, dt, hand_p, hand_q, rel_t, rel_r,
+                    q_before, cur_pos, cur_quat, tgt_pos):
+        """把本帧各阶段的量打包交给探针（诊断用；关闭时零开销）。
 
         ⚠ 探针抛异常必须被吞掉：这是真机遥操的热路径，一个诊断 bug 不能把机械臂停住。
         """
         q_after = self._get_q_all()
         ee_after, quat_after = self._eef_pose()
         J = self._jacobian_at_tcp(q_after)
+        mag_t = float(np.linalg.norm(rel_t))
+        mag_r = float(np.linalg.norm(rel_r))
+        rel_t_list = list(rel_t)
+        rel_r_list = list(rel_r)
         try:
             self._probe(self, {
                 "t": time.time(),
                 "dt": dt,
                 "hand_p": list(hand_p),
                 "hand_q": list(hand_q),
-                "hand_dp": list(np.asarray(hand_p, float) - prev_pos),
-                "rel_pre_t": list(rel_pre_t),
-                "rel_pre_r": list(rel_pre_r),
-                "rel_t": list(rel_t),
-                "rel_r": list(rel_r),
+                "hand_dp": [0.0, 0.0, 0.0],
+                "rel_pre_t": rel_t_list,
+                "rel_pre_r": rel_r_list,
+                "rel_t": rel_t_list,
+                "rel_r": rel_r_list,
                 "mag_t": mag_t,
                 "mag_r": mag_r,
                 "resting": bool(self._resting),
-                "rest_confirm": self._rest_confirm,
-                "zeroed": zeroed,
+                "rest_confirm": 0,
+                "zeroed": False,
                 "cur_ee_p": list(cur_pos),
                 "cur_ee_q": list(cur_quat),
                 "tgt_p": None if tgt_pos is None else list(tgt_pos),
@@ -1682,7 +1582,6 @@ class Arm:
                 "q_after": list(q_after),
                 "ee_after_p": list(ee_after),
                 "ee_after_q": list(quat_after),
-                # TCP 处的最小奇异值 = 后端（exact）真正看到的那个量
                 "sigma_min_tcp": float(np.linalg.svd(J, compute_uv=False)[-1]),
                 "ik": dict(self._last_ik_info),
                 "control_frame": self._control_frame,
@@ -1730,10 +1629,8 @@ class Arm:
             q_new = self._bounded_pose_step(q_all_cur, tgt_pos, tgt_R, dt)
             info["limited"] = True
         self._raw_ik_q = np.clip(q_new, self._lower, self._upper).copy()
-        # 外层步长钳制：**metavr 对 pink 与 pybullet 一视同仁**（其 _step_teleop 只有
-        # 一处 `clip(q_tgt - q_cur, ±MAX_STEP_RAD)`，在 IK 分派之后）。因为求解是
-        # 「本帧内积分到收敛」，一次大目标（快挥/掉帧）可能让关节一口气走很远，这层
-        # 就是挡那个的「异常跳变兜底」；正常小增量下它不生效。
+        # 外层步长钳制：因为求解在本帧内积分到收敛，一次大目标可能让关节走太远，
+        # 这里按 max_step_rad 做异常跳变兜底；正常小增量下不生效。
         q_cur = q_all_cur[self._ik_index]
         limit = self._cfg.max_step_rad
         info["dq_max"] = float(limit)
@@ -1799,7 +1696,8 @@ class Arm:
 
         return None, None
 
-    def _j4_select_step(self, q_all, q_cur, q_orig_raw, step_p, step_R, dt, ik_info):
+    def _j4_select_step(self, q_all, q_cur, q_orig_raw, step_p, step_R, dt, ik_info,
+                        cur_tcp=None, tgt_tcp=None):
         """Non-invasive inward pull-back escape from the J4 near-extension singularity ridge."""
         self._j4_tick_counter += 1
         if not bool(getattr(self, "_j4_escape_enabled", True)):
@@ -1827,16 +1725,18 @@ class Arm:
         if float(q_orig_raw[3]) <= J4_ESCAPE_DONE_RAD and float(q_orig_raw[3]) < j4 - 1e-3:
             return _leave_orig("native_flexing")
 
-        cur_pos, cur_quat = self._eef_pose()
-        cur_R = R.from_quat(cur_quat).as_matrix()
-        cur_tcp = cur_pos + cur_R @ self._tcp_offset
+        if cur_tcp is None:
+            cur_pos, cur_quat = self._eef_pose()
+            cur_R = R.from_quat(cur_quat).as_matrix()
+            cur_tcp = cur_pos + cur_R @ self._tcp_offset
         step_tcp = step_p + step_R @ self._tcp_offset
-        if (getattr(self, "_target", None) is not None
-                and self._target.started
-                and self._last_step_t is not None):
-            tgt_tcp, _ = self._target.target(self._last_step_t)
-        else:
-            tgt_tcp = step_tcp
+        if tgt_tcp is None:
+            if (getattr(self, "_target", None) is not None
+                    and self._target.started
+                    and self._last_step_t is not None):
+                tgt_tcp, _ = self._target.target(self._last_step_t)
+            else:
+                tgt_tcp = step_tcp
 
         dp_full = tgt_tcp - cur_tcp
         disp = float(np.linalg.norm(dp_full))
@@ -1907,7 +1807,7 @@ class Arm:
         )
         return chosen
 
-    def _step_pybullet(self, tgt_pos, tgt_R, dt):
+    def _step_pybullet(self, tgt_pos, tgt_R, dt, cur_tcp=None, tgt_tcp=None):
         """PyBullet candidate IK; shared tick applies physical-time limits.
 
         A best-effort candidate never replaces the persistent TCP target.
@@ -1923,15 +1823,15 @@ class Arm:
             q_tgt = self._bounded_pose_step(q_all, tgt_pos, tgt_R, dt)
         if not ik_info.get("invalid_candidate"):
             q_tgt = self._j4_select_step(
-                q_all, q_cur, q_tgt, tgt_pos, tgt_R, dt, ik_info
+                q_all, q_cur, q_tgt, tgt_pos, tgt_R, dt, ik_info,
+                cur_tcp, tgt_tcp,
             )
         if ik_info.get("invalid_candidate"):
             self._raw_ik_q = np.full(7, np.nan)
         else:
             self._raw_ik_q = np.clip(q_tgt, self._lower, self._upper).copy()
 
-        # 步长限幅：与 metavr 同式 —— **只有** MAX_STEP_RAD 这一层。
-        # （metavr 的注释：速度式 delta 映射下被削掉的位移不会补回，故 0.20 而非 0.08。）
+        # 单步增量上限兜底（实际物理速度/加速度约束在共享 tick 内执行）
         dq_max = self._cfg.max_step_rad
         dq = np.clip(q_tgt - q_cur, -dq_max, dq_max)
         # 探针：clipped 说明这一帧是**步长钳制**在决定关节走了多少（不是 IK）。
@@ -1943,11 +1843,10 @@ class Arm:
 
 
 class LiteArmTeleopSim:
-    """pybullet 遥操仿真环境：单臂（默认）或双臂（侧装立柱 / 正装无立柱）。
+    """pybullet 遥操仿真环境：单臂（正装 right / 侧装 left）或双臂（侧装立柱 / 正装无立柱）。
 
-    默认单臂（right 正装）行为与原实现一致；传入 dual=True 加载双臂立柱 URDF，
-    left/right 各一只臂，左右手手柄分别遥操。dual=True, upright=True 时改为加载
-    双臂正装 URDF（两只独立竖直臂、无立柱）。
+    默认构造为单臂正装；启动脚本 / teleop.yaml 出厂配置为 `robot.side: true`（单臂侧装 left）。
+    传入 dual=True 加载双臂立柱 URDF；dual=True, upright=True 时改为加载双臂正装 URDF。
     """
 
     _GUI_EVENT_STEP_INTERVAL = 0.1  # seconds between synchronous GUI commands
@@ -1966,8 +1865,8 @@ class LiteArmTeleopSim:
         upright=True（需 dual=True）时加载双臂正装 URDF——两只独立竖直臂、无立柱，
         home/映射复用单臂正装基准（左臂 SINGLE_Q_HOME，右臂镜像）。
 
-        ik_backend: "pybullet"（出厂，= metavr 的默认）用 calculateInverseKinematics；
-        "pin" 用 pinocchio + pink（metavr 策略，见 pin_ik.py）；"exact" 精确任务速度。
+        ik_backend: "pybullet"（出厂）用 calculateInverseKinematics；
+        "pin" 用 pinocchio + pink（见 pin_ik.py）；"exact" 精确任务速度（受限阻尼回落）。
 
         tcp_offset: 末端偏移量（米，本体系），操作者控制的工具点相对 tip link 的
         偏移；None = 出厂默认 `DEFAULT_TCP_OFFSET`（`[0, 0, 0]` = 直接控法兰）；
@@ -2069,12 +1968,9 @@ class LiteArmTeleopSim:
             robot_id = _load_urdf_with_mesh(self._cid, urdf_path,
                                             SINGLE_MESH_PKG,
                                             SINGLE_MESH_DIR)
-            # 单臂侧装 = 只接一只**左**臂（水平侧装），语义与该臂在双臂侧装里的那只
-            # 完全一致：占 "left" 槽（左手柄驱动、真机走 :9001）、home 取双臂侧装左臂的
-            # Q_HOME（不外推 mirror_signs——那是右臂的）、映射取双臂侧装左臂那组。
-            # 单臂正装无前缀、占 "right" 槽（保持原 on_controller_payload 行为），
-            # home=single_q_home、映射复用单臂正装基准 translation_remap
-            # （不能复用双臂侧装那组——那是水平侧装基准，与竖直正装朝向差 90°）。
+            # 单臂侧装 = 只接一只左臂（水平侧装），占 "left" 槽、home=Q_HOME；
+            # 单臂正装无前缀、占 "right" 槽，home=single_q_home、映射用单臂正装基准
+            # translation_remap（水平侧装与竖直正装朝向差 90°，不可混用）。
             # 单臂 URDF 命名 joint1~7 / ee_link。
             arm_side = "left" if effective_side else "right"
             home = self._cfg.q_home if effective_side else self._cfg.single_q_home
@@ -2139,19 +2035,6 @@ class LiteArmTeleopSim:
     def pause(self, side):
         self._arms[side].pause()
 
-    def feed_pose(self, side, pos, quat):
-        self._arms[side].feed_pose(pos, quat)
-
-    def home_q(self, side):
-        """本臂 home 构型（7 关节角，rad），供首次跟随前 movej 回零用。"""
-        return self._arms[side]._home.tolist()
-
-    def go_home(self, side):
-        """本臂平滑回到 home 构型并停止跟随。"""
-        if side in self._arms:
-            self._arms[side].start_homing()
-        print("[遥操][%s] 启动平滑回零" % side, flush=True)
-
     def start_homing(self, side=None, now=None):
         """启动指定臂或所有臂的平滑回零。"""
         if side is not None:
@@ -2178,46 +2061,14 @@ class LiteArmTeleopSim:
         positions = []
         if "left" in self._arms and "right" in self._arms:
             for side in ("left", "right"):
-                for k in range(1, 8):
-                    names.append(f"{side}_Joint{k}")
-                    positions.append(0.0)
-                arm = self._arms[side]
-                positions[-7:] = arm._get_q().tolist()
+                names.extend(f"{side}_Joint{k}" for k in range(1, 8))
+                positions.extend(self._arms[side]._get_q().tolist())
         else:
             # 单臂：只有一只，键可能是 "left"（单臂侧装）或 "right"（单臂正装）。
             arm = next(iter(self._arms.values()))
-            for k in range(1, 8):
-                names.append(f"joint{k}")
+            names.extend(f"joint{k}" for k in range(1, 8))
             positions = arm._get_q().tolist()
         return names, positions
-
-    # ---------- 单臂兼容接口（原 on_controller_payload） ----------
-    @staticmethod
-    def parse_payload(payload):
-        """解析手柄载荷 "px,py,pz|qx,qy,qz,qw|trigger|a|b" → (pos, quat, trigger, a, b)。"""
-        floats = [float(v) for group in payload.split("|") for v in group.split(",")]
-        if len(floats) != 10:
-            raise ValueError("bad payload: %r" % payload[:80])
-        pos = np.asarray(floats[0:3])
-        quat = np.asarray(floats[3:7])
-        return pos, quat, floats[7], floats[8], floats[9]
-
-    def on_controller_payload(self, payload, side=None):
-        """单臂兼容入口：处理一帧手柄数据（单臂只有一只，默认取它）。"""
-        try:
-            pos, quat, trigger, a, b = self.parse_payload(payload)
-        except ValueError:
-            return
-        arm = self._arms[side] if side in self._arms else next(iter(self._arms.values()))
-        if a > 0.5 and not arm._a_held:
-            if not arm._active:
-                arm.start(pos, quat)
-        if b > 0.5 and not arm._b_held:
-            if arm._active:
-                arm.pause()
-        arm._a_held = a > 0.5
-        arm._b_held = b > 0.5
-        arm.feed_pose(pos, quat)
 
     # ---------- 便捷访问（测试用） ----------
     def __getattr__(self, name):
@@ -2234,8 +2085,6 @@ class LiteArmTeleopSim:
         print("LiteArmTeleopSim stream started (程序化模式，无 zenoh)")
         period = 1.0 / self._cfg.freq
         while True:
-            for arm in self._arms.values():
-                arm._get_robot_state_vector()
             self.poll_keyboard()
             now = time.time()
             dt = now - self._last_iter if hasattr(self, "_last_iter") else 0
@@ -2271,8 +2120,8 @@ def main():
     ap.add_argument("--ik", choices=["pin", "pybullet", "exact"],
                     default=argparse.SUPPRESS,
                     help="IK 后端：pybullet=calculateInverseKinematics（出厂）/ "
-                         "pin=pinocchio+pink（metavr 策略）/ "
-                         "exact=精确任务速度（无阻尼，增益 1 或 0）")
+                         "pin=pinocchio+pink（抗奇异）/ "
+                         "exact=精确任务速度（不可行时受限阻尼跟随）")
     ap.add_argument("--tcp-offset", type=float, nargs=3, default=argparse.SUPPRESS,
                     metavar=("X", "Y", "Z"),
                     help="末端偏移量(米，本体系)：操作者控制的工具点相对 tip link 的偏移，"
@@ -2284,17 +2133,16 @@ def main():
                     help="静止死区阈值的乘数：1.0=出厂值，0.0=关掉死区（会放行追踪噪声）")
     ap.add_argument("--smooth-alpha", type=float, default=argparse.SUPPRESS,
                     metavar="A",
-                    help="位姿低通在60Hz下的新样本权重，取值 (0, 1]；1.0=不平滑")
+                    help="自适应二阶低通在60Hz下的基础响应权重，取值 (0, 1]；1.0=不平滑")
     ap.add_argument("--resume-margin", type=float, default=argparse.SUPPRESS,
                     metavar="M",
-                    help="--ik exact 的持位滞回：<1 时恢复需多留余量（1.0=朴素规则）")
+                    help="--ik exact 兼容参数（出厂 1.0，连续限幅不使用开关滞回）")
     ap.add_argument("--task-residual-tolerance", type=float,
                     default=argparse.SUPPRESS, metavar="T",
-                    help="--ik exact 判定「任务被产生」的残差比例上限，出厂 1e-3")
+                    help="--ik exact 判定精确求解可行的残差比例上限，出厂 1e-3")
     ap.add_argument("--manip-weight", type=float, default=argparse.SUPPRESS,
                     metavar="W",
-                    help="--ik pin 的操纵度任务权重（把冗余推向雅可比更良态的构型, "
-                         "预防奇异）；0=关闭（出厂）。调大会牺牲工具精度")
+                    help="--ik pin 的操纵度任务权重；0=关闭（出厂），调大会牺牲工具精度")
     ap.add_argument("--control-frame", choices=["tool", "base_link"],
                     default=argparse.SUPPRESS,
                     help="旋转增量读在哪个系：tool=末端局部系（出厂, 现状）/ "

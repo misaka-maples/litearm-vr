@@ -360,7 +360,7 @@ print("1" if cfg.get("real_arm") else "0")
 confirm_real() {
   [ "$ASSUME_YES" = 1 ] && return 0
   echo
-  echo "  ⚠  即将拉起 teleop 并接真机（--real）：首次按 grip 会 movej 回 q_home，然后跟随手柄。"
+  echo "  ⚠  即将拉起 teleop 并接真机（--real）：按住 grip 将以当前关节姿态锚定并驱动真机（A 键回零）。"
   echo "     确认：机械臂已上电、工作区无人、急停在手。"
   if [ -t 0 ]; then
     printf "     继续？[y/N] "

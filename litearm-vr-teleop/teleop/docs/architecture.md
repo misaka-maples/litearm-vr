@@ -12,10 +12,10 @@ litearm-vr-bridge（同机；收帧、状态汇总、掉线兜底、进程启停
    ▼ zenoh 话题 litearm/v4/{arm_id}/vr_frame（arm_id 默认 armA）
 遥操服务 scripts/ws_echo_server.py（单进程）
    │ 订阅上述话题（src/litearm_teleop/vr_source.py）→ 解析 → 遥操语义
-   │ （gripActive 边沿=锚定/暂停/轴映射/平滑）
-   │ 直接驱动 src/litearm_teleop/teleop_sim.py（同进程 import，无中间层）
+   │ （gripActive 边沿=锚定/暂停，A 键=回零，固定握持锚点）
+   │ 直接驱动 src/litearm_teleop/teleop_sim.py + pose_target.py（同进程 import）
    ▼
-pybullet calculateInverseKinematics → 纯位置控制直驱关节 → pybullet GUI 窗口
+pybullet calculateInverseKinematics（或 pin/exact）→ 物理速度/加速度限幅 → 显示/真机
 ```
 
 - 本仓**只订阅、不上报**：话题、arm 段与会话参数都可配（`config/teleop.yaml` 的 `vr:` 段）。
@@ -43,13 +43,9 @@ pybullet calculateInverseKinematics → 纯位置控制直驱关节 → pybullet
 理由见上表）。
 
 **回调线程与队列。** zenoh 的订阅回调跑在它自己的线程上，而 pybullet 必须在主线程调，
-所以回调只做「解码 + 入队」（`queue.Queue`，深度 64 同桥），服务端用一个协程按自己的
-节奏把帧取出来喂 `TeleopBridge`。队列满则丢**当前**帧并计数（顺序比新鲜度重要），
-空载荷/非 UTF-8 样本同样计数 —— 与桥的 `TeleopPublisher` 同一纪律：宁可顶回来让我们
-看见，也不静默丢。
-
-**取帧用带超时的轮询**（`recv(timeout=0.5)` 走 `asyncio.to_thread`）：被 Ctrl-C 打断时
-后台线程最多再等一个超时就结束，不会卡住 asyncio 关闭时的线程 join。
+所以回调只做「解码 + 入队」（深度 64 同桥，保留控制边沿帧并合并同状态中间位姿），事件循环通过
+`on_frame` 唤醒及 `tick()` 前同步排空将帧送入 `TeleopBridge`。空载荷/非 UTF-8 样本计数记错，
+与桥的 `TeleopPublisher` 同一纪律。
 
 **Ctrl-C 要自己抢回来。** zenoh 的 Rust 运行时会装自己的 SIGINT 处理（做优雅退出），
 装完就把信号吞了 —— KeyboardInterrupt 再也到不了 Python，前台按 Ctrl-C 毫无反应
@@ -75,7 +71,7 @@ Quest 3 客户端 ──ws 8765──▶ scripts/ws_echo_server.py（同进程�
 config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己用（host/port/单双臂/显示后端/数据源）
    （全部可选项）        优先级: 命令行>配置>常量     └─► --config 转发 ──► scripts/ws_echo_server.py
                                                               │ 读同一份文件取 vr/sim/mapping/pin_ik/
-                                                              │ exact_ik/controller/夹爪电机参数
+                                                              │ exact_ik/controller/tracking 参数
                                                               ▼
                                                     teleop_sim.Tuning / teleop_sim.SimConfig
 ```
@@ -85,11 +81,11 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
   也没有第三方 YAML 库。
 - 两个入口都读**同一个文件**（启动脚本把 `--config` 原样转发给服务端），所以不会出现
   「启动脚本按 A 配置、服务端按 B 配置」。
-- 分两层落到仿真：`Tuning` 管**遥操输入端**（死区、平滑、坐标系、滞回、精确 IK 容差），
+- 分两层落到仿真：`Tuning` 管**遥操输入端与运行护栏**（死区、平滑、坐标系、滞回、精确 IK 容差、`tracking`），
   `SimConfig` 管**仿真与运动学**（频率、限幅、home、轴映射、收敛容差、两个 IK 后端的
   求解器参数）。两者的默认值都还是模块常量，逐位不变 —— 配置层是加法，不是行为变更。
-- 灵巧手/夹爪的**开关**由启动脚本说了算并显式转发 `--hand/--no-hand`：准备 CAN 接口与
-  PYTHONPATH 是它的活，服务端不该自己去读配置里那个 `true`。
+- 灵巧手/夹爪的**开关**由启动脚本说了算并显式转发 `--hand/--no-hand`：校验开关与远端地址成对后，
+  服务端与启动脚本按同一份解析结果运行。
 
 ## 手柄数据格式
 
@@ -109,8 +105,9 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
 }
 ```
 
-- 遥操只取 `rightController`（右手手柄）；`tracked=false` 时跳过该帧
-- `gripActive` 边沿驱动锚定/暂停；`trigger` 为扳机（当前不驱动夹爪）
+- 默认单臂侧装（`robot.side: true`）取 `leftController`，单臂正装（`--upright` / `--no-side`）
+  取 `rightController`，双臂模式左右并存；`tracked=false` 时标记追踪缺失并忽略位姿
+- `gripActive` 边沿驱动 `start` / `hold`；`aButton` 上升沿触发平滑回零；`trigger` 驱动远端灵巧手/夹爪
 - `rotation`（欧拉角，度）当前未使用——遥操只用 `position` + `quaternion`
 - `recenter`：头显重定位计数器。计数器变化的那一帧是不连续点：`TeleopBridge`
   在喂 `update_pose` **之前**对每只臂 `hold`（保持当前位姿）并 `pause`（丢弃
@@ -123,25 +120,20 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
 | 环节 | 频率 |
 |---|---|
 | 手柄位姿推流 | ~72 Hz（客户端） |
-| 桥收帧 → zenoh → 本仓（或 `--source ws` 直收） | 客户端驱动，逐帧处理（无独立主循环限频） |
-| 动作平滑 | 增量一阶低通（EMA，α=`tuning.smooth_alpha`，出厂 0.5 ⇒ 群延迟 ≈1 帧） |
-| zenoh 帧队列 | 深度 64（`vr_source.DEFAULT_QUEUE_SIZE`，90Hz 下 ≈0.7s 缓冲）；满了丢当前帧并计数 |
+| 桥收帧 → zenoh → 本仓（或 `--source ws` 直收） | 客户端驱动；控制循环固定按 `sim.freq`（出厂 60 Hz）独立 `tick` |
+| 动作平滑 | 自适应二阶临界阻尼低通（出厂 `tuning.smooth_alpha=0.35`）+ 空间滞回死区 |
+| zenoh 帧队列 | 深度 64（`vr_source.DEFAULT_QUEUE_SIZE`）；保留边沿并合并同状态位姿，满载写故障屏障 |
 
-## 遥操语义（teleop_sim.py）
+## 遥操语义（`teleop_sim.py` + `pose_target.py`）
 
-- **gripActive 上升沿**：启动——记录当前手柄位姿为 delta 参考（不产生本帧增量）
-- **gripActive 下降沿**：暂停——保持现位姿；暂停帧喂零增量（恢复遥操时从平滑小增量起步）
+- **gripActive 上升沿**：`start`——先验实测反馈，再以手柄/当前 TCP 建立固定握持锚点（不自动 `movej`）
+- **gripActive 下降沿**：`pause` / `hold`——撤回追赶、清握持锚点并就地保持
+- **A 键上升沿**：显式按 S 曲线余弦插值平滑回 `home`
 - **recenter 计数器变化**：保持——丢弃握持锚点与缓存样本，必须重新按 grip 才恢复
-- **扳机**：数据链路保留，夹爪未建模（环境忽略）
-- **速度式 delta**：取手柄相邻两帧位姿差 `prev_ctrl_H⁻¹ @ cur_ctrl_H`，旋转/平移分别
-  经轴映射（`axis_remap`/`translation_remap`）映射成本帧末端增量；手柄停 → delta≈0 → 机器人停
-- **平滑**：增量一阶低通（EMA，α 见 `config/teleop.yaml` 的 `tuning.smooth_alpha`）。
-  曾用箱式 10 帧移动平均（群延迟 ≈4.5 帧，是「跟手不够」的主因），已全换成 EMA
-- **IK**：`calculateInverseKinematics` 每帧以当前关节角为种子（restPoses + jointDamping
-  拉 null space 保持 7-DOF 冗余解连续），FK 残差判定收敛（3mm / 0.05rad）
-- **驱动**：纯位置控制——`q = q_cur + clip(q_tgt − q_cur, ±sim.max_step_rad)`（出厂 0.2 rad/帧），
-  无重力无动力学，pybullet 仅作运动学显示；IK 失败时用最优解（best-effort），
-  近奇异时终端限频打印预警（sigma_min = 6×7 世界系雅可比最小奇异值）
+- **固定锚点映射**：由 `AnchoredPoseTarget` 从握持锚点计算完整目标位姿（平移经 `translation_remap`，
+  旋转按 `tool` / `base_link` 正交矩阵共轭），经过自适应二阶低通与空间滞回死区，不累加逐帧残差
+- **IK 与限幅**：`--ik pybullet`（含 `J4 > -18°` 内收重播种脱困）/ `--ik pin` / `--ik exact`，
+  之后由 `Arm.tick` 统一施加 `tracking` 中的关节速度/加速度/制动包络约束
 
 ## 双臂侧装（dual）
 

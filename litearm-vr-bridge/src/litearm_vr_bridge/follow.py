@@ -49,7 +49,6 @@ class FollowClient:
         self.last_error: str | None = None
         self.requests = 0
         self.failures = 0
-        self.reconnects = 0
 
         # 最近一次 ping 得到的真机状态
         self.state: str | None = None
@@ -149,7 +148,6 @@ class FollowClient:
         )
         self._reader = reader
         self._writer = writer
-        self.reconnects += 1
         log.info("已连上跟随服务：%s", self.endpoint)
 
     def _log_failure(self, cmd: object, detail: str) -> None:

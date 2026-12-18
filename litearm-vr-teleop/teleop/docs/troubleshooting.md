@@ -87,30 +87,33 @@ mode=MOVE_JS(3) flags=['WD_TRIPPED'] | J1 q=... dq=... τ=... T=../..C e=01
 - `τ` is the measured torque. It is 0 in fail-soft; while holding it shows each
   joint's gravity term.
 
-### The first grip sends the arm home
+### Anchoring and explicit homing (`A` button)
 
-`ws_echo_server.py` sends `movej(home)` on the **first** grip rising edge before
-entering follow mode. `home` is `SINGLE_Q_HOME` (single-arm upright) in
-`teleop_sim.py` or `Q_HOME` (dual-arm left arm).
-Compare the current measured `q` with home before pressing; joints with a large
-difference will really move that far:
+The first `gripActive` rising edge **never moves the arm automatically** (`movej`
+on first grip was removed). Instead, pressing `gripActive` anchors from the
+freshly measured 7-DOF real-arm joints (`start`) and clears pursuit on release
+(`hold`).
+
+To return the arm to its configured `home` (`SINGLE_Q_HOME` for upright or
+`Q_HOME` for dual/side left arm), press the controller **`A` button** (or `A` in
+the PyBullet window when keyboard control is active) for an explicit S-curve
+cosine move:
 
 ```bash
 cd /home/yudao/wkspace/vr && python3 - <<'EOF'
 from litearm import Arm
-from litearm_teleop.teleop_sim import SINGLE_Q_HOME   # PYTHONPATH must point at teleop/src
+from litearm_teleop.teleop_sim import Q_HOME   # PYTHONPATH must point at teleop/src
 a = Arm("/dev/ttyACM0").connect()
 q = a.get_state().value.q
-print("current:", [round(v,3) for v in q])
-print("home:   ", [round(v,3) for v in SINGLE_Q_HOME])
-print("diff:   ", [round(h-c,3) for c,h in zip(q, SINGLE_Q_HOME)])
+print("current:", [round(v, 3) for v in q])
+print("home:   ", [round(v, 3) for v in Q_HOME])
+print("diff:   ", [round(h - c, 3) for c, h in zip(q, Q_HOME)])
 a.close()
 EOF
 ```
 
-(Measured on 2026-10-14: J5 differed by **1.56 rad ≈ 89°** and J6 by
-**0.87 rad ≈ 50°**; that is a large, fast move, about 1–2 s at `sp=0.5`.
-Clear the workspace and keep the emergency stop within reach.)
+Clear the workspace before triggering `A`-button homing when joints differ far
+from `home`.
 
 ### Diagnosing joint jumps or inconsistent tracking feel
 
@@ -119,10 +122,10 @@ probe to record every stage of the chain per frame and let the data identify it:
 
 ```bash
 # 1. Start metavr with --probe (writes the sim stream; do not enable it during normal teleoperation)
-./teleop/launch/run_teleop_webxr.py --real --real-right 127.0.0.1:9002 \
+./teleop/launch/run_teleop_webxr.py --real --real-left 127.0.0.1:9001 \
     --probe /tmp/probe_sim.jsonl
 # 2. Sample the real arm from another terminal (the follow server is the ground truth for the second stage)
-python3 teleop/scripts/probe.py sample --addr 127.0.0.1:9002 --out /tmp/probe_follow.jsonl
+python3 teleop/scripts/probe.py sample --addr 127.0.0.1:9001 --out /tmp/probe_follow.jsonl
 # 3. Produce the attribution report after reproducing the problem
 python3 teleop/scripts/probe.py report --sim /tmp/probe_sim.jsonl --follow /tmp/probe_follow.jsonl
 ```
@@ -131,11 +134,10 @@ Each cause looks different in the data, and the report states the conclusion:
 
 | Symptom | Data signature | Attributed to |
 |---|---|---|
-| Out-of-frame discontinuity (`q_before` does not match the previous frame's `q_after`) | The joint was **commanded** to move | `go_home`, double-click home, or a real-arm `movej` — **not IK** |
+| Out-of-frame discontinuity (`q_before` does not match the previous frame's `q_after`) | The joint was moved externally | `sync_measured` / explicit `A`-button homing / reset — **not IK** |
 | Large joint jump while the **end effector barely moves** | The tool stayed while the joints moved | IK null-space branch switch |
-| Joints **do not move** | `ik.achieved=False` or `failure=box,residual` | Exact solver policy hold |
-| Insufficient gain without a jump | `ik.at_limit=True` (`|v|max` hits `v_limit`) | **The speed limit is clipping the answer** (`pin` adds damping on top) |
-| The hand moves while the joints stay strictly still | `zeroed=True` for consecutive frames | Rest deadband (factory 1.8 cm/s and 0.18 rad/s) |
+| Insufficient gain without a jump | `ik.at_limit=True` or `limited=True` | Joint velocity/acceleration/slew limits are bounding the answer |
+| The hand moves while the joints stay strictly still | `resting=True` or `zeroed=True` | Spatial hysteresis deadband (`t_out=0.30mm` / `r_out=3.0mrad`) |
 | Commanded target is smooth but measured joints lag | `wire cmd_q` is smooth, real `q` lags | Real-arm slew, joint limits, or the watchdog |
 
 The summary line at the top of the report carries the most information, for example:
@@ -145,19 +147,17 @@ total 8536 frames: deadband zeroed 1.9%  policy hold 0.0%  speed >=90% limit 19.
 ```
 
 A high share of both "speed >=90% limit" and "sigma_min small" means the main
-cause is that the **achievable speed in the singular region is insufficient**
-(the answer is clipped by the box), not that IK solved the wrong problem.
-Changing the solver will not help; lower the deadband, raise the speed limit,
-or accept the `--ik exact` policy of "exact or stop near singularities".
+cause is that the **achievable speed in the singular region is insufficient**,
+not that IK solved the wrong problem.
 
 ### Stopping and backing off
 
 | Action | Command |
 |---|---|
-| Release to pause (no mode switch; the firmware holds in place) | Release grip |
-| Double-click grip | Return home and stop following |
+| Release to pause (no mode switch; clears pursuit and keepalive) | Release `gripActive` |
+| Return home smoothly | Press **`A` button** (explicit S-curve cosine homing) |
 | Emergency stop (**disables the arm and may drop it**) | Send `{"cmd":"stop"}` to the server |
-| Stop only the software | `pkill -f ws_echo_server`; on SIGINT/SIGTERM the server sends `movej(current angles)` to hold stiffly before exiting |
+| Stop only the software | `pkill -f ws_echo_server`; closing cleanly disconnects clients and triggers the follow server's idle/hold behavior |
 
 Note that `stop` means different things in the two server versions: the serial
 version sends `CMD_EMERGENCY_STOP` (**disables the arm**), while the CAN version

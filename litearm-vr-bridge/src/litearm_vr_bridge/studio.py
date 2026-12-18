@@ -34,8 +34,6 @@ __all__ = ["StudioLink"]
 SnapshotProvider = Callable[[], dict[str, Any]]
 ActionHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
-#: 发布线程等一次网络写完的上限；超了就当这一拍没发出去（下一拍马上又到）
-_PUT_TIMEOUT_S = 2.0
 _STOP_TIMEOUT_S = 2.0
 
 
@@ -69,7 +67,6 @@ class StudioLink:
         self.published = 0
         self.publish_failures = 0
         self.commands = 0
-        self.last_command_mono: float | None = None
         self.last_error: str | None = None
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
@@ -192,7 +189,6 @@ class StudioLink:
         所以这里**不加**"同一时刻只允许一条命令"的锁。
         """
         self.commands += 1
-        self.last_command_mono = time.monotonic()
         try:
             data = json.loads(bytes(query.payload)) if query.payload is not None else {}
         except (ValueError, TypeError):

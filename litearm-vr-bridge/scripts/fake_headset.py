@@ -126,7 +126,7 @@ async def publish(args: argparse.Namespace) -> int:
         if args.no_grip:
             print("[假头显] --no-grip：只推帧，不按 grip（遥操不会启动）")
         else:
-            print(f"[假头显] {args.warmup:g}s 后按 grip（= 启动遥操，真机档会先 movej 回 home）")
+            print(f"[假头显] {args.warmup:g}s 后按 grip（= 启动遥操，按住即从当前姿态锚定跟随）")
 
         start = time.monotonic()
         interval = 1.0 / max(args.hz, 0.1)

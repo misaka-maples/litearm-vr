@@ -29,7 +29,6 @@ from .protocol import DEFAULT_ARM_ID, PREFIX
 __all__ = [
     "Config",
     "ProcessSpec",
-    "LEGACY_STATUS_PATHS",
     "SUBMODULES",
     "TELEOP_DIR",
     "FOLLOW_DIR",
@@ -70,12 +69,6 @@ LEGACY_ENV_PREFIX = "METAVR_"
 
 # 前缀换了、但尾巴也变了的特例（不是简单的前缀替换）
 _LEGACY_ALIASES = {"METAVR_PY": "TELEOP_SERVER_PY"}
-
-# 上位机**曾经**用来订状态的路径。状态口迁到 zenoh 之后 8765 只服务头显，
-# 但这些路径不能只是"不再特判" —— 头显分支是"新连接顶替旧连接"，一个缓存了旧页面
-# 的上位机连上来会**顶掉真正的头显**并开始往帧路径里灌它自己的空 socket。
-# 所以要在 `_process_request` 里明确回绝（见 headset.py）。
-LEGACY_STATUS_PATHS: tuple[str, ...] = ("/ws/status", "/ws", "/status")
 
 DEFAULT_BRIDGE_HOST = "0.0.0.0"
 DEFAULT_BRIDGE_PORT = 8765
@@ -333,10 +326,6 @@ class Config:
     @property
     def teleop_url(self) -> str:
         return f"ws://{self.teleop_endpoint}/"
-
-    @property
-    def status_interval_s(self) -> float:
-        return 1.0 / max(self.status_hz, 0.1)
 
     @property
     def ping_interval_s(self) -> float:
@@ -752,6 +741,11 @@ def _follow_spec(
     if mode == "stm32":
         argv += ["--mode", _str(env, "FOLLOW_SERVER_CTRL_MODE", DEFAULT_FOLLOW_CTRL_MODE),
                  "--port", _str(env, "FOLLOW_SERVER_SERIAL", "/dev/ttyACM0")]
+        no_slew = _opt_bool(env, "FOLLOW_SERVER_NO_SLEW_LIMIT")
+        if no_slew is True:
+            argv.append("--no-slew-limit")
+        elif no_slew is False:
+            argv.append("--slew-limit")
     else:
         argv += ["--iface", _str(env, "FOLLOW_SERVER_CAN", "can0")]
         if _bool(env, "FOLLOW_SERVER_DRY_RUN", False):
@@ -816,7 +810,7 @@ def _aggregator_spec(
     )
 
 
-def _child_env(env: dict[str, str], *extra_paths: str) -> dict[str, str]:
+def _child_env(env: dict[str, str]) -> dict[str, str]:
     """透传给受管进程的额外环境变量（PYTHONPATH 之类）。
 
     上游自己拼环境（conda / ROS2 / litearm SDK），所以这里默认什么都不加；
@@ -827,7 +821,6 @@ def _child_env(env: dict[str, str], *extra_paths: str) -> dict[str, str]:
         value = (env.get(key) or "").strip()
         if value:
             parts.append(value)
-    parts.extend(p for p in extra_paths if p)
     out: dict[str, str] = {}
     if parts:
         out["PYTHONPATH"] = os.pathsep.join(parts)
@@ -1069,6 +1062,17 @@ def _bool(env: dict[str, str], key: str, default: bool) -> bool:
     if raw in ("0", "false", "no", "n", "off"):
         return False
     return default
+
+
+def _opt_bool(env: dict[str, str], key: str) -> bool | None:
+    raw = (env.get(key) or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("1", "true", "yes", "y", "on"):
+        return True
+    if raw in ("0", "false", "no", "n", "off"):
+        return False
+    return None
 
 
 def _opt_path(value: str | None) -> Path | None:

@@ -26,8 +26,8 @@ sends (joint angles or switch commands), the hardware does.
 
 Besides "receive command -> drive hardware", this repository also carries a
 **read-only status aggregator**: `status_aggregator.py` polls each service over
-TCP, merges the measurements into a `FollowStatus`, and publishes it on Zenoh
-(see below).
+TCP and publishes per-arm device status on Zenoh (`vr_arm` / `vr_grip` /
+`vr_hand`; see below).
 
 ## Two versions, choose one
 
@@ -127,7 +127,7 @@ starting point):
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `--speed` | 50 mm/s | Maximum advance speed of the commanded trajectory (**not** the MIT frame's dq field, which is always 0) |
+| `--speed` | 50 mm/s (`follow.yaml`: 100) | Maximum advance speed of the commanded trajectory (**not** the MIT frame's dq field, which is always 0) |
 | `--force` | 20 N | **Torque budget** on the closing side (×0.1 = 2 Nm) = grip-force limit |
 | `--rate-hz` | 200 | Control-loop period |
 | `--kp` / `--kd` | 20 / 0.5 | Gain caps; the actual values are reduced by the budget for the worst case |
@@ -296,7 +296,9 @@ in `litearm-vr-teleop`, and `litearm-vr-bridge`) speak this contract.
 | --- | --- | --- |
 | `{"cmd":"start"}` | Start following: enable + read current angles + `following=True` | `{"ok":true,"cmd":"start","q":[7]}`; adds `"already":true` when already following; enable failure returns `{"ok":false,"error":...}` |
 | `{"cmd":"q","q":[7]}` | One frame of seven joint targets, followed per frame | `{"ok":true,"cmd":"q"}` |
-| `{"cmd":"latch"}` | Hold in place | `{"ok":true,"cmd":"latch"}` |
+| `{"cmd":"hold"}` | Hold in place without switching modes (grip release / invalid input) | `{"ok":true,"cmd":"hold","measured":bool}` |
+| `{"cmd":"state"}` | Read-only fresh measured joint feedback + effective limits + `cmd_q` | `{"ok":true,"cmd":"state","valid":bool,"q":[7],...}` |
+| `{"cmd":"latch"}` | Hold in place (`movej` to current measured angles) | `{"ok":true,"cmd":"latch"}` |
 | `{"cmd":"stop"}` | Emergency stop | `{"ok":true,"cmd":"stop"}` |
 | `{"cmd":"movej","q":[7]}` | Joint trajectory to target (**blocks** until `\|q-target\|<tol`) | `{"ok":bool,"cmd":"movej"}` |
 | `{"cmd":"home"}` | Return home (**blocks** until `\|q\|≈0`) | — |
@@ -359,6 +361,7 @@ bypass the old pinocchio shipped with ROS Humble and built against numpy 1.x.
 # Temporary overrides (command line > follow.yaml)
 ./run_stm32_server.sh --mode js --tcp-port 9001               # skip gain tuning
 ./run_stm32_server.sh --no-slew-limit                         # bypass Follow slew for firmware-limit comparison
+./run_stm32_server.sh --slew-limit                            # force Follow slew on (overrides YAML)
 ./run_sdk_server.sh  --dry-run                                # verify the protocol without hardware
 ```
 
@@ -372,10 +375,11 @@ Software slew limits are graded by joint tier to `max_speed = [3.8, 3.8, 4.6,
 5.2, 6.0, 6.0, 6.0]` rad/s and `max_accel = [18.0, 18.0, 24.0, 28.0, 42.0, 42.0,
 42.0]` rad/s² with a `C¹` exponential braking flare near target arrival to lower
 sub-limit high-speed tracking lag while preserving damping margin across USB
-feedback jitter. Pass `--no-slew-limit` (or set `no_slew_limit: true` in
-`follow.yaml`) to bypass Follow-side speed/acceleration slew for firmware-managed
-limiting comparisons while still keeping joint-limit clamping, grip-release
-`hold`, and the 0.25 s idle timeout.
+feedback jitter. Pass `--no-slew-limit` / `--slew-limit` (or configure
+`FOLLOW_SERVER_NO_SLEW_LIMIT` under `litearm-vr-bridge`, or `arm_stm32.no_slew_limit`
+in `follow.yaml`; precedence `CLI > Bridge env > follow.yaml > false`) to toggle
+Follow-side speed/acceleration slew while still keeping joint-limit clamping,
+grip-release `hold`, and the 0.25 s idle timeout.
 
 For `jf` / `js` / `mit`, incoming `q` frames advance immediately on arrival and
 are continuously resampled by a background thread at `--stream-hz` (default 200 Hz,

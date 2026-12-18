@@ -319,12 +319,53 @@ class ArmFollowServer:
     FW_JF_VEL_MAX = (6.283, 6.283, 5.864, 5.864, 20.944, 20.944, 20.944)
     MIT_KP_MAX = 500.0
     MIT_KD_MAX = 5.0
+    DEFAULT_NO_SLEW_LIMIT = False
+
+    # 实例状态出厂默认值（保持不可变类型，确保离线 __new__ 单元测试可直接读取而无需分散 getattr 兜底）
+    _no_slew_limit = DEFAULT_NO_SLEW_LIMIT
+    _flare_tau = DEFAULT_FLARE_TAU
+    _mode = "jf"
+    _port = None
+    _sp = 0.5
+    _following = False
+    _holding = False
+    _idle_timed_out = False
+    _explicit_arm = False
+    _explicit_arm_id = False
+    _arm_name = "left"
+    _arm_id = "armA"
+    _joint_pub = None
+    _send_lock = None
+    _stream_stop = None
+    _stream_thread = None
+    _shutdown = None
+    _telemetry_thread = None
+    _last_cmd_t = 0.0
+    _last_stream_t = None
+    _last_stream_err = 0.0
+    _last_clamp_warn = 0.0
+    _last_t = None
+    _last_target = None
+    _anchor = None
+    _hold_count = 0
+    _command_target = None
+    _command_clamped = False
+    _q_cmd = None
+    _dq_cmd = None
+    _ddq_cmd = None
+    _fb_last_seq = None
+    _fb_last_ts = None
+    _fb_last_q = None
+    _fb_vel_est = None
+    _fb_verified = False
+    _last_upstream_seq = None
+    _last_upstream_mono_ns = None
 
     def __init__(self, port, mode="mit", kp=None, kd=None, sp=0.5,
                  q_min=None, q_max=None, max_speed=None, max_accel=None,
                  transport_factory=None, joint_publisher=None,
                  arm_name=None, arm_id=None, default_arm="left",
-                 stream_hz=DEFAULT_STREAM_HZ, no_slew_limit=False):
+                 stream_hz=DEFAULT_STREAM_HZ, no_slew_limit=DEFAULT_NO_SLEW_LIMIT):
         print(f"[真机] 连接 STM32 {port or '(自动发现 CDC)'} mode={mode}", flush=True)
         self._arm = Stm32Arm(port, transport_factory=transport_factory)
         if self._arm.n != 7:
@@ -491,7 +532,7 @@ class ArmFollowServer:
         return list(raw)
 
     def _slew_target(self, raw_target, dt):
-        if getattr(self, "_no_slew_limit", False):
+        if self._no_slew_limit:
             if self._q_cmd is None:
                 self._reset_slew(raw_target)
             else:
@@ -500,8 +541,8 @@ class ArmFollowServer:
                 self._ddq_cmd = [0.0] * 7
             return list(self._q_cmd)
         safe_dt = max(dt, 1e-4)
-        flare_tau = getattr(self, "_flare_tau", self.DEFAULT_FLARE_TAU)
-        ddq_cmd = getattr(self, "_ddq_cmd", None)
+        flare_tau = self._flare_tau
+        ddq_cmd = self._ddq_cmd
         if ddq_cmd is None or len(ddq_cmd) != 7:
             ddq_cmd = [0.0] * 7
             self._ddq_cmd = ddq_cmd
@@ -552,20 +593,20 @@ class ArmFollowServer:
         arm = msg.get("arm")
         arm_id = msg.get("arm_id")
         with self._lock:
-            if not getattr(self, "_explicit_arm", False) and arm in ("left", "right"):
+            if not self._explicit_arm and arm in ("left", "right"):
                 self._arm_name = arm
-            if (not getattr(self, "_explicit_arm_id", False)
+            if (not self._explicit_arm_id
                     and isinstance(arm_id, str) and arm_id.strip()):
                 self._arm_id = arm_id.strip()
 
     def _emit_follow_cmd(self, q, *, valid: bool, state: str,
                          upstream_seq=None, meta=None) -> None:
-        pub = getattr(self, "_joint_pub", None)
+        pub = self._joint_pub
         if pub is None:
             return
         with self._lock:
-            arm_name = getattr(self, "_arm_name", "left")
-            arm_id = getattr(self, "_arm_id", "armA")
+            arm_name = self._arm_name
+            arm_id = self._arm_id
         pub.publish(
             "follow_command", arm_name, q if valid else None,
             valid=valid, state=state, arm_id=arm_id,
@@ -583,9 +624,9 @@ class ArmFollowServer:
         return reply
 
     def _start_telemetry_thread(self) -> None:
-        if getattr(self, "_joint_pub", None) is None:
+        if self._joint_pub is None:
             return
-        t = getattr(self, "_telemetry_thread", None)
+        t = self._telemetry_thread
         if t is not None and t.is_alive():
             return
         t = threading.Thread(target=self._telemetry_loop, daemon=True,
@@ -612,10 +653,10 @@ class ArmFollowServer:
         last_ack_seq = getattr(ack, "status_seq", -1) if ack is not None else -1
 
         while not self._shutdown.is_set():
-            pub = getattr(self, "_joint_pub", None)
+            pub = self._joint_pub
             if pub is None:
                 return
-            if cond is not None:
+            if cond is not None and hasattr(cond, "__enter__"):
                 with cond:
                     if (getattr(ack, "status_seq", -1) == last_ack_seq
                             and getattr(ack, "_reader_error", None) is None):
@@ -630,8 +671,8 @@ class ArmFollowServer:
 
             now_s = _t.monotonic()
             with self._lock:
-                arm_name = getattr(self, "_arm_name", "left")
-                arm_id = getattr(self, "_arm_id", "armA")
+                arm_name = self._arm_name
+                arm_id = self._arm_id
 
             hw_seq, frame_ts_s, q, n_j, joint_fault, link_err = (
                 self._arm.read_feedback_frame()
@@ -701,13 +742,12 @@ class ArmFollowServer:
         """按需启动插值重发线程；已在跑或 __new__ 测试桩则幂等返回。"""
         if self._mode == "j":
             return
-        stop_evt = getattr(self, "_stream_stop", None)
+        stop_evt = self._stream_stop
         if stop_evt is None:
             return
-        shutdown_evt = getattr(self, "_shutdown", None)
-        if shutdown_evt is not None and shutdown_evt.is_set():
+        if self._shutdown is not None and self._shutdown.is_set():
             return
-        t = getattr(self, "_stream_thread", None)
+        t = self._stream_thread
         if t is not None and t.is_alive():
             return
         stop_evt.clear()
@@ -718,10 +758,10 @@ class ArmFollowServer:
 
     def _stop_stream(self, timeout: float = 1.0) -> None:
         """停止插值重发线程并等待退出（serve 退出 / 测试清理用）。"""
-        stop_evt = getattr(self, "_stream_stop", None)
+        stop_evt = self._stream_stop
         if stop_evt is not None:
             stop_evt.set()
-        t = getattr(self, "_stream_thread", None)
+        t = self._stream_thread
         if (t is not None and t.is_alive()
                 and t is not threading.current_thread()):
             t.join(timeout)
@@ -729,18 +769,7 @@ class ArmFollowServer:
 
     def _send_hardware_stream(self, mode: str, q7, dq7, kp, kd, sp: float) -> None:
         """串行化底层串口写操作（绝不在 self._lock 内调用，避免串口等待阻塞 ping/state）。"""
-        send_lock = getattr(self, "_send_lock", None)
-        if send_lock is None:
-            if mode == "j":
-                self._arm.move_j_stream(q7, sp=sp)
-            elif mode == "js":
-                self._arm.move_js_stream(q7, dq7)
-            elif mode == "jf":
-                self._arm.joint_follow_stream(q7, dq7, kp, kd)
-            else:
-                self._arm.send_mit_all(q7, kp, kd)
-            return
-        with send_lock:
+        def _dispatch():
             if mode == "j":
                 self._arm.move_j_stream(q7, sp=sp)
             elif mode == "js":
@@ -750,9 +779,15 @@ class ArmFollowServer:
             else:
                 self._arm.send_mit_all(q7, kp, kd)
 
+        if self._send_lock is None:
+            _dispatch()
+        else:
+            with self._send_lock:
+                _dispatch()
+
     def _stream_loop(self) -> None:
         while (not self._stream_stop.is_set()
-               and not getattr(self, "_shutdown", self._stream_stop).is_set()):
+               and (self._shutdown is None or not self._shutdown.is_set())):
             now = time.monotonic()
             with self._lock:
                 last_t = self._last_stream_t
@@ -807,22 +842,22 @@ class ArmFollowServer:
         仅当 hw_seq 实测推进且未过期时启用低通实测速度主动阻尼；
         任何离线常数桩（hw_seq 不变）或停滞帧会自动退化为纯开环惯量前馈。
         """
-        if getattr(self, "_no_slew_limit", False):
+        if self._no_slew_limit:
             return [0.0] * 7
-        fb_vel = getattr(self, "_fb_vel_est", None)
+        fb_vel = self._fb_vel_est
         if fb_vel is None or len(fb_vel) != 7:
             fb_vel = [0.0] * 7
             self._fb_vel_est = fb_vel
-        ddq_cmd = getattr(self, "_ddq_cmd", None)
+        ddq_cmd = self._ddq_cmd
         if ddq_cmd is None or len(ddq_cmd) != 7:
             ddq_cmd = [0.0] * 7
             self._ddq_cmd = ddq_cmd
 
         if fb_sample is not None:
             hw_seq, frame_ts_s, fb_q = fb_sample
-            last_seq = getattr(self, "_fb_last_seq", None)
-            last_ts = getattr(self, "_fb_last_ts", None)
-            last_q = getattr(self, "_fb_last_q", None)
+            last_seq = self._fb_last_seq
+            last_ts = self._fb_last_ts
+            last_q = self._fb_last_q
             if last_seq is None:
                 self._fb_last_seq = hw_seq
                 self._fb_last_ts = frame_ts_s
@@ -843,15 +878,15 @@ class ArmFollowServer:
                 self._fb_last_ts = frame_ts_s
                 self._fb_last_q = fb_q
 
-        last_ts = getattr(self, "_fb_last_ts", None)
+        last_ts = self._fb_last_ts
         fb_age = (now - last_ts) if last_ts is not None else 999.0
         fb_weight = 0.0
         if (
-            getattr(self, "_fb_verified", False)
+            self._fb_verified
             and last_ts is not None
             and -0.01 <= fb_age <= self.ACTIVE_FB_MAX_AGE
         ):
-            full_age = getattr(self, "ACTIVE_FB_FULL_AGE", self.ACTIVE_FB_MAX_AGE)
+            full_age = self.ACTIVE_FB_FULL_AGE
             if fb_age <= full_age or self.ACTIVE_FB_MAX_AGE <= full_age:
                 fb_weight = 1.0
             else:
@@ -863,7 +898,7 @@ class ArmFollowServer:
                 fb_vel[i] *= 0.8
 
         ext = max(0.0, min(1.0, (self._q_cmd[3] + 2.1) / 2.1))
-        fw_vel_max = getattr(self, "FW_JF_VEL_MAX", None)
+        fw_vel_max = self.FW_JF_VEL_MAX
         dq_sent = []
         for i in range(7):
             dq_ref = self._dq_cmd[i]
@@ -895,15 +930,13 @@ class ArmFollowServer:
     def _stream_tick(self, now: float, *, upstream_seq=None, resampled: bool = True):
         """推进一拍 slew 并在锁外下发硬件帧与 follow_command 遥测。返回 (did_attempt, err_str)。"""
         if resampled:
-            stop_evt = getattr(self, "_stream_stop", None)
-            if stop_evt is not None and stop_evt.is_set():
+            if self._stream_stop is not None and self._stream_stop.is_set():
                 return False, None
-            shutdown_evt = getattr(self, "_shutdown", None)
-            if shutdown_evt is not None and shutdown_evt.is_set():
+            if self._shutdown is not None and self._shutdown.is_set():
                 return False, None
         fb_sample = (
             self._read_cached_feedback()
-            if getattr(self, "_mode", None) == "jf" else None
+            if (self._mode == "jf" and not self._no_slew_limit) else None
         )
         with self._lock:
             if not self._following or self._mode == "j":
@@ -916,9 +949,9 @@ class ArmFollowServer:
                 self._command_target = None
                 self._last_stream_t = None
                 self._idle_timed_out = True
-                if getattr(self, "_dq_cmd", None) is not None:
+                if self._dq_cmd is not None:
                     self._dq_cmd[:] = [0.0] * 7
-                if getattr(self, "_ddq_cmd", None) is not None:
+                if self._ddq_cmd is not None:
                     self._ddq_cmd[:] = [0.0] * 7
                 return False, None
             dt = (self._stream_period if self._last_stream_t is None
@@ -929,14 +962,14 @@ class ArmFollowServer:
             kp = list(self._kp)
             kd = list(self._kd)
             sp = self._sp
-            holding = bool(getattr(self, "_holding", False))
-            if mode == "jf" and not holding:
+            holding = bool(self._holding)
+            if mode == "jf" and not holding and not self._no_slew_limit:
                 dq7 = self._compute_jf_stream_dq(now, kd, fb_sample)
             else:
                 dq7 = list(self._dq_cmd)
             up_seq = self._last_upstream_seq if upstream_seq is None else upstream_seq
-            up_ts_ns = getattr(self, "_last_upstream_mono_ns", None)
-            was_clamped = bool(getattr(self, "_command_clamped", False))
+            up_ts_ns = self._last_upstream_mono_ns
+            was_clamped = bool(self._command_clamped)
             self._command_clamped = False
 
         try:
@@ -944,7 +977,7 @@ class ArmFollowServer:
         except Exception as exc:
             err_text = str(exc)
             now_wall = time.time()
-            if now_wall - getattr(self, "_last_stream_err", 0.0) > 2.0:
+            if now_wall - self._last_stream_err > 2.0:
                 self._last_stream_err = now_wall
                 print(f"[真机] {mode} 帧被拒: {exc}", flush=True)
             self._emit_follow_cmd(
@@ -984,9 +1017,9 @@ class ArmFollowServer:
             now_mono = time.monotonic()
             with self._lock:
                 following = self._following
-                last_cmd_t = getattr(self, "_last_cmd_t", 0.0)
+                last_cmd_t = self._last_cmd_t
                 idle_expired = bool(
-                    getattr(self, "_idle_timed_out", False)
+                    self._idle_timed_out
                     or (last_cmd_t > 0.0 and (now_mono - last_cmd_t) > self.STREAM_IDLE_TIMEOUT)
                 )
             if (following and st is not None
@@ -1062,9 +1095,9 @@ class ArmFollowServer:
             fb_sample = self._read_cached_feedback()
             now_mono = time.monotonic()
             with self._lock:
-                last_cmd_t = getattr(self, "_last_cmd_t", 0.0)
+                last_cmd_t = self._last_cmd_t
                 was_idle_expired = bool(
-                    getattr(self, "_idle_timed_out", False)
+                    self._idle_timed_out
                     or (last_cmd_t > 0.0 and (now_mono - last_cmd_t) > self.STREAM_IDLE_TIMEOUT)
                 )
                 self._last_target = list(q7)   # 记录仿真下发的原始目标
@@ -1157,7 +1190,7 @@ class ArmFollowServer:
             send_err = None
             now_mono = time.monotonic()
             with self._lock:
-                q = (self._q_cmd if getattr(self, "_holding", False) else
+                q = (self._q_cmd if self._holding else
                      measured["q"] if measured["valid"] else self._q_cmd)
                 self._holding = True
                 self._idle_timed_out = False
@@ -1171,7 +1204,7 @@ class ArmFollowServer:
                 self._command_clamped = False
                 following = self._following
                 mode = self._mode
-                sp = getattr(self, "_sp", 0.5)
+                sp = self._sp
                 kp = list(self._kp)
                 kd = list(self._kd)
                 dq_zero = list(self._dq_cmd)
@@ -1281,7 +1314,7 @@ class ArmFollowServer:
         # 退出监听循环后: 先停插值重发线程, 再打断跟随并就地持位 (防塌臂), 最后结束进程
         self._stop_stream()
         self._interrupt_and_hold()
-        pub = getattr(self, "_joint_pub", None)
+        pub = self._joint_pub
         if pub is not None:
             pub.close()
         print("[服务] 已安全退出", flush=True)
@@ -1329,9 +1362,8 @@ class ArmFollowServer:
     def request_shutdown(self):
         """请求优雅关闭 (由信号处理函数调用, 线程安全)。"""
         self._shutdown.set()
-        stop_evt = getattr(self, "_stream_stop", None)
-        if stop_evt is not None:
-            stop_evt.set()
+        if self._stream_stop is not None:
+            self._stream_stop.set()
 
     def _interrupt_and_hold(self):
         """打断: 停止跟随并就地持位 (movej 到当前角, 固件增刚持位防塌臂)。"""
@@ -1347,7 +1379,7 @@ class ArmFollowServer:
             print(f"[真机] 打断持位失败: {e}", flush=True)
 
 
-def main():
+def build_arg_parser():
     p = argparse.ArgumentParser(description="LiteArm 七轴真机遥操跟随服务 (STM32 直连)")
     p.add_argument("--port", default="/dev/ttyACM0", help="STM32 USB CDC 串口")
     p.add_argument("--mode", choices=["jf", "js", "j", "mit"], default="jf",
@@ -1361,7 +1393,8 @@ def main():
     p.add_argument("--q-max", type=float, nargs=7, default=None)
     p.add_argument("--max-speed", type=float, nargs=7, default=None)
     p.add_argument("--max-accel", type=float, nargs=7, default=None)
-    p.add_argument("--no-slew-limit", dest="no_slew_limit", action="store_true", default=False,
+    p.add_argument("--no-slew-limit", dest="no_slew_limit", action="store_true",
+                   default=ArmFollowServer.DEFAULT_NO_SLEW_LIMIT,
                    help="放开 Follow 侧速度/加速度 slew 限幅，交由固件运动保护限幅（保留关节限位、hold 与断连看门狗，供对照测试）")
     p.add_argument("--slew-limit", dest="no_slew_limit", action="store_false",
                    help="启用 Follow 侧速度/加速度 slew 限幅（默认）")
@@ -1379,28 +1412,14 @@ def main():
                    help="可选本地 TCP JSON 行流广播地址（如 127.0.0.1:9102）")
     p.add_argument("--no-telemetry", action="store_true",
                    help="关闭实时关节角发布（real_measured / follow_command）")
-    args = p.parse_args()
+    return p
 
-    joint_pub = None
-    if not args.no_telemetry:
-        from joint_stream import AsyncJointPublisher, joints_topic
-        zenoh_ep = (args.telemetry_zenoh or "").strip()
-        use_zenoh = bool(zenoh_ep and zenoh_ep.lower() != "none")
-        if use_zenoh or args.telemetry_tcp:
-            eff_arm_id = args.arm_id or "armA"
-            joint_pub = AsyncJointPublisher(
-                arm_id=eff_arm_id,
-                zenoh_enabled=use_zenoh,
-                zenoh_mode=args.telemetry_zenoh_mode,
-                zenoh_connect=zenoh_ep if use_zenoh else (),
-                tcp_listen=args.telemetry_tcp,
-            ).start()
-            notes = []
-            if use_zenoh:
-                notes.append(f"zenoh={joints_topic(eff_arm_id)}")
-            if joint_pub.tcp_address:
-                notes.append(f"tcp={joint_pub.tcp_address[0]}:{joint_pub.tcp_address[1]}")
-            print(f"[真机] 关节角实时发布已启动（{'，'.join(notes)}）", flush=True)
+
+def main():
+    args = build_arg_parser().parse_args()
+
+    from joint_stream import start_joint_publisher_from_args
+    joint_pub = start_joint_publisher_from_args(args)
 
     default_arm = "right" if args.tcp_port == 9002 else "left"
     server = ArmFollowServer(args.port, args.mode, args.kp, args.kd, args.sp,

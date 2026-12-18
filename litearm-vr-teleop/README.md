@@ -30,7 +30,7 @@ Quest 3 controllers (~72 Hz)
       ▼
 litearm-vr-bridge ──zenoh litearm/v4/{arm}/vr_frame──▶ this repository (ws_echo_server.py)
       │  (default data source)                                │
-      │                          ├─ teleoperation semantics: velocity-style delta mapping
+      │                          ├─ teleoperation semantics: fixed grip anchor + adaptive filter + spatial deadband
       │                          ├─ IK: pybullet (default) / pinocchio + pink / exact
       │                          │
       │                          ├──▶ pybullet GUI window or RViz2 (view)
@@ -57,37 +57,36 @@ litearm-vr-bridge ──zenoh litearm/v4/{arm}/vr_frame──▶ this repository
 
 ## Features
 
-- **Four configurations**: single-arm upright (default,
-  `litearm_description.urdf`), single-arm horizontal side mount
-  (`litearm_side.urdf`), dual-arm side-mount column
+- **Four configurations**: single-arm horizontal side mount (**default**,
+  `robot.side: true`, `litearm_side.urdf`, left slot / left controller / `:9001`),
+  single-arm upright (`--upright` or `--no-side`, `litearm_description.urdf`,
+  right slot / right controller / `:9002`), dual-arm side-mount column
   (`dual_litearm_column_description`, mirrored left/right cooperation), and
   dual-arm upright (`dual_litearm_upright.urdf`, two independent vertical arms
   without a column; home and mapping reuse the single-arm upright baseline).
-- **Three IK backends** (factory `--ik pybullet`, the metavr default):
-  - `pybullet` (factory) — classic `calculateInverseKinematics`, light
-    dependencies, behaviour aligned with metavr (best effort: sends even when
-    not converged; no rest deadband; only the outer step limit is applied).
-  - `pin` — pinocchio + pink, **policy aligned with metavr's `PinkIk`**: layered
-    task stack (FrameTask + manipulability task + PostureTask), integrated per
-    tick until convergence, QP hard limits on position and velocity. This
-    repository supports dual arms where metavr does not.
-  - `exact` — exact task velocity (`exact_ik.py`). **No damping**: the twist is
-    either generated exactly at the hand's velocity or the arm holds in place;
-    **the gain is always 1 or 0 and never varies with pose**. The magnitude is
-    bounded by the joint-velocity box, and redundant DOF are used only when the
-    box forces it. Failures distinguish "box infeasible / residual too large /
-    Jacobian has no direction" and name the joint.
+- **Three IK backends** (factory `--ik pybullet`):
+  - `pybullet` (factory) — `calculateInverseKinematics` with shared fixed grip
+    anchor, adaptive 2-pole low-pass filtering, spatial hysteresis deadband,
+    physical joint velocity/acceleration limits, and non-invasive J4 pullback
+    re-seeding near extension singularities (`J4 > -18 deg`).
+  - `pin` — pinocchio + pink differential IK (FrameTask + optional manipulability
+    task + PostureTask, hard configuration/velocity bounds, bounded damped
+    fallback if QP fails). Supports both single and dual arms.
+  - `exact` — exact task velocity (`exact_ik.py`) inside the joint velocity box
+    with `bounded_task_velocity` damped fallback when infeasible, followed by the
+    shared tick velocity/acceleration limits.
 - **Real-arm following** (`--real`): solved joint angles are sent per frame over
-  TCP/JSON to `arm_follow_server`; `gripActive` edges map to `start` / `latch`.
-  The protocol matches both server versions in the follow repository.
+  TCP/JSON to `arm_follow_server`; `gripActive` edges map to `start` / `hold`
+  (without switching control mode), and the `A` button triggers explicit
+  smooth cosine homing.
 - **Dexterous hand / gripper** (`--hand` / `--gripper`): trigger edges drive the
   remote TCP service; press = fist/close, release = open. The hardware drivers
   live in `litearm-vr-follow`; this repository only sends commands.
 - **Two display backends**: pybullet's own 3D window (default, zero
-  dependencies) / RViz2 (needs ROS2, can overlay TF).
-- **Velocity-style delta teleoperation**: `gripActive` press = start/anchor,
-  release = pause; per-frame controller pose deltas drive the arm, and the arm
-  stops when the controller stops.
+  dependencies) / RViz2 (needs ROS2, can overlay TF), plus `none` (DIRECT).
+- **Fixed-anchor pose tracking**: `gripActive` press = start/anchor on current
+  measured joints and controller/TCP pose, release = `hold` (clear pursuit);
+  targets are tracked continuously at `sim.freq` without drift.
 
 ---
 
@@ -101,12 +100,12 @@ make smoke                   # smoke test (expects SMOKE TEST PASSED)
 ```
 
 > ROS2 Humble is needed only for RViz display (optional). See
-> [Environment setup](docs/environment-setup.md).
+> [Environment setup](teleop/docs/environment-setup.md).
 
 ### 2. Start the teleoperation service
 
 ```bash
-./launch/run_teleop_webxr.py    # one command (default: single-arm upright + pybullet IK + pybullet window, no real arm)
+./launch/run_teleop_webxr.py    # one command (default: single-arm side mount + pybullet IK + pybullet window, no real arm)
 make stop                        # stop
 ```
 
@@ -129,6 +128,7 @@ Launcher arguments map one-to-one to `--help` and are passed through:
 ./launch/run_teleop_webxr.py --real --gripper --gripper-remote 192.168.66.95:9003  # real arm + gripper
 ./launch/run_teleop_webxr.py --dual                        # dual-arm side-mount column
 ./launch/run_teleop_webxr.py --dual --upright               # dual-arm upright (two independent vertical arms)
+./launch/run_teleop_webxr.py --upright                     # single-arm upright (right controller / :9002)
 ./launch/run_teleop_webxr.py --ik exact --deadband-scale 0 # exact task velocity + deadband off
 ```
 
@@ -153,8 +153,9 @@ Priority: **command line > configuration file > factory constants in code**.
 Every boolean supports `--x` / `--no-x`, so a `true` in the file can still be
 turned off from the command line. Sections: `server` / `vr` (data source: Zenoh
 topic and session), `env` / `robot` (single/dual arm, side/upright), `tuning`
-(feel), `sim` (rates and limits), `mapping` (**calibration values**: three axis
-mappings), `pin_ik` / `exact_ik`, `real` / `effector` / `controller`.
+(feel and `tracking` limits), `sim` (rates and limits), `mapping` (**calibration
+values**: three axis mappings), `pin_ik` / `exact_ik`, `real` / `effector` /
+`controller`.
 
 Sections marked as "calibration values" were measured against the real arm; do
 not change them without recalibrating. For where to add a new option and the two
@@ -172,61 +173,23 @@ configuration file above).
 
 | Configuration | Command | Notes |
 |---|---|---|
-| **Single-arm upright** (default) | `./launch/run_teleop_webxr.py` | Right controller drives one arm |
-| Single-arm side mount | `--side` | A single **left** arm: occupies the left slot (left controller, real arm on `:9001`); home/mapping use the dual-arm side-mount left arm. When combined with `--dual`, the dual-arm mode wins |
+| **Single-arm side mount** (default) | `./launch/run_teleop_webxr.py` (`--side` on by default) | A single **left** arm: occupies the left slot (left controller, real arm on `:9001`); home/mapping use the dual-arm side-mount left arm |
+| Single-arm upright | `--upright` or `--no-side` | Right controller drives one vertical arm (real arm on `:9002`) |
 | Dual-arm side-mount column | `--dual` | Left/right controllers drive left/right arms (mirrored cooperation) |
 | Dual-arm upright (no column) | `--dual --upright` | Two independent vertical arms; home/mapping reuse the single-arm upright baseline, right arm mirrored |
 
 ### IK backends
 
-| Backend | Argument | Dependencies | Gain (hand -> arm) |
+| Backend | Argument | Dependencies | Characteristics |
 |---|---|---|---|
-| **pybullet** (default) | `--ik pybullet` | pybullet only | ~0.44–0.98 (see "Known defect" below) |
-| pinocchio + pink | `--ik pin` | `pin` / `pin-pink` / `qpsolvers` / `quadprog` | 0.9998 (integrated per tick until convergence) |
-| `exact` exact task velocity | `--ik exact` | none (pure NumPy) | **1.000**, or 0 (hold) |
-
-> **Known defect (pybullet backend)**: it uses absolute iterative IK with a
-> 3 mm / 0.05 rad acceptance tolerance, while the target is rebuilt every frame
-> from the **already-arrived pose**, so each frame's IK residual is discarded
-> permanently. Measured hand-to-arm delivery ratio is only **0.435 / 0.462 /
-> 0.480** (5 / 10 / 20 cm/s), i.e. moving the hand 10 cm moves the arm about
-> 4.4 cm. It is only a light-dependency fallback; use `pin` or `exact` for
-> responsive following.
+| **pybullet** (default) | `--ik pybullet` | pybullet only | `calculateInverseKinematics` driving the shared fixed-anchor TCP target + non-invasive J4 pullback re-seeding + shared physical velocity/accel clamping |
+| pinocchio + pink | `--ik pin` | `pin` / `pin-pink` / `qpsolvers` / `quadprog` | Integrated per tick until convergence; bounded damped fallback if QP fails |
+| `exact` exact task velocity | `--ik exact` | none (pure NumPy) | Solves exact velocity inside box when feasible, otherwise falls back continuously to `bounded_task_velocity` |
 
 ### Speed and step limits
 
-Two configuration keys (**not** command-line arguments), both in
-`teleop/config/teleop.yaml`:
-
-| Key | Factory | Purpose |
-|---|---|---|
-| `sim.max_step_rad` | `0.2` rad/frame (60 Hz => 12 rad/s) | Per-frame joint step cap, **prevents IK jumps**, independent of speed. Shared by `--ik pybullet` and `--ik pin` (metavr also clamps once after IK dispatch); the factory 0.2 is metavr's value. Under velocity-style deltas the clipped displacement is not made up; measured 0.08 reaches only 40–86% of a fast 5 cm wave |
-| `exact_ik.max_joint_vel` | `10.0` rad/s | **Used only by `--ik exact`** (velocity box = intersection with "travel/dt"). Note that metavr has no such quantity, which is why it lives in the `exact_ik:` section rather than global `sim:` |
-
-**Why limit speed**: first, to match the real arm. The real arm is held by
-`arm_follow_server`'s trapezoidal slew at `--max-speed 2.0` / `--max-accel 3.0`;
-without a simulation limit, a large wave "arrives instantly" in simulation while
-the real arm cannot keep up. Second, `--ik exact` derives its criterion from it:
-when the joint speed demanded by the hand exceeds the velocity box, the arm
-**holds in place** and prints `[持位][box]` (hold), stopping loudly instead of silently
-under-delivering.
-
-**Why limit the step**: a safety net independent of speed. When the seven-axis
-redundancy switches solutions or passes near a singularity, one frame's solution
-can jump by more than 1 rad; `sim.max_step_rad` flattens that jump.
-
-**To disable the speed bound**: raise `exact_ik.max_joint_vel` from the factory
-`10.0` to **`99.0`** (at 60 Hz, `99·dt ≈ 1.65 rad/frame`, far above any
-reachable joint step => equivalent to disabling). Note three prerequisites:
-
-- **`--ik pin` is unaffected**: its limit is pink's `VelocityLimit`
-  (`pin_ik.velocity_limit`, factory `1.0` = the URDF value); relax that too if
-  needed.
-- **It does not make the real arm faster**: the real chain has two more layers —
-  `arm_follow_server`'s `--max-speed` / `--max-accel` and the firmware/motor
-  limits. The only effect here is that **the simulation no longer holds because
-  of speed**: targets become more aggressive and the real arm still clips them.
-- **Do not also relax `sim.max_step_rad`**: it guards against jumps, not speed.
+- **`tracking.*` (`teleop/config/teleop.yaml`)**: governs shared Cartesian speed limits (`max_linear_velocity`, `max_angular_velocity`) and joint velocity/acceleration/braking caps (`max_joint_velocity`, `max_joint_acceleration`) applied across all active IK backends.
+- **`sim.max_step_rad` (`0.2` rad/frame)** and **`exact_ik.max_joint_vel` (`10.0` rad/s)**: candidate step cap per IK solve and exact-solver velocity box bound (`99.0` effectively disables only the exact-solver speed box bound without affecting real-arm follow slew).
 
 ### Display backends
 
@@ -268,19 +231,19 @@ it; it finds the metavr-arm environment itself. The complete table is in
 | `--zenoh-listen` | empty | Zenoh listening endpoints (default none: the local bridge already owns 7447) |
 | `--host` | `0.0.0.0` | WS listening address (with `--source ws`) |
 | `--port` | `8765` | WS listening port (with `--source ws`) |
-| `--dual` | off | Dual arm (default single-arm upright); with `--upright` dual-arm upright, otherwise dual-arm side-mount column |
-| `--upright` | off | With `--dual`: dual-arm upright (two independent vertical arms, no column); only meaningful with `--dual` |
-| `--side` | off | Single-arm side mount = single left arm (left controller, real arm on `:9001`; when combined with `--dual`, dual-arm wins) |
+| `--dual` | off | Dual arm (default single-arm side mount); with `--upright` dual-arm upright, otherwise dual-arm side-mount column |
+| `--upright` | off | Upright mode (single arm: upright right controller; with `--dual`: dual-arm upright without column) |
+| `--side` | on (`true` in YAML) | Single-arm side mount = single left arm (left controller, real arm on `:9001`; pass `--no-side` or `--upright` for single-arm upright; ignored when `--dual`) |
 | `--viewer` | `gui` | `gui` = pybullet window, `rviz` = RViz2 (needs ROS2), `none` = headless (DIRECT, no RViz2) |
-| `--ik` | `pybullet` | `pybullet` (factory, = metavr's `IK_BACKEND`) / `pin` / `exact` |
+| `--ik` | `pybullet` | `pybullet` (factory) / `pin` / `exact` |
 | `--tcp-offset X Y Z` | `0 0 0` | Tool offset in metres in the tool frame along the tool +z axis: offset of the controlled tool point from the tip link. **Factory `0 0 0` = control the flange directly**; with a gripper or dexterous hand set e.g. `0 0 0.18` to reach the grasp point |
-| `--deadband-scale` | `1.0` | Rest deadband threshold multiplier; `0` = off (**lets tracking noise through**). The factory value at 60 Hz equals 1.8 cm/s / 0.18 rad/s |
-| `--smooth-alpha` | `0.5` | EMA smoothing weight for new samples, in `(0, 1]`; `1.0` = no smoothing (most responsive, most jittery). Note that `0` freezes the arm |
-| `--resume-margin` | `1.0` | Hold hysteresis for `--ik exact` (`1.0` = naive rule) |
-| `--task-residual-tolerance` | `1e-3` | Residual ratio cap for `--ik exact` to decide "the task was generated" |
-| `--manip-weight` | `1e-2` | Manipulability task weight for `--ik pin` (pushes redundancy toward better-conditioned Jacobians, **preventing** singularities). Factory `1e-2` (metavr keeps this task always on); 0 disables it. Larger values compete with FrameTask |
-| `--control-frame` | `tool` | Frame in which rotation deltas are read: `tool` = end-effector local frame (factory/current) / `base_link` = base frame (rotates about **world axes**, same source as translation) |
-| `--base-link-signs X Y Z` | `-1 -1 1` | Per-axis rotation signs for `--control-frame base_link` (initial values borrowed from teleop-vr measurements; **not re-measured on this bench**) |
+| `--deadband-scale` | `1.0` | Spatial hysteresis deadband multiplier; `0` = off (**lets tracking noise through**). Factory thresholds: `t_in=0.15mm`, `t_out=0.30mm`, `r_in=1.5mrad`, `r_out=3.0mrad` |
+| `--smooth-alpha` | `0.35` | Base 60 Hz equivalent weight of the adaptive 2-pole critically damped filter, in `(0, 1]`; `1.0` = no filtering. `0` is rejected |
+| `--resume-margin` | `1.0` | Legacy compatibility parameter for `--ik exact` (continuous clamping uses no discrete switch hysteresis) |
+| `--task-residual-tolerance` | `1e-3` | Residual ratio cap for `--ik exact` exact-feasibility check |
+| `--manip-weight` | `0.0` | Manipulability task weight for `--ik pin` (pushes redundancy toward better-conditioned Jacobians); factory `0.0` |
+| `--control-frame` | `tool` | Frame in which rotation deltas are read: `tool` = end-effector local frame (factory/current) / `base_link` = base frame (rotates about **world axes**) |
+| `--base-link-signs X Y Z` | `-1 -1 1` | Per-axis rotation signs for `--control-frame base_link` (**not re-measured on this bench**) |
 | `--real` | off | Enable real-arm bridging |
 | `--real-left` / `--real-right` | `127.0.0.1:9001` / `:9002` | Follow service addresses for the left/right arm |
 | `--hand` | off | Enable the dexterous hand (trigger edge -> fist/open) |
@@ -294,17 +257,17 @@ it; it finds the metavr-arm environment itself. The complete table is in
 # Teleoperation service (data source defaults to zenoh; see --help for real/hand/gripper switches)
 python scripts/ws_echo_server.py --source zenoh --arm-id armA \
     --zenoh-mode peer --zenoh-connect tcp/127.0.0.1:7447 \
-    --viewer gui --ik pin [--dual] [--upright] [--side] [--no-ros] \
+    --viewer gui --ik pybullet [--dual] [--upright] [--side|--no-side] [--no-ros] \
     [--real --real-left 127.0.0.1:9001 --real-right 127.0.0.1:9002] \
     [--hand --hand-remote host:port] \
     [--gripper --gripper-remote host:port]
 
 # Headset connects directly to this machine (no bridge, no zenoh)
 python scripts/ws_echo_server.py --source ws --host 0.0.0.0 --port 8765 \
-    --viewer gui --ik pin [--no-ros]
+    --viewer gui --ik pybullet [--no-ros]
 
 # Pure simulation (no data source, includes --viewer / --ik / --dual / --upright / --side)
-python -m litearm_teleop.teleop_sim --dual --upright --viewer gui --ik pin
+python -m litearm_teleop.teleop_sim --dual --upright --viewer gui --ik pybullet
 ```
 
 ### Real-time joint angle streams, record/replay, and overlay diagnostics
@@ -338,19 +301,18 @@ python teleop/scripts/joint_telemetry_tool.py plot --in /tmp/joints.jsonl --html
 
 | Controller input | Behaviour |
 |---|---|
-| **gripActive pressed** | Start/anchor (records the current controller pose as reference) |
-| Move the controller while held | The arm follows (velocity-style delta mapping); with `REAL=1` it is also sent to the real arm |
-| **gripActive released** | Pause |
-| **trigger pressed** | Dexterous hand fist / gripper close (needs `HAND=1` / `GRIPPER=1`) |
+| **gripActive pressed** | Start/anchor (`start` against fresh measured joints, records current controller/TCP anchor) |
+| Move the controller while held | Continuous anchored pose tracking at `sim.freq`; with `--real` sent to `arm_follow_server` |
+| **gripActive released** | Hold/pause (`hold` clears pursuit without mode switching) |
+| **A button pressed** | Explicit smooth cosine homing back to home configuration |
+| **trigger pressed** | Dexterous hand fist / gripper close (needs `--hand` / `--gripper`) |
 | **trigger released** | Dexterous hand open / gripper open |
 
 The trigger is analogue: it counts as "pressed" only above a threshold, with
-debouncing to filter jitter.
+debouncing and minimum close duration to filter jitter.
 
-When stuck in a singularity: pause, return the controller to neutral, press
-`gripActive` again to re-anchor. (The `IK=pin` backend has LM damping and
-null-space regularisation, so it resists singularities much better than
-`pybullet`.)
+When approaching a singularity or unreachable region: release `gripActive`,
+return the controller to neutral, and press `gripActive` again to re-anchor.
 
 ---
 
@@ -359,18 +321,25 @@ null-space regularisation, so it resists singularities much better than
 ```
 litearm-vr-teleop/
 └── teleop/                            # teleoperation project: model descriptions + sources + launch/stop scripts
-    ├── docs/                          # architecture / environment / user guide / troubleshooting / development
-    ├── src/litearm_teleop/            # own sources: data source + teleoperation semantics + IK
-    │   ├── teleop_sim.py              # single/dual-arm semantics + axis-mapping constants + IK backend dispatch
+    ├── docs/                          # architecture / anchored-tracking / environment / user guide / troubleshooting / development
+    ├── config/teleop.yaml             # all configuration options & calibration constants
+    ├── src/litearm_teleop/            # own sources: config + data source + anchored target + IK + telemetry
+    │   ├── config.py                  # stdlib-only YAML subset loader
+    │   ├── pose_target.py             # AnchoredPoseTarget: fixed grip anchor, adaptive 2-pole LPF, spatial deadband
+    │   ├── teleop_sim.py              # single/dual-arm simulation + J4 pullback escape + shared velocity/accel clamping
     │   ├── vr_source.py               # VR data source: subscribes to the middle-layer zenoh vr_frame topic
+    │   ├── joint_stream.py            # async multi-stream joint telemetry publisher (Zenoh / TCP)
     │   ├── pin_ik.py                  # pinocchio + pink differential IK backend
-    │   └── exact_ik.py                # exact task-velocity backend (no damping, gain 1 or 0)
+    │   └── exact_ik.py                # exact task-velocity + bounded damped fallback backend
     ├── launch/
-    │   ├── run_teleop_webxr.py        # one-command launcher (standard library only; arguments replace the old environment variables)
+    │   ├── run_teleop_webxr.py        # one-command launcher (standard library only; arguments override teleop.yaml)
     │   └── stop_teleop.sh             # stop
     ├── scripts/
     │   ├── ws_echo_server.py          # teleoperation service (zenoh subscription or WS listener -> teleop_sim in-process)
     │   ├── real_arm_client.py         # real-arm bridge: joint angles -> arm_follow_server (TCP/JSON)
+    │   ├── joint_telemetry_tool.py    # record / replay / summary / overlay plot
+    │   ├── joint_subscribe_example.py # minimal joint stream subscriber example
+    │   ├── probe.py                   # per-stage diagnostic JSONL writer / attribution report
     │   ├── ros_joint_state.py         # ROS2 /joint_states publication (for RViz)
     │   └── decimate_meshes.py         # STL decimation (generates meshes_lowpoly)
     ├── models/                        # model descriptions (geometry source of truth, each an independent ROS2 package)
@@ -382,7 +351,7 @@ litearm-vr-teleop/
     │   └── dual_litearm_column_description/    # dual-arm URDF + STL: side-mount column / upright (no column),
     │                                          #   both variants reuse the same macro and mesh
     ├── environments/                  # conda environment definition + one-command rebuild
-    ├── tests/                         # smoke tests
+    ├── tests/                         # unit + PyBullet DIRECT integration tests
     └── Makefile  CHANGELOG.md
 ```
 
@@ -390,7 +359,7 @@ litearm-vr-teleop/
 
 ## Environment setup
 
-For a first deployment read [Environment setup](docs/environment-setup.md):
+For a first deployment read [Environment setup](teleop/docs/environment-setup.md):
 system requirements, dependency list, one-command install, and network mirrors.
 
 ```bash
@@ -430,8 +399,9 @@ make PY_ARM=~/myconda/envs/metavr-arm/bin/python smoke
 
 ## Documentation index
 
-- [Environment setup](docs/environment-setup.md) — system requirements / dependencies / installation / network mirrors
-- [Architecture](docs/architecture.md) — data flow / teleoperation semantics / coordinate mapping
-- [User guide](docs/user-guide.md) — daily operation and common questions
-- [Troubleshooting](docs/troubleshooting.md) — all field-proven pitfalls
-- [Development guide](docs/development.md) — layout / configuration knobs / model changes
+- [Environment setup](teleop/docs/environment-setup.md) — system requirements / dependencies / installation / network mirrors
+- [Anchored tracking](teleop/docs/anchored-tracking.md) — fixed grip-anchor tracking, adaptive filtering, and safety rules
+- [Architecture](teleop/docs/architecture.md) — data flow / teleoperation semantics / coordinate mapping
+- [User guide](teleop/docs/user-guide.md) — daily operation and common questions
+- [Troubleshooting](teleop/docs/troubleshooting.md) — all field-proven pitfalls
+- [Development guide](teleop/docs/development.md) — layout / configuration knobs / model changes

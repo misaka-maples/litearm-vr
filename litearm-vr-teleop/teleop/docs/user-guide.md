@@ -53,12 +53,13 @@ cp config/teleop.yaml config/my_arm.yaml   # edit this copy, leave the shipped f
 3. **Teleoperate**:
    | Action | Function |
    |---|---|
-   | Right controller `gripActive` pressed | Start / resume (re-anchor) |
-   | Right controller `gripActive` released | Pause |
-   | Move / rotate the controller | Drive the arm |
+   | Active controller `gripActive` pressed (`left` for default side mount; `right` for `--upright`/`--no-side`) | Start / anchor (`start`) |
+   | Active controller `gripActive` released | Hold / pause (`hold`) |
+   | Move / rotate the controller | Track the fixed grip anchor continuously |
+   | Active controller `A` button pressed | Explicit smooth cosine homing back to `home` |
    | Both grips released + hold the left menu button (or both thumbstick clicks) for 1.2 s | Recenter: rotate the tracking frame to the direction you face now |
    | Release and press `gripActive` again | Re-anchor in the new frame and resume |
-   | Trigger | Gripper (the simulation currently ignores it) |
+   | Trigger | Gripper / dexterous hand (needs `--gripper` or `--hand`; ignored in pure sim) |
 
 ## Recenter after turning to face a new direction
 
@@ -93,10 +94,10 @@ single/dual and upright/side mapping sets stay valid.
 |---|---|
 | Cannot connect over ws | Check the IP, that the PC and headset are on the same subnet, that the **bridge** is running, and port 8765 (this repository listens only with `--source ws`) |
 | The server runs but receives no frames | 1. Is the bridge running (the default source is the middle layer)? 2. Does `--arm-id` match the bridge's `ZENOH_ARM_ID` (a mismatch is silent and simply receives nothing)? 3. Does `--zenoh-connect` point at the bridge's listening endpoint (default `tcp/127.0.0.1:7447`)? 4. Does the terminal print `[诊断] 首帧原始数据`? As a fallback use `--source ws` and connect the headset directly, to confirm the headset is sending |
-| The arm does not move | Press `gripActive` first; the controller must be tracked (keep it in the headset's field of view) |
-| The arm is stuck | Release `gripActive` to pause, return the controller to neutral, press `gripActive` again to re-anchor; watch the terminal for `[持位]` warnings |
+| The arm does not move | Press the active controller's grip (`gripActive`, default `--side right`) first; the controller must be tracked (keep it in the headset's field of view) |
+| The arm is stuck | Release `gripActive` to pause, return the controller to neutral, press `gripActive` again to re-anchor; watch the terminal for IK, tracking, or singularity warnings |
 | After turning to face the monitor, forward/left/right feel rotated | Run the recenter gesture (both grips released, hold the left menu or both thumbstick clicks for 1.2 s), then re-press grip. Do not recalibrate `mapping.*` |
-| During large hand motions the arm stops and the terminal repeats `[持位]...[box]` | This is the designed `--ik exact` semantics: the joint speed required by the hand exceeds the box (the intersection of `exact_ik.max_joint_vel` and "travel / dt"), so the controller holds in place instead of delivering a partial result. The warning names whether the joint speed limit or the joint travel is active; the second half says whether the pose is near a singularity, so do not look for a singularity cause when `sigma_min` is normal. To stop later or remove the speed bound, adjust `exact_ik.max_joint_vel` in `config/teleop.yaml` |
+| During large hand motions (with `--ik exact`) the arm holds position | Under `--ik exact`, when required joint velocity exceeds `exact_ik.max_joint_vel` or approaches singularity, the solver holds position cleanly instead of applying a partial step. Increase `exact_ik.max_joint_vel` in `config/teleop.yaml` or use the default `--ik pin` solver |
 | Motion direction or mirroring is wrong | Adjust the `mapping` section of `config/teleop.yaml` (`axis_remap`, `translation_remap`, `rotation_signs`, `dual_*`) and restart (see `architecture.md`) |
 | Changes to `config/teleop.yaml` have no effect | 1. Check that the `[配置] <path>` line at startup points at the file you edited (`--config` selects another file); 2. the same item was also given on the command line, and the **command line wins**; 3. a misspelled key or wrong indentation silently falls back to the default; `make test-config` reports it |
 | Cannot connect after changing networks | Re-run `run_teleop_webxr.py` (it refreshes the IP), then reconnect the client |

@@ -104,7 +104,6 @@ class PinIKSolver:
         self.model.addFrame(pin.Frame(
             self._ee_frame, _f.parentJoint, _f.parentFrame, _f.placement,
             pin.FrameType.OP_FRAME))
-        self._frame_id = self.model.getFrameId(self._ee_frame)
 
         self.data = self.model.createData()
         self.nv = self.model.nv
@@ -157,15 +156,6 @@ class PinIKSolver:
                 print("[pin_ik] 操纵度任务构造失败, 已忽略: %s" % self._manip_err,
                       flush=True)
 
-    # ---------- 内部 ----------
-    def _frame_pose(self, q_pin):
-        """pinocchio FK 得到 ee frame 世界位姿 (pos[3], R[3,3])。"""
-        pin = self._pin
-        pin.forwardKinematics(self.model, self.data, q_pin)
-        pin.updateFramePlacements(self.model, self.data)
-        oMf = self.data.oMf[self._frame_id]
-        return np.asarray(oMf.translation, float), np.asarray(oMf.rotation, float)
-
     # ---------- 对外 ----------
     def set_position_limits(self, lower, upper):
         """Update Pink's configuration bounds for this arm."""
@@ -181,11 +171,6 @@ class PinIKSolver:
         # ConfigurationLimit omits spans up to 1e-10 rad. The caller's
         # bounded differential fallback can enforce these ranges.
         self._has_fixed_joint = bool(np.any(upper - lower <= 1e-10))
-
-    def fk(self, q_py_full):
-        """正运动学：pybullet 序全 q → ee 世界位姿 (pos, R)。"""
-        pos, Rot = self._frame_pose(np.asarray(q_py_full, float)[self._perm])
-        return pos, Rot
 
     def solve(self, q_py_full, pos_d, R_d, dt, info=None):
         """从种子出发逐拍积分到目标位姿（metavr 式），失败时交回当前最优构型。

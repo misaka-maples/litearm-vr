@@ -94,6 +94,8 @@ p.add_argument("--host")
 p.add_argument("--tcp-port", type=int)
 p.add_argument("--mode", choices=["jf", "js", "j", "mit"], default="jf")
 p.add_argument("--port", default="/dev/ttyACM0")
+p.add_argument("--no-slew-limit", action="store_true")
+p.add_argument("--slew-limit", action="store_false")
 p.parse_args()
 """
 
@@ -274,6 +276,15 @@ class PreflightTest(unittest.TestCase):
         check = find(self.run_checks(), "flags:follow_server")
         self.assertEqual(check.status, WARN)
         self.assertIn("--mode=jf", check.detail)
+
+    def test_flag_contract_accepts_no_slew_limit_flags(self) -> None:
+        for val, flag in (("1", "--no-slew-limit"), ("0", "--slew-limit")):
+            check = find(
+                self.run_checks(FOLLOW_SERVER_NO_SLEW_LIMIT=val),
+                "flags:follow_server",
+            )
+            self.assertEqual(check.status, OK)
+            self.assertIn(flag, check.detail)
 
     def test_flag_contract_skipped_for_custom_command(self) -> None:
         """FOLLOW_SERVER_CMD 换成非 .py 的东西时不该瞎报。"""

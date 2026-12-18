@@ -236,9 +236,36 @@ class Stm32FollowGainsTests(unittest.TestCase):
         self.assertNotIn("--no-slew-limit", out)
         self.assertIn("--stream-hz 200.0", out)
 
+        import argparse
         import follow_config
         argv_no_slew = follow_config.build_argv("arm_stm32", {"no_slew_limit": True}, [])
         self.assertEqual(argv_no_slew, ["--no-slew-limit"])
+        self.assertEqual(
+            follow_config.build_argv("arm_stm32", {"no_slew_limit": True}, ["--slew-limit"]),
+            [],
+        )
+
+        cls = _load_stm32_server_class()
+        tree = ast.parse((HERE / "arm_follow_server_stm32.py").read_text(encoding="utf-8"))
+        fn_node = next(
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "build_arg_parser"
+        )
+        ns = {"argparse": argparse, "ArmFollowServer": cls}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "arm_follow_server_stm32.py", "exec"), ns)
+        parser = ns["build_arg_parser"]()
+        self.assertFalse(parser.parse_args([]).no_slew_limit)
+        self.assertTrue(parser.parse_args(follow_config.build_argv("arm_stm32", {"no_slew_limit": True}, [])).no_slew_limit)
+        self.assertFalse(
+            parser.parse_args(
+                follow_config.build_argv("arm_stm32", {"no_slew_limit": True}, ["--slew-limit"]) + ["--slew-limit"]
+            ).no_slew_limit
+        )
+        self.assertTrue(
+            parser.parse_args(
+                follow_config.build_argv("arm_stm32", {"no_slew_limit": False}, ["--no-slew-limit"]) + ["--no-slew-limit"]
+            ).no_slew_limit
+        )
 
     def test_graded_gains_suppress_abrupt_high_speed_stop_oscillation(self):
         legacy = _simulate_abrupt_stop(kp=50.0, kd=2.0)

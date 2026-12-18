@@ -54,14 +54,18 @@ from litearm_teleop.vr_source import parse_endpoints  # noqa: E402
 # 出厂末端偏移量（米，本体系）= [0, 0, 0]，直接控制法兰（沿 tip link 的 +z）；
 # 装夹爪/灵巧手时可传如 0 0 0.18 延伸到抓取点。
 # **权威定义在 `src/litearm_teleop/teleop_sim.py` 的 `DEFAULT_TCP_OFFSET`**；本脚本
-# 只用标准库、不能 import 它，所以这里刻意重复一份，由 tests/test_teleop_sim.py
-# 的检查 [6] 守着两边不漂移。配置文件里的 tuning.tcp_offset 优先于它。
+# 只用标准库、不能 import 它，所以这里刻意重复一份，由 tests/test_config.py
+# 的检查 [5] 守着两边不漂移。配置文件里的 tuning.tcp_offset 优先于它。
 DEFAULT_TCP_OFFSET = (0.0, 0.0, 0.0)
 
-# 清理与端口检查针对的进程命令行子串。用 pgrep -f 匹配，故写成能在本脚本
+# 清理与端口检查针对的进程命令行子串与等待秒数。用 pgrep -f 匹配，故写成能在本脚本
 # 源码里原样出现也不误伤自己的字面量（本脚本自身命令行不含这些串）。
-STALE_PATTERNS = ("litearm_teleop.teleop_sim", "ws_echo_server",
-                  "robot_state_publisher", "rviz2")
+STALE_CLEANUP = (
+    ("litearm_teleop.teleop_sim", 2.0),
+    ("ws_echo_server", 1.0),
+    ("robot_state_publisher", 1.0),
+    ("rviz2", 1.0),
+)
 TEARDOWN_PATTERNS = ("robot_state_publisher", "rviz2", "ws_echo_server")
 
 
@@ -386,23 +390,22 @@ def parse_args(argv=None):
     tune = ap.add_argument_group("求解与手感")
     tune.add_argument("--ik", choices=["pin", "pybullet", "exact"],
                       help="pybullet=calculateInverseKinematics（出厂）/ "
-                           "pin=pinocchio+pink（metavr 策略）/ "
-                           "exact=精确任务速度（无阻尼，增益 1 或 0）")
+                           "pin=pinocchio+pink（抗奇异）/ "
+                           "exact=精确任务速度（不可行时受限阻尼跟随）")
     tune.add_argument("--tcp-offset", type=float, nargs=3, metavar=("X", "Y", "Z"),
                       help="末端偏移量(米，本体系)：控制的工具点相对 tip link 的偏移"
                            "（沿工具轴 +z）；传 0 0 0 = 直接控法兰")
     tune.add_argument("--deadband-scale", type=float, metavar="S",
                       help="静止死区阈值乘数；0=关掉死区（会放行追踪噪声）。"
-                           "出厂值在 60Hz 下等于平移 1.8cm/s、旋转 0.18rad/s")
+                           "出厂值 t_out=0.3mm / r_out=3mrad（空间滞回）")
     tune.add_argument("--smooth-alpha", type=float, metavar="A",
-                      help="位姿低通在60Hz下的新样本权重，取值 (0, 1]；1.0=不平滑")
+                      help="自适应二阶低通在60Hz下的基础响应权重，取值 (0, 1]；1.0=不平滑")
     tune.add_argument("--resume-margin", type=float, metavar="M",
-                      help="--ik exact 的持位滞回，1.0=朴素规则")
+                      help="--ik exact 兼容参数（出厂 1.0，连续限幅不使用开关滞回）")
     tune.add_argument("--task-residual-tolerance", type=float, metavar="T",
-                      help="--ik exact 判定「任务被产生」的残差比例上限")
+                      help="--ik exact 判定精确求解可行的残差比例上限")
     tune.add_argument("--manip-weight", type=float, metavar="W",
-                      help="--ik pin 的操纵度任务权重（把冗余推向雅可比更良态的构型，"
-                           "预防奇异）；0=关闭（出厂）。调大会牺牲工具精度")
+                      help="--ik pin 的操纵度任务权重；0=关闭（出厂），调大会牺牲工具精度")
     tune.add_argument("--control-frame", choices=["tool", "base_link"],
                       help="旋转增量读在哪个系：tool=末端局部系（出厂，现状）/ "
                            "base_link=基座系（绕世界轴转，与平移同源）")
@@ -592,10 +595,7 @@ def main(argv=None):
 
     try:
         # 逐条清残留，每条给它自己的回收时间（端口要等它真正释放）
-        for pattern, pause in (("litearm_teleop.teleop_sim", 2.0),
-                               ("ws_echo_server", 1.0),
-                               ("robot_state_publisher", 1.0),
-                               ("rviz2", 1.0)):
+        for pattern, pause in STALE_CLEANUP:
             if kill_matching([pattern], keep_pid=os.getpid()):
                 time.sleep(pause)
         if args.source == "ws" and port_in_use(args.port):
@@ -642,9 +642,9 @@ def main(argv=None):
         else:
             _log("  WS 监听: ws://%s:%d（头显直连本机）" % (args.host, args.port))
         _log("  模式: %s" % mode)
-        _log("  IK: %s" % {"pin": "pinocchio + pink 微分 IK（抗奇异/防关节跳变）",
-                           "pybullet": "pybullet calculateInverseKinematics（回退）",
-                           "exact": "精确任务速度（无阻尼，增益恒为 1 或 0）"}[args.ik])
+        _log("  IK: %s" % {"pybullet": "pybullet calculateInverseKinematics（出厂）",
+                           "pin": "pinocchio + pink 微分 IK（抗奇异/防关节跳变）",
+                           "exact": "精确任务速度（不可行时受限阻尼跟随）"}[args.ik])
         _log("  显示: %s" % {"rviz": "RViz2（RobotModel + TF，/joint_states）",
                             "none": "无窗口（DIRECT；由调用方自己显示）",
                             }.get(args.viewer,

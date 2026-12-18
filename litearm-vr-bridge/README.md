@@ -201,7 +201,8 @@ application subscribes to `litearm/v4/{arm}/vr_status`.
    occasional alarms. The `event.clear` action clears them explicitly.
 2. **Managed child processes are not restarted automatically.** Both teleop and
    the follow service drive the arm, so restarting them automatically could
-   power the arm or home it without an operator (teleop homes on the first grip press).
+   power or move the arm without an operator (holding grip immediately anchors
+   and drives the real arm).
    The bridge only reports `running/stopped/crashed`; keeping the bridge itself
    alive and restarting it on crashes is left to systemd.
 3. **3D preview uses `STATUS_HZ` rather than a second message channel.** The

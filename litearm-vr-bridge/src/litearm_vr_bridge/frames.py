@@ -10,8 +10,8 @@
       "rightController": { ... }
     }
 
-遥操只用右手（见 vr/teleop），所以 grip 语义取自 rightController；`recenter`
-是坐标系不连续点：桥把它当成需要重新握持的控制边沿报告给上位机。
+单臂侧装用左手、正装用右手、双臂均可（见 litearm-vr-teleop），因此 grip 取任一被跟踪手柄的
+`gripActive`；`recenter` 是坐标系不连续点：桥把它当成需要重新握持的控制边沿报告给上位机。
 """
 
 from __future__ import annotations

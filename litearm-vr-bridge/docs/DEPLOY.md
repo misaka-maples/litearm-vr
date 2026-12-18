@@ -214,11 +214,13 @@ branch of `bridge.handle_action`):
 2. Start `status_aggregator` (read-only polling → `vr_arm` / `vr_grip` on the
    bridge's zenoh endpoint; see DESIGN 4.4).
 3. Start `teleop` (8766) — with the real arm (`--real`) it first emits a yellow
-   warning event; teleop **does not home automatically** at startup, and only
-   the first grip press sends `movej` back to `q_home` before following.
+   warning event; teleop **does not home automatically** at startup, and holding
+   grip anchors to the arm's current joint posture (press button `A` on the
+   active controller to home).
 4. Open frame forwarding and send `start` to the follow service.
-4. The operator puts on the headset and presses the right grip to start
-   following.
+4. The operator puts on the headset and holds the active controller's grip (left
+   controller in default single side-mount mode, right in upright/dual mode) to
+   start following.
 
 > By default `up.sh` performs this step automatically only in **simulation**;
 > when the generated teleop command carries `--real`, it stops and asks you to

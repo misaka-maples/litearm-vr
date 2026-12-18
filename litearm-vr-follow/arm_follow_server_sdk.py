@@ -53,6 +53,19 @@ def _to7(v):
 class ArmFollowServer:
     """接收 VR JSON, 串行驱动 pylitearm.Arm 真机。"""
 
+    _holding = False
+    _following = False
+    _feedback_only = False
+    _explicit_arm = False
+    _explicit_arm_id = False
+    _arm_name = "left"
+    _arm_id = "armA"
+    _joint_pub = None
+    _telemetry_thread = None
+    _shutdown = None
+    _follow_thread = None
+    _last_upstream_seq = None
+
     def __init__(self, config=None, iface="can0", dry_run=False,
                  kp=None, kd=None, speed_limit=None, accel_limit=None,
                  sp=0.5, engage_sec=0.3, joint_publisher=None,
@@ -104,20 +117,20 @@ class ArmFollowServer:
         arm = msg.get("arm")
         arm_id = msg.get("arm_id")
         with self._lock:
-            if not getattr(self, "_explicit_arm", False) and arm in ("left", "right"):
+            if not self._explicit_arm and arm in ("left", "right"):
                 self._arm_name = arm
-            if (not getattr(self, "_explicit_arm_id", False)
+            if (not self._explicit_arm_id
                     and isinstance(arm_id, str) and arm_id.strip()):
                 self._arm_id = arm_id.strip()
 
     def _emit_follow_cmd(self, q, *, valid: bool, state: str,
                          upstream_seq=None, meta=None) -> None:
-        pub = getattr(self, "_joint_pub", None)
+        pub = self._joint_pub
         if pub is None:
             return
         with self._lock:
-            arm_name = getattr(self, "_arm_name", "left")
-            arm_id = getattr(self, "_arm_id", "armA")
+            arm_name = self._arm_name
+            arm_id = self._arm_id
         pub.publish(
             "follow_command", arm_name, q if valid else None,
             valid=valid, state=state, arm_id=arm_id,
@@ -135,9 +148,9 @@ class ArmFollowServer:
         return reply
 
     def _start_telemetry_thread(self) -> None:
-        if getattr(self, "_joint_pub", None) is None:
+        if self._joint_pub is None:
             return
-        t = getattr(self, "_telemetry_thread", None)
+        t = self._telemetry_thread
         if t is not None and t.is_alive():
             return
         t = threading.Thread(target=self._telemetry_loop, daemon=True,
@@ -154,18 +167,18 @@ class ArmFollowServer:
         last_fresh_s = None
         last_bad_state = None
         last_bad_emit_s = -1e9
-        shutdown = getattr(self, "_shutdown", None)
+        shutdown = self._shutdown
 
         while shutdown is None or not shutdown.is_set():
-            pub = getattr(self, "_joint_pub", None)
+            pub = self._joint_pub
             if pub is None:
                 return
             if shutdown is not None and shutdown.wait(0.005):
                 return
             now_s = _t.monotonic()
             with self._lock:
-                arm_name = getattr(self, "_arm_name", "left")
-                arm_id = getattr(self, "_arm_id", "armA")
+                arm_name = self._arm_name
+                arm_id = self._arm_id
 
             disconnected_val = getattr(globals().get("ArmState", None),
                                        "DISCONNECTED", "disconnected")
@@ -270,7 +283,7 @@ class ArmFollowServer:
             if self._q_target is None:
                 return None          # joint_follow 用当前 q_cmd 持位
             q_out = list(self._q_target)
-            up_seq = getattr(self, "_last_upstream_seq", None)
+            up_seq = self._last_upstream_seq
         self._emit_follow_cmd(q_out, valid=True, state="ok", upstream_seq=up_seq)
         return (q_out, None)
 
@@ -368,7 +381,7 @@ class ArmFollowServer:
             with self._lock:
                 # None means the SDK provider holds its actual current command,
                 # not the previous remote target. Do not stop/restart the loop.
-                if not getattr(self, "_holding", False):
+                if not self._holding:
                     self._q_target = list(measured["q"]) if measured["valid"] else None
                 self._holding = True
             self._emit_follow_cmd(None, valid=False, state="hold")
@@ -485,26 +498,8 @@ def main():
                    help="关闭实时关节角发布（real_measured / follow_command）")
     args = p.parse_args()
 
-    joint_pub = None
-    if not args.no_telemetry:
-        from joint_stream import AsyncJointPublisher, joints_topic
-        zenoh_ep = (args.telemetry_zenoh or "").strip()
-        use_zenoh = bool(zenoh_ep and zenoh_ep.lower() != "none")
-        if use_zenoh or args.telemetry_tcp:
-            eff_arm_id = args.arm_id or "armA"
-            joint_pub = AsyncJointPublisher(
-                arm_id=eff_arm_id,
-                zenoh_enabled=use_zenoh,
-                zenoh_mode=args.telemetry_zenoh_mode,
-                zenoh_connect=zenoh_ep if use_zenoh else (),
-                tcp_listen=args.telemetry_tcp,
-            ).start()
-            notes = []
-            if use_zenoh:
-                notes.append(f"zenoh={joints_topic(eff_arm_id)}")
-            if joint_pub.tcp_address:
-                notes.append(f"tcp={joint_pub.tcp_address[0]}:{joint_pub.tcp_address[1]}")
-            print(f"[真机] 关节角实时发布已启动（{'，'.join(notes)}）", flush=True)
+    from joint_stream import start_joint_publisher_from_args
+    joint_pub = start_joint_publisher_from_args(args)
 
     default_arm = "right" if args.tcp_port == 9002 else "left"
     server = ArmFollowServer(args.config, args.iface, args.dry_run,
