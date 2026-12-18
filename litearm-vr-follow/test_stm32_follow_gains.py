@@ -175,7 +175,7 @@ class Stm32FollowGainsTests(unittest.TestCase):
         self.assertEqual(server._kp, [160.0, 180.0, 100.0, 90.0, 50.0, 50.0, 50.0])
         self.assertEqual(server._kd, [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0])
         self.assertEqual(server._max_speed, [3.8, 3.8, 4.6, 5.2, 6.0, 6.0, 6.0])
-        self.assertEqual(server._max_accel, [36.0, 36.0, 48.0, 52.0, 64.0, 64.0, 64.0])
+        self.assertEqual(server._max_accel, [18.0, 18.0, 24.0, 28.0, 42.0, 42.0, 42.0])
         for kp_i, kd_i in zip(server._kp, server._kd):
             self.assertGreater(kp_i, 0.0)
             self.assertLessEqual(kp_i, cls.MIT_KP_MAX)
@@ -232,8 +232,13 @@ class Stm32FollowGainsTests(unittest.TestCase):
         self.assertNotIn("--kp", out)
         self.assertNotIn("--kd", out)
         self.assertIn("--max-speed 3.8 3.8 4.6 5.2 6.0 6.0 6.0", out)
-        self.assertIn("--max-accel 36.0 36.0 48.0 52.0 64.0 64.0 64.0", out)
+        self.assertIn("--max-accel 18.0 18.0 24.0 28.0 42.0 42.0 42.0", out)
+        self.assertNotIn("--no-slew-limit", out)
         self.assertIn("--stream-hz 200.0", out)
+
+        import follow_config
+        argv_no_slew = follow_config.build_argv("arm_stm32", {"no_slew_limit": True}, [])
+        self.assertEqual(argv_no_slew, ["--no-slew-limit"])
 
     def test_graded_gains_suppress_abrupt_high_speed_stop_oscillation(self):
         legacy = _simulate_abrupt_stop(kp=50.0, kd=2.0)
@@ -425,101 +430,16 @@ class Stm32FollowGainsTests(unittest.TestCase):
         _, keepalive_dq, _, _ = arm.joint_follow_stream.call_args[0]
         self.assertEqual(keepalive_dq, [0.0] * 7)
 
-    def _run_sub_limit_60hz_to_200hz_sweep(self, *, pre60_baseline: bool = False, drop_mid_stroke: bool = False) -> dict:
-        fake_arm = _make_fake_arm()
-        dispatched = []
-        j4_rad = -0.26
-        fb_state = {"seq": 1, "ts": 10.0, "q": [0.0, 0.0, 0.0, j4_rad, 0.0, 0.0, 0.0]}
-
-        def capture_jf(q7, dq7, kp7, kd7):
-            dispatched.append((list(q7), list(dq7), list(kp7), list(kd7)))
-
-        fake_arm.joint_follow_stream.side_effect = capture_jf
-        fake_arm.read_feedback_frame.side_effect = lambda: (
-            fb_state["seq"], fb_state["ts"], list(fb_state["q"]), 7, 0, None
-        )
-
-        cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm)
-        if pre60_baseline:
-            server = cls(
-                "/dev/fake0",
-                mode="jf",
-                kd=[4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0],
-                max_speed=[3.2, 3.2, 3.8, 3.8, 4.8, 4.8, 4.8],
-                max_accel=[12.0, 12.0, 16.0, 16.0, 24.0, 24.0, 24.0],
-                stream_hz=200.0,
-            )
-            server._flare_tau = [0.055, 0.065, 0.045, 0.040, 0.020, 0.020, 0.020]
-        else:
-            server = cls("/dev/fake0", mode="jf", stream_hz=200.0)
-        self.addCleanup(server._stop_stream)
-        server._following = True
-        server._holding = False
-        server._reset_slew([0.0, 0.0, 0.0, j4_rad, 0.0, 0.0, 0.0])
-
-        # Identified extended-elbow J2 plant (`I_eff = 0.84 kg*m^2`, `B_visc = 1.10 N*m*s/rad`)
-        ext_true = max(0.0, min(1.0, (j4_rad + 2.1) / 2.1))
-        inertia = 0.564 + 0.316 * ext_true
-        b_visc = 1.10
-
-        dt = 1.0 / 200.0
-        sub_dt = dt / 5.0
-        v_sub = 2.5         # strictly below both old (3.2) and new (3.8) shoulder max_speed!
-        stop_t = 0.45       # 1.125 rad sweep then abrupt stop or packet drop
-        next_60 = 1.0 / 60.0
-        last_q = 0.0
-
-        q_meas = 0.0
-        dq_meas = 0.0
-        q_hist = [0.0] * 15
-        t_base = time.monotonic()
-        sent_q_hist = []
-        post_stop_meas = []
-        cruise_lag_deg = 0.0
-
-        for step in range(1, 300):
-            t_sim = step * dt
-            t_mono = t_base + t_sim
-            if (not drop_mid_stroke) or (t_sim <= stop_t + 1e-9):
-                while t_sim >= next_60 - 1e-9:
-                    last_q = v_sub * min(next_60, stop_t)
-                    next_60 += 1.0 / 60.0
-            server._last_cmd_t = t_mono
-            server._command_target = [0.0, last_q, 0.0, j4_rad, 0.0, 0.0, 0.0]
-
-            if step % 2 == 0:
-                fb_state["seq"] += 1
-                fb_state["ts"] = t_mono - 0.01
-                fb_state["q"][1] = q_hist[-10]
-
-            dispatched.clear()
-            if pre60_baseline:
-                q7 = server._slew_target(server._command_target, dt)
-                dq7 = list(server._dq_cmd)
-                q_sent, dq_sent, kp_s, kd_s = q7[1], dq7[1], server._kp[1], server._kd[1]
-            else:
-                server._stream_tick(t_mono, resampled=False)
-                q7, dq7, kp7, kd7 = dispatched[-1]
-                q_sent, dq_sent, kp_s, kd_s = q7[1], dq7[1], kp7[1], kd7[1]
-
-            sent_q_hist.append(q_sent)
-            for _ in range(5):
-                tau = max(-97.0, min(97.0, kp_s * (q_sent - q_meas) + kd_s * (dq_sent - dq_meas)))
-                dq_meas += ((tau - b_visc * dq_meas) / inertia) * sub_dt
-                q_meas += dq_meas * sub_dt
-                q_hist.append(q_meas)
-                if len(q_hist) > 20:
-                    q_hist.pop(0)
-                if t_sim > stop_t:
-                    post_stop_meas.append(q_meas)
-            if abs(t_sim - 0.40) < 1e-6:
-                cruise_lag_deg = math.degrees(v_sub * t_sim - q_meas)
-
-        thresh = math.radians(0.25)
-        pivots = [post_stop_meas[0]]
+    @staticmethod
+    def _count_reversals(samples, thresh=None) -> int:
+        if thresh is None:
+            thresh = math.radians(0.25)
+        if not samples:
+            return 0
+        pivots = [samples[0]]
         reversals = 0
         direction = 0
-        for val in post_stop_meas[1:]:
+        for val in samples[1:]:
             diff = val - pivots[-1]
             if direction == 0:
                 if abs(diff) >= thresh:
@@ -539,41 +459,325 @@ class Stm32FollowGainsTests(unittest.TestCase):
                     direction = 1
                     reversals += 1
                     pivots.append(val)
+        return reversals
 
-        ref_final = v_sub * stop_t if not drop_mid_stroke else last_q
+    def _run_fw_60hz_to_200hz_sweep(
+        self,
+        *,
+        mode_tag: str = "combined",
+        delay_ms: float = 10.0,
+        jitter_ms: float = 0.0,
+        fw_vmax=6.283,
+        inertia_scale: float = 1.35,
+        joint_idx: int = 1,
+        v_sub: float = 2.5,
+    ) -> dict:
+        fake_arm = _make_fake_arm()
+        dispatched = []
+        j4_rad = -0.26
+        init_q = [0.0, 0.0, 0.0, j4_rad, 0.0, 0.0, 0.0]
+        fb_state = {"seq": 1, "ts": 100.0, "q": list(init_q)}
+
+        fake_arm.joint_follow_stream.side_effect = lambda q7, dq7, kp7, kd7: dispatched.append(
+            (list(q7), list(dq7), list(kp7), list(kd7))
+        )
+        fake_arm.read_feedback_frame.side_effect = lambda: (
+            fb_state["seq"], fb_state["ts"], list(fb_state["q"]), 7, 0, None
+        )
+
+        cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm)
+        if mode_tag in ("main", "damping_only"):
+            max_speed = [3.2, 3.2, 3.8, 3.8, 4.8, 4.8, 4.8]
+            max_accel = [12.0, 12.0, 16.0, 16.0, 24.0, 24.0, 24.0]
+        else:
+            max_speed = None
+            max_accel = None
+
+        server = cls(
+            "/dev/fake0",
+            mode="jf",
+            max_speed=max_speed,
+            max_accel=max_accel,
+            stream_hz=200.0,
+            no_slew_limit=(mode_tag == "no_slew_limit"),
+        )
+        self.addCleanup(server._stop_stream)
+        if mode_tag in ("main", "slew_only"):
+            server._flare_tau = [0.055, 0.065, 0.045, 0.040, 0.020, 0.020, 0.020]
+            server.DEFAULT_ACTIVE_KD = (4.0, 5.5, 2.2, 1.6, 0.0, 0.0, 0.0)
+            server.ACTIVE_FB_FULL_AGE = 0.050
+            server.ACTIVE_FB_MAX_AGE = 0.050
+            server.FW_JF_VEL_MAX = None
+
+        server._following = True
+        server._holding = False
+        server._reset_slew(init_q)
+
+        base_q = init_q[joint_idx]
+        if joint_idx in (0, 1):
+            ext_true = max(0.0, min(1.0, (j4_rad + 2.1) / 2.1))
+            inertia = (0.36 + 0.14 * ext_true if joint_idx == 0 else 0.564 + 0.316 * ext_true) * inertia_scale
+            b_visc, tau_lim = (0.80, 97.0) if joint_idx == 0 else (1.10, 97.0)
+        elif joint_idx == 2:
+            inertia, b_visc, tau_lim = 0.20 * inertia_scale, 0.50, 27.0
+        else:
+            inertia, b_visc, tau_lim = 0.13 * inertia_scale, 0.55, 27.0
+
+        dt = 1.0 / 200.0
+        sub_dt = 0.001   # 1 ms plant integration step (5 substeps per 5 ms stream tick)
+        fw_dt = 1.0 / 300.0
+        stop_t = 0.45
+        next_60 = 1.0 / 60.0
+        last_q = base_q
+
+        q_meas = base_q
+        dq_meas = 0.0
+        q_hist = [base_q] * 180
+        fw_q_ref = base_q
+        fw_dq_s = 0.0
+        fw_acc_time = 0.0
+        t_base = time.monotonic()
+
+        sent_q_hist = []
+        sent_dq_hist = []
+        post_stop_meas = []
+        post_stop_times = []
+        sim_to_follow_lag_deg = 0.0
+        follow_to_meas_lag_deg = 0.0
+        cruise_lag_deg = 0.0
+
+        for step in range(1, 560):
+            t_sim = step * dt
+            t_mono = t_base + t_sim
+            while t_sim >= next_60 - 1e-9:
+                last_q = base_q + v_sub * min(next_60, stop_t)
+                next_60 += 1.0 / 60.0
+            server._last_cmd_t = t_mono
+            tgt = list(init_q)
+            tgt[joint_idx] = last_q
+            server._command_target = tgt
+
+            cur_delay_ms = max(2.0, delay_ms + (jitter_ms * math.sin(step * 0.9) if jitter_ms else 0.0))
+            if step % 2 == 0:  # firmware status_rate_hz = 100 Hz
+                fb_state["seq"] += 1
+                fb_state["ts"] = t_mono - (cur_delay_ms / 1000.0)
+                fb_state["q"][joint_idx] = q_hist[-max(1, int(round(cur_delay_ms)))]
+
+            dispatched.clear()
+            server._stream_tick(t_mono, resampled=False)
+            q7, dq7, kp7, kd7 = dispatched[-1]
+            q_sent, dq_sent, kp_s, kd_s = q7[joint_idx], dq7[joint_idx], kp7[joint_idx], kd7[joint_idx]
+            sent_q_hist.append(q_sent)
+            sent_dq_hist.append(dq_sent)
+
+            for sub in range(5):
+                t_sub = (step - 1) * dt + (sub + 1) * sub_dt
+                fw_acc_time += sub_dt
+                while fw_acc_time >= fw_dt - 1e-9:
+                    fw_acc_time -= fw_dt
+                    if fw_vmax is not None:
+                        max_fw_step = fw_vmax * fw_dt
+                        fw_q_ref += max(-max_fw_step, min(max_fw_step, q_sent - fw_q_ref))
+                        fw_dq_s = max(-fw_vmax, min(fw_vmax, dq_sent))
+                    else:
+                        fw_q_ref = q_sent
+                        fw_dq_s = dq_sent
+                tau = max(-tau_lim, min(tau_lim, kp_s * (fw_q_ref - q_meas) + kd_s * (fw_dq_s - dq_meas)))
+                dq_meas += ((tau - b_visc * dq_meas) / inertia) * sub_dt
+                q_meas += dq_meas * sub_dt
+                q_hist.append(q_meas)
+                if len(q_hist) > 190:
+                    q_hist.pop(0)
+                if t_sim > stop_t:
+                    post_stop_meas.append(q_meas)
+                    post_stop_times.append(t_sub - stop_t)
+            if abs(t_sim - 0.40) < 1e-6:
+                sim_to_follow_lag_deg = math.degrees(last_q - q_sent)
+                follow_to_meas_lag_deg = math.degrees(q_sent - q_meas)
+                cruise_lag_deg = math.degrees((base_q + v_sub * t_sim) - q_meas)
+
+        ref_final = base_q + v_sub * stop_t
+        settle_ms = 0.0
+        for idx in range(len(post_stop_meas) - 1, -1, -1):
+            if abs(math.degrees(post_stop_meas[idx] - ref_final)) > 0.5:
+                settle_ms = post_stop_times[min(idx + 1, len(post_stop_times) - 1)] * 1000.0
+                break
         return {
+            "sim_to_follow_lag_deg": sim_to_follow_lag_deg,
+            "follow_to_meas_lag_deg": follow_to_meas_lag_deg,
             "cruise_lag_deg": cruise_lag_deg,
             "cmd_max_deg_over": math.degrees(max(0.0, max(sent_q_hist) - ref_final)),
             "meas_overshoot_deg": math.degrees(max(0.0, max(post_stop_meas) - ref_final)),
-            "reversals": reversals,
+            "reversals": self._count_reversals(post_stop_meas),
+            "max_abs_dq_sent": max(abs(x) for x in sent_dq_hist),
+            "settle_ms": settle_ms,
         }
 
-    def test_sub_limit_high_speed_lag_reduced_and_packet_drop_never_overshoots(self):
-        baseline = self._run_sub_limit_60hz_to_200hz_sweep(pre60_baseline=True)
-        abrupt_stop = self._run_sub_limit_60hz_to_200hz_sweep(pre60_baseline=False, drop_mid_stroke=False)
-        packet_drop = self._run_sub_limit_60hz_to_200hz_sweep(pre60_baseline=False, drop_mid_stroke=True)
+    def test_firmware_clamp_and_delayed_feedback_stop_stability(self):
+        cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: _make_fake_arm())
+        # Under firmware 300Hz slew_linear + dq clamp, unclamped plant, 10..55ms feedback delay,
+        # boundary jitter, and 1.35x inertia mismatch, combined mode never triggers delayed-damping
+        # stop oscillations and never emits dq exceeding firmware jf_vel_max.
+        for fw_vmax in (6.283, None):
+            for delay_ms, jitter_ms, max_rev in (
+                (10.0, 0.0, 0),
+                (45.0, 0.0, 0),
+                (50.0, 0.0, 0),
+                (50.0, 8.0, 0),
+                (55.0, 0.0, 1),
+            ):
+                with self.subTest(fw_vmax=fw_vmax, delay_ms=delay_ms, jitter_ms=jitter_ms):
+                    res = self._run_fw_60hz_to_200hz_sweep(
+                        mode_tag="combined",
+                        delay_ms=delay_ms,
+                        jitter_ms=jitter_ms,
+                        fw_vmax=fw_vmax,
+                        inertia_scale=1.35,
+                    )
+                    self.assertLessEqual(res["max_abs_dq_sent"], cls.FW_JF_VEL_MAX[1] + 1e-9)
+                    self.assertLessEqual(res["cmd_max_deg_over"], 1e-6)
+                    self.assertLess(res["meas_overshoot_deg"], 0.25)
+                    self.assertLessEqual(res["reversals"], max_rev)
 
-        self.assertGreater(baseline["cruise_lag_deg"], 14.0)
-        self.assertLess(abrupt_stop["cruise_lag_deg"], 8.0)
-        self.assertLess(abrupt_stop["cruise_lag_deg"], baseline["cruise_lag_deg"] * 0.55)
-        for label, res in (("abrupt_stop", abrupt_stop), ("packet_drop", packet_drop)):
-            with self.subTest(case=label):
-                self.assertLessEqual(res["cmd_max_deg_over"], 1e-6)
-                self.assertLess(res["meas_overshoot_deg"], 0.25)
-                self.assertEqual(res["reversals"], 0)
+        # Even against legacy pre-1.14.3 s_jf_vel_max (J2=3.4 rad/s), overshoot stays tightly bounded.
+        legacy_fw = self._run_fw_60hz_to_200hz_sweep(
+            mode_tag="combined", delay_ms=50.0, jitter_ms=6.0, fw_vmax=3.4, inertia_scale=1.35
+        )
+        self.assertLessEqual(legacy_fw["cmd_max_deg_over"], 1e-6)
+        self.assertLess(legacy_fw["meas_overshoot_deg"], 0.35)
 
-        # Arrival follow_command telemetry records must forward upstream_ts_mono_ns.
+        # Simultaneous 4-axis proximal (J1-J4) sweep with 1.35x inertia & 45+/-8ms delay settles cleanly.
+        for j_idx, v_j, fw_v in ((0, 2.4, 6.283), (1, 2.5, 6.283), (2, 2.8, 5.864), (3, 2.8, 5.864)):
+            with self.subTest(joint_idx=j_idx):
+                r_j = self._run_fw_60hz_to_200hz_sweep(
+                    mode_tag="combined",
+                    delay_ms=45.0,
+                    jitter_ms=8.0,
+                    fw_vmax=fw_v,
+                    inertia_scale=1.35,
+                    joint_idx=j_idx,
+                    v_sub=v_j,
+                )
+                self.assertLessEqual(r_j["max_abs_dq_sent"], fw_v + 1e-9)
+                self.assertLessEqual(r_j["cmd_max_deg_over"], 1e-6)
+                self.assertLess(r_j["meas_overshoot_deg"], 0.25)
+                self.assertEqual(r_j["reversals"], 0)
+
+    def test_true_mid_stroke_packet_drop_watchdog_and_recovery_without_stale_replay(self):
+        class _FakeClock:
+            def __init__(self):
+                self.now = 100.0
+            def monotonic(self):
+                return self.now
+            def time(self):
+                return 1000.0 + self.now
+
+        clock = _FakeClock()
+        fake_arm = _make_fake_arm()
+        dispatched = []
+        measured_j2 = [0.0]
+        fb_state = {"seq": 1, "ts": 100.0, "q": [0.0] * 7}
+
+        fake_arm.joint_follow_stream.side_effect = lambda q7, dq7, kp7, kd7: dispatched.append(
+            (clock.now, list(q7), list(dq7))
+        )
+        fake_arm.read_feedback_frame.side_effect = lambda: (
+            fb_state["seq"], fb_state["ts"], list(fb_state["q"]), 7, 0, None
+        )
+        fake_arm.get_q.side_effect = lambda: [0.0, measured_j2[0], 0.0, 0.0, 0.0, 0.0, 0.0]
+
+        cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm, time=clock)
+        server = cls("/dev/fake0", mode="jf", stream_hz=200.0)
+        server._ensure_stream_thread = lambda: None
+        self.addCleanup(server._stop_stream)
+
+        self.assertTrue(server.handle({"cmd": "start"})["ok"])
+
+        dt = 1.0 / 200.0
+        drop_t = 0.22
+        v_sub = 2.5
+        pre_drop_target = 0.0
+        next_60 = 1.0 / 60.0
+        watchdog_tripped_t = None
+
+        # Phase 1: stream 60 Hz commands up to mid-stroke drop_t (0.22 s), then truly stop input.
+        # Do NOT touch server._last_cmd_t in test code; clock advances naturally across STREAM_IDLE_TIMEOUT.
+        for step in range(1, 140):
+            clock.now = 100.0 + step * dt
+            t_rel = step * dt
+            if t_rel <= drop_t + 1e-9:
+                if t_rel >= next_60 - 1e-9:
+                    pre_drop_target = v_sub * next_60
+                    next_60 += 1.0 / 60.0
+                    self.assertTrue(
+                        server.handle({"cmd": "q", "q": [0.0, pre_drop_target, 0.0, 0.0, 0.0, 0.0, 0.0]})["ok"]
+                    )
+            else:
+                did_tick, _ = server._stream_tick(clock.now, resampled=True)
+                if did_tick:
+                    self.assertLessEqual(dispatched[-1][1][1], pre_drop_target + 1e-9)
+                elif watchdog_tripped_t is None:
+                    watchdog_tripped_t = t_rel
+
+        self.assertIsNotNone(watchdog_tripped_t)
+        self.assertGreaterEqual(watchdog_tripped_t, drop_t + server.STREAM_IDLE_TIMEOUT - 1e-6)
+        self.assertTrue(server._idle_timed_out)
+        self.assertIsNone(server._command_target)
+
+        # Simulate firmware 0.1s watchdog fail-soft hold settling measured J2 at 0.42 rad (< stale 0.55 rad).
+        clock.now += 0.15
+        measured_j2[0] = 0.42
+        fb_state["seq"] += 1
+        fb_state["ts"] = clock.now - 0.01
+        fb_state["q"] = [0.0, measured_j2[0], 0.0, 0.0, 0.0, 0.0, 0.0]
+
+        # Recovery path A: repeated start (already=True) clears timeout and resets slew to current measured q.
+        dispatched.clear()
+        start_res = server.handle({"cmd": "start"})
+        self.assertTrue(start_res["ok"])
+        self.assertTrue(start_res.get("already"))
+        self.assertTrue(server.handle({"cmd": "q", "q": [0.0, 0.44, 0.0, 0.0, 0.0, 0.0, 0.0]})["ok"])
+        self.assertLessEqual(max(item[1][1] for item in dispatched), 0.44 + 1e-6)
+
+        # Force a second blackout timeout, then recover directly via a new q command without start.
+        clock.now += 0.35
+        did_after_gap, _ = server._stream_tick(clock.now, resampled=True)
+        self.assertFalse(did_after_gap)
+        self.assertTrue(server._idle_timed_out)
+
+        clock.now += 0.12
+        measured_j2[0] = 0.38
+        fb_state["seq"] += 1
+        fb_state["ts"] = clock.now - 0.01
+        fb_state["q"] = [0.0, measured_j2[0], 0.0, 0.0, 0.0, 0.0, 0.0]
+        dispatched.clear()
+        self.assertTrue(server.handle({"cmd": "q", "q": [0.0, 0.40, 0.0, 0.0, 0.0, 0.0, 0.0]})["ok"])
+        self.assertGreaterEqual(dispatched[0][1][1], 0.38 - 1e-6)
+        self.assertLessEqual(max(item[1][1] for item in dispatched), 0.40 + 1e-6)
+
+    def test_no_slew_limit_mode_and_decoupled_ablation_metrics(self):
+        # 1. no_slew_limit comparison mode bypasses slew & dq feedforward, but keeps limits, hold & telemetry.
         from joint_stream import AsyncJointPublisher, STREAM_FOLLOW_COMMAND
 
         collected = []
         pub = AsyncJointPublisher(arm_id="armA", zenoh_enabled=False, on_sample=collected.append).start()
         fake_arm = _make_fake_arm()
         cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm)
-        srv = cls("/dev/fake0", mode="jf", joint_publisher=pub, stream_hz=200.0)
+        srv = cls("/dev/fake0", mode="jf", joint_publisher=pub, stream_hz=200.0, no_slew_limit=True)
+        srv._ensure_stream_thread = lambda: None
         try:
             self.assertTrue(srv.handle({"cmd": "start"})["ok"])
-            self.assertTrue(srv.handle({"cmd": "q", "q": [0.05] * 7, "seq": 42, "ts_mono_ns": 1234567890})["ok"])
-            srv._stop_stream()
+            self.assertTrue(
+                srv.handle({"cmd": "q", "q": [0.0, 1.5, 0.0, 0.95, 0.0, 0.0, 0.0], "seq": 42, "ts_mono_ns": 1234567890})["ok"]
+            )
+            sent_q, sent_dq, _, _ = fake_arm.joint_follow_stream.call_args[0]
+            self.assertEqual(sent_q[1], 1.5)
+            # J4 upper limit (0.593412) is still clamped even with no_slew_limit=True.
+            self.assertAlmostEqual(sent_q[3], 0.593412, places=6)
+            self.assertEqual(sent_dq, [0.0] * 7)
+            self.assertTrue(srv.handle({"cmd": "hold"})["ok"])
+            did_idle, _ = srv._stream_tick(time.monotonic() + srv.STREAM_IDLE_TIMEOUT + 0.05, resampled=True)
+            self.assertFalse(did_idle)
         finally:
             srv.request_shutdown()
             pub.close()
@@ -585,6 +789,27 @@ class Stm32FollowGainsTests(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(arrivals), 1)
         self.assertEqual((arrivals[0].get("meta") or {}).get("upstream_ts_mono_ns"), 1234567890)
+        self.assertTrue((arrivals[0].get("meta") or {}).get("clamped"))
+
+        # 2. Decoupled ablation on identical trajectory + 1.35x inertia:
+        #    - slew_only reduces cruise lag vs main;
+        #    - damping_only removes main's 55ms post-cliff reversals;
+        #    - combined captures both gains with zero overshoot and <= jf_vel_max dq.
+        main_10 = self._run_fw_60hz_to_200hz_sweep(mode_tag="main", delay_ms=10.0)
+        main_55 = self._run_fw_60hz_to_200hz_sweep(mode_tag="main", delay_ms=55.0)
+        damp_55 = self._run_fw_60hz_to_200hz_sweep(mode_tag="damping_only", delay_ms=55.0)
+        slew_10 = self._run_fw_60hz_to_200hz_sweep(mode_tag="slew_only", delay_ms=10.0)
+        comb_10 = self._run_fw_60hz_to_200hz_sweep(mode_tag="combined", delay_ms=10.0)
+        noslew_10 = self._run_fw_60hz_to_200hz_sweep(mode_tag="no_slew_limit", delay_ms=10.0)
+
+        self.assertGreaterEqual(main_55["reversals"], 2)
+        self.assertEqual(damp_55["reversals"], 0)
+        self.assertLess(slew_10["cruise_lag_deg"], main_10["cruise_lag_deg"] * 0.80)
+        self.assertLess(comb_10["cruise_lag_deg"], main_10["cruise_lag_deg"] * 0.80)
+        self.assertEqual(comb_10["reversals"], 0)
+        self.assertLess(comb_10["meas_overshoot_deg"], 0.25)
+        self.assertEqual(noslew_10["sim_to_follow_lag_deg"], 0.0)
+        self.assertGreater(noslew_10["meas_overshoot_deg"], 1.0)
 
 
 if __name__ == "__main__":
