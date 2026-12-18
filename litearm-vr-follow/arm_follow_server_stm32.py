@@ -296,22 +296,24 @@ class ArmFollowServer:
     DEFAULT_KP = (160.0, 180.0, 100.0, 90.0, 50.0, 50.0, 50.0)
     DEFAULT_KD = (5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0)
     # 按三级关节电机转速余量与负载惯量分级的软件 slew 速度(rad/s)/加速度(rad/s²)上限：
-    # 配合 200Hz 插值重发，消除快拉反向时旧 2.0 rad/s / 6.0 rad/s² 造成的近 1s 欠账追赶尾巴。
-    DEFAULT_MAX_SPEED = (3.2, 3.2, 3.8, 3.8, 4.8, 4.8, 4.8)
-    DEFAULT_MAX_ACCEL = (12.0, 12.0, 16.0, 16.0, 24.0, 24.0, 24.0)
+    # 在达妙 97/27/12.5 Nm 额定力矩 ~19%~37% 安全余量内释放制动加速度，搭配 C¹ 柔化与主动阻尼，
+    # 把限速以内的高速跟随滞后压缩约一半，同时严格保持零超调急停。
+    DEFAULT_MAX_SPEED = (3.8, 3.8, 4.6, 5.2, 6.0, 6.0, 6.0)
+    DEFAULT_MAX_ACCEL = (36.0, 36.0, 48.0, 52.0, 64.0, 64.0, 64.0)
     # 制动收尾 C¹ 指数平滑时间常数 (s)：将梯形减速末端 -a_max → 0 的无限加加速度拐角
     # 柔化为有界加加速度指数收敛，避开前四轴 2.3~4.1Hz 欠阻尼模态的半周期同相激励。
-    DEFAULT_FLARE_TAU = (0.055, 0.065, 0.045, 0.040, 0.020, 0.020, 0.020)
-    # jf 模式前四轴惯量前馈与实测速度主动阻尼：补偿 CMD_JOINT_FOLLOW 无 I·ddq 前馈及
-    # 达妙 MIT 帧 kd<=5 硬件上限。通过 dq_sent = dq_ref + tau_aux / kd 注入等效制动/阻尼力矩，
-    # 保持下发位置 q_sent 与限位后单调参考轨迹 q_cmd 严格一致。
+    DEFAULT_FLARE_TAU = (0.038, 0.042, 0.028, 0.026, 0.012, 0.012, 0.012)
+    # jf 模式惯量/粘滞阻尼前馈与实测速度主动阻尼：补偿 CMD_JOINT_FOLLOW 无 I·ddq 与
+    # 传动粘滞摩擦前馈、突破达妙 MIT 帧 kd<=5 硬件上限。通过 dq_sent = dq_ref + tau_aux / kd
+    # 注入等效补偿力矩，保持下发位置 q_sent 与限位后单调参考轨迹 q_cmd 严格一致。
     DEFAULT_INERTIA_BASE = (0.36, 0.56, 0.20, 0.13, 0.015, 0.018, 0.010)
     DEFAULT_INERTIA_EXT = (0.14, 0.32, 0.0, 0.0, 0.0, 0.0, 0.0)
-    DEFAULT_ACTIVE_KD = (4.0, 5.5, 2.2, 1.6, 0.0, 0.0, 0.0)
+    DEFAULT_VISCOUS_FF = (1.80, 0.90, 0.65, 0.90, 0.20, 0.25, 0.18)
+    DEFAULT_ACTIVE_KD = (7.0, 12.0, 3.4, 2.5, 0.0, 0.0, 0.0)
     ACTIVE_FB_MAX_AGE = 0.05       # s: 仅当 STM32 实测帧新鲜且序号推进时启用主动阻尼
     ACTIVE_FB_LPF_TAU = 0.0045     # s: ~35Hz 一阶低通，提取 2~4Hz 欠阻尼振荡速度
     ACTIVE_FB_VEL_DEADBAND = 0.02  # rad/s: 静止期彻底静默
-    JF_DQ_AUX_MAX = 5.0            # rad/s: 注入 dq 偏置限幅（远低于 MIT ±30 rad/s 量程）
+    JF_DQ_AUX_MAX = 8.0            # rad/s: 注入 dq 偏置限幅（仅占 MIT ±30 rad/s 量程 26.7%，且对应肩轴 ≤40 Nm 远低于 97 Nm 额定力矩）
     MIT_KP_MAX = 500.0
     MIT_KD_MAX = 5.0
 
@@ -408,6 +410,7 @@ class ArmFollowServer:
         self._arm_name = str(arm_name or default_arm or "left")
         self._arm_id = str(arm_id or "armA")
         self._last_upstream_seq = None
+        self._last_upstream_mono_ns = None
         self._telemetry_thread = None
         if self._joint_pub is not None:
             self._start_telemetry_thread()
@@ -831,6 +834,7 @@ class ArmFollowServer:
                 fb_vel[i] *= 0.8
 
         ext = max(0.0, min(1.0, (self._q_cmd[3] + 2.1) / 2.1))
+        visc_ff = getattr(self, "DEFAULT_VISCOUS_FF", (0.0,) * 7)
         dq_sent = []
         for i in range(7):
             dq_ref = self._dq_cmd[i]
@@ -838,7 +842,7 @@ class ArmFollowServer:
                 dq_sent.append(dq_ref)
                 continue
             inertia_i = self.DEFAULT_INERTIA_BASE[i] + self.DEFAULT_INERTIA_EXT[i] * ext
-            tau_ff = inertia_i * ddq_cmd[i]
+            tau_ff = inertia_i * ddq_cmd[i] + visc_ff[i] * dq_ref
             tau_damp = 0.0
             if fb_fresh and self.DEFAULT_ACTIVE_KD[i] > 0.0:
                 v_err = fb_vel[i] - dq_ref
@@ -890,6 +894,7 @@ class ArmFollowServer:
             else:
                 dq7 = list(self._dq_cmd)
             up_seq = self._last_upstream_seq if upstream_seq is None else upstream_seq
+            up_ts_ns = getattr(self, "_last_upstream_mono_ns", None)
             was_clamped = bool(getattr(self, "_command_clamped", False))
             self._command_clamped = False
 
@@ -913,6 +918,8 @@ class ArmFollowServer:
             meta = {"clamped": True} if was_clamped else None
             if resampled:
                 meta = {"resampled": True, **(meta or {})}
+            elif up_ts_ns is not None:
+                meta = {"upstream_ts_mono_ns": up_ts_ns, **(meta or {})}
             self._emit_follow_cmd(
                 q7, valid=True, state="ok", upstream_seq=up_seq, meta=meta,
             )
@@ -989,12 +996,15 @@ class ArmFollowServer:
                 return {"ok": False, "error": "q 必须是 7 个数值"}
             raw_up_seq = msg.get("seq")
             up_seq = int(raw_up_seq) if isinstance(raw_up_seq, int) and not isinstance(raw_up_seq, bool) else None
+            raw_ts_ns = msg.get("ts_mono_ns")
+            up_ts_ns = int(raw_ts_ns) if isinstance(raw_ts_ns, int) and not isinstance(raw_ts_ns, bool) else None
             j_send_q = None
             was_clamped = False
             now_mono = time.monotonic()
             with self._lock:
                 self._last_target = list(q7)   # 记录仿真下发的原始目标
                 self._last_upstream_seq = up_seq
+                self._last_upstream_mono_ns = up_ts_ns
                 self._last_cmd_t = now_mono
                 following = self._following
                 mode = self._mode
@@ -1045,9 +1055,12 @@ class ArmFollowServer:
                     )
                     return {"ok": False, "cmd": cmd,
                             "error": f"{mode} 帧被拒: {send_err}"}
+                j_meta = {"clamped": True} if was_clamped else None
+                if up_ts_ns is not None:
+                    j_meta = {"upstream_ts_mono_ns": up_ts_ns, **(j_meta or {})}
                 self._emit_follow_cmd(
                     j_send_q, valid=True, state="ok", upstream_seq=up_seq,
-                    meta={"clamped": True} if was_clamped else None,
+                    meta=j_meta,
                 )
                 return {"ok": True, "cmd": cmd}
 

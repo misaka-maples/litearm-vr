@@ -174,8 +174,8 @@ class Stm32FollowGainsTests(unittest.TestCase):
 
         self.assertEqual(server._kp, [160.0, 180.0, 100.0, 90.0, 50.0, 50.0, 50.0])
         self.assertEqual(server._kd, [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0])
-        self.assertEqual(server._max_speed, [3.2, 3.2, 3.8, 3.8, 4.8, 4.8, 4.8])
-        self.assertEqual(server._max_accel, [12.0, 12.0, 16.0, 16.0, 24.0, 24.0, 24.0])
+        self.assertEqual(server._max_speed, [3.8, 3.8, 4.6, 5.2, 6.0, 6.0, 6.0])
+        self.assertEqual(server._max_accel, [36.0, 36.0, 48.0, 52.0, 64.0, 64.0, 64.0])
         for kp_i, kd_i in zip(server._kp, server._kd):
             self.assertGreater(kp_i, 0.0)
             self.assertLessEqual(kp_i, cls.MIT_KP_MAX)
@@ -231,8 +231,8 @@ class Stm32FollowGainsTests(unittest.TestCase):
         ).strip()
         self.assertNotIn("--kp", out)
         self.assertNotIn("--kd", out)
-        self.assertIn("--max-speed 3.2 3.2 3.8 3.8 4.8 4.8 4.8", out)
-        self.assertIn("--max-accel 12.0 12.0 16.0 16.0 24.0 24.0 24.0", out)
+        self.assertIn("--max-speed 3.8 3.8 4.6 5.2 6.0 6.0 6.0", out)
+        self.assertIn("--max-accel 36.0 36.0 48.0 52.0 64.0 64.0 64.0", out)
         self.assertIn("--stream-hz 200.0", out)
 
     def test_graded_gains_suppress_abrupt_high_speed_stop_oscillation(self):
@@ -424,6 +424,167 @@ class Stm32FollowGainsTests(unittest.TestCase):
         srv._stream_tick(time.monotonic() + 0.005, resampled=False)
         _, keepalive_dq, _, _ = arm.joint_follow_stream.call_args[0]
         self.assertEqual(keepalive_dq, [0.0] * 7)
+
+    def _run_sub_limit_60hz_to_200hz_sweep(self, *, pre60_baseline: bool = False, drop_mid_stroke: bool = False) -> dict:
+        fake_arm = _make_fake_arm()
+        dispatched = []
+        j4_rad = -0.26
+        fb_state = {"seq": 1, "ts": 10.0, "q": [0.0, 0.0, 0.0, j4_rad, 0.0, 0.0, 0.0]}
+
+        def capture_jf(q7, dq7, kp7, kd7):
+            dispatched.append((list(q7), list(dq7), list(kp7), list(kd7)))
+
+        fake_arm.joint_follow_stream.side_effect = capture_jf
+        fake_arm.read_feedback_frame.side_effect = lambda: (
+            fb_state["seq"], fb_state["ts"], list(fb_state["q"]), 7, 0, None
+        )
+
+        cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm)
+        if pre60_baseline:
+            server = cls(
+                "/dev/fake0",
+                mode="jf",
+                kd=[4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0],
+                max_speed=[3.2, 3.2, 3.8, 3.8, 4.8, 4.8, 4.8],
+                max_accel=[12.0, 12.0, 16.0, 16.0, 24.0, 24.0, 24.0],
+                stream_hz=200.0,
+            )
+            server._flare_tau = [0.055, 0.065, 0.045, 0.040, 0.020, 0.020, 0.020]
+        else:
+            server = cls("/dev/fake0", mode="jf", stream_hz=200.0)
+        self.addCleanup(server._stop_stream)
+        server._following = True
+        server._holding = False
+        server._reset_slew([0.0, 0.0, 0.0, j4_rad, 0.0, 0.0, 0.0])
+
+        # Identified extended-elbow J2 plant (`I_eff = 0.84 kg*m^2`, `B_visc = 1.10 N*m*s/rad`)
+        ext_true = max(0.0, min(1.0, (j4_rad + 2.1) / 2.1))
+        inertia = 0.564 + 0.316 * ext_true
+        b_visc = 1.10
+
+        dt = 1.0 / 200.0
+        sub_dt = dt / 5.0
+        v_sub = 2.5         # strictly below both old (3.2) and new (3.8) shoulder max_speed!
+        stop_t = 0.45       # 1.125 rad sweep then abrupt stop or packet drop
+        next_60 = 1.0 / 60.0
+        last_q = 0.0
+
+        q_meas = 0.0
+        dq_meas = 0.0
+        q_hist = [0.0] * 15
+        t_base = time.monotonic()
+        sent_q_hist = []
+        post_stop_meas = []
+        cruise_lag_deg = 0.0
+
+        for step in range(1, 300):
+            t_sim = step * dt
+            t_mono = t_base + t_sim
+            if (not drop_mid_stroke) or (t_sim <= stop_t + 1e-9):
+                while t_sim >= next_60 - 1e-9:
+                    last_q = v_sub * min(next_60, stop_t)
+                    next_60 += 1.0 / 60.0
+            server._last_cmd_t = t_mono
+            server._command_target = [0.0, last_q, 0.0, j4_rad, 0.0, 0.0, 0.0]
+
+            if step % 2 == 0:
+                fb_state["seq"] += 1
+                fb_state["ts"] = t_mono - 0.01
+                fb_state["q"][1] = q_hist[-10]
+
+            dispatched.clear()
+            if pre60_baseline:
+                q7 = server._slew_target(server._command_target, dt)
+                dq7 = list(server._dq_cmd)
+                q_sent, dq_sent, kp_s, kd_s = q7[1], dq7[1], server._kp[1], server._kd[1]
+            else:
+                server._stream_tick(t_mono, resampled=False)
+                q7, dq7, kp7, kd7 = dispatched[-1]
+                q_sent, dq_sent, kp_s, kd_s = q7[1], dq7[1], kp7[1], kd7[1]
+
+            sent_q_hist.append(q_sent)
+            for _ in range(5):
+                tau = max(-97.0, min(97.0, kp_s * (q_sent - q_meas) + kd_s * (dq_sent - dq_meas)))
+                dq_meas += ((tau - b_visc * dq_meas) / inertia) * sub_dt
+                q_meas += dq_meas * sub_dt
+                q_hist.append(q_meas)
+                if len(q_hist) > 20:
+                    q_hist.pop(0)
+                if t_sim > stop_t:
+                    post_stop_meas.append(q_meas)
+            if abs(t_sim - 0.40) < 1e-6:
+                cruise_lag_deg = math.degrees(v_sub * t_sim - q_meas)
+
+        thresh = math.radians(0.25)
+        pivots = [post_stop_meas[0]]
+        reversals = 0
+        direction = 0
+        for val in post_stop_meas[1:]:
+            diff = val - pivots[-1]
+            if direction == 0:
+                if abs(diff) >= thresh:
+                    direction = 1 if diff > 0 else -1
+                    pivots.append(val)
+            elif direction == 1:
+                if val > pivots[-1]:
+                    pivots[-1] = val
+                elif pivots[-1] - val >= thresh:
+                    direction = -1
+                    reversals += 1
+                    pivots.append(val)
+            else:
+                if val < pivots[-1]:
+                    pivots[-1] = val
+                elif val - pivots[-1] >= thresh:
+                    direction = 1
+                    reversals += 1
+                    pivots.append(val)
+
+        ref_final = v_sub * stop_t if not drop_mid_stroke else last_q
+        return {
+            "cruise_lag_deg": cruise_lag_deg,
+            "cmd_max_deg_over": math.degrees(max(0.0, max(sent_q_hist) - ref_final)),
+            "meas_overshoot_deg": math.degrees(max(0.0, max(post_stop_meas) - ref_final)),
+            "reversals": reversals,
+        }
+
+    def test_sub_limit_high_speed_lag_reduced_and_packet_drop_never_overshoots(self):
+        baseline = self._run_sub_limit_60hz_to_200hz_sweep(pre60_baseline=True)
+        abrupt_stop = self._run_sub_limit_60hz_to_200hz_sweep(pre60_baseline=False, drop_mid_stroke=False)
+        packet_drop = self._run_sub_limit_60hz_to_200hz_sweep(pre60_baseline=False, drop_mid_stroke=True)
+
+        self.assertGreater(baseline["cruise_lag_deg"], 14.0)
+        self.assertLess(abrupt_stop["cruise_lag_deg"], 8.0)
+        self.assertLess(abrupt_stop["cruise_lag_deg"], baseline["cruise_lag_deg"] * 0.55)
+        for label, res in (("abrupt_stop", abrupt_stop), ("packet_drop", packet_drop)):
+            with self.subTest(case=label):
+                self.assertLessEqual(res["cmd_max_deg_over"], 1e-6)
+                self.assertLess(res["meas_overshoot_deg"], 0.25)
+                self.assertEqual(res["reversals"], 0)
+
+        # Arrival follow_command telemetry records must forward upstream_ts_mono_ns.
+        from joint_stream import AsyncJointPublisher, STREAM_FOLLOW_COMMAND
+
+        collected = []
+        pub = AsyncJointPublisher(arm_id="armA", zenoh_enabled=False, on_sample=collected.append).start()
+        fake_arm = _make_fake_arm()
+        cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm)
+        srv = cls("/dev/fake0", mode="jf", joint_publisher=pub, stream_hz=200.0)
+        try:
+            self.assertTrue(srv.handle({"cmd": "start"})["ok"])
+            self.assertTrue(srv.handle({"cmd": "q", "q": [0.05] * 7, "seq": 42, "ts_mono_ns": 1234567890})["ok"])
+            srv._stop_stream()
+        finally:
+            srv.request_shutdown()
+            pub.close()
+
+        arrivals = [
+            r for r in collected
+            if r["stream"] == STREAM_FOLLOW_COMMAND and r["valid"] and r.get("upstream_seq") == 42
+            and not (r.get("meta") or {}).get("resampled")
+        ]
+        self.assertGreaterEqual(len(arrivals), 1)
+        self.assertEqual((arrivals[0].get("meta") or {}).get("upstream_ts_mono_ns"), 1234567890)
 
 
 if __name__ == "__main__":

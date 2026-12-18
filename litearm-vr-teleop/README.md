@@ -311,7 +311,7 @@ python -m litearm_teleop.teleop_sim --dual --upright --viewer gui --ik pin
 
 Teleop and Follow asynchronously publish per-arm joint streams at their native rates to Zenoh `litearm/v4/{arm_id}/vr_joints` (or local TCP JSON lines via `--joint-tcp` / `--telemetry-tcp`, with bounded queues and drop counters so slow subscribers never block the control loop, without requiring ROS2):
 
-- `ik` (Teleop IK solver target angles)
+- `ik` (Teleop IK solver target angles; `meta` includes `headset_ts_ms` and `input_age_ms` when available for end-to-end link latency attribution)
 - `sim_current` (simulation current joint angles)
 - `sim_command` (simulation downstream command angles)
 - `follow_command` (Follow post-slew firmware command angles)

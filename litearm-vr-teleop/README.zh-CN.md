@@ -267,7 +267,7 @@ python -m litearm_teleop.teleop_sim --dual --upright --viewer gui --ik pin
 
 遥操与跟随服务默认按各自原生频率异步发布多路关节角到 Zenoh 话题 `litearm/v4/{arm_id}/vr_joints`（亦可配 `--joint-tcp` / `--telemetry-tcp` 走本地 TCP 行流，不依赖 ROS2，慢订阅者有界丢帧绝不阻塞控制周期）：
 
-- `ik`（遥操 IK 解算目标角）
+- `ik`（遥操 IK 解算目标角；可用时在 `meta` 中记录头显源时间 `headset_ts_ms` 与输入驻留龄 `input_age_ms`，用于全链路分段时延诊断）
 - `sim_current`（仿真当前关节角）
 - `sim_command`（仿真实际下发指令角）
 - `follow_command`（跟随服务限速后发往固件的指令角）
