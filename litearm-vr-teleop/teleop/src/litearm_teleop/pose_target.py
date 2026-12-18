@@ -41,6 +41,18 @@ def _time(now):
 
 
 class AnchoredPoseTarget:
+    # Speed thresholds in mapped robot TCP space (m/s and rad/s):
+    # low speed / tremors keep the base `smooth_alpha` (0.35 -> 38.7 ms group delay)
+    # to smooth wireless VR bursts, while intentional fast swings smoothly widen
+    # filter bandwidth up to `FAST_ALPHA_CAP` (~13 ms group delay) with zero overshoot.
+    FAST_LIN_LOW = 0.25
+    FAST_LIN_HIGH = 0.85
+    FAST_ANG_LOW = 2.5
+    FAST_ANG_HIGH = 6.0
+    FAST_SPEED_TAU = 0.045
+    FAST_OMEGA_GAIN = 3.0
+    FAST_ALPHA_CAP = 0.72
+
     def __init__(self, tuning, translation_remap, axis_remap, rotation_signs,
                  control_frame="tool"):
         if control_frame not in ("tool", "base_link"):
@@ -58,6 +70,19 @@ class AnchoredPoseTarget:
         self.alpha = float(tuning.smooth_alpha)
         if not np.isfinite(self.alpha) or not 0 < self.alpha <= 1:
             raise ValueError("smooth_alpha must be in (0, 1]")
+        if self.alpha == 1.:
+            self._omega_base = 0.
+            self._omega_fast = 0.
+        else:
+            self._omega_base = float(-120. * np.log1p(-self.alpha))
+            omega_cap = float(-120. * np.log1p(-self.FAST_ALPHA_CAP))
+            self._omega_fast = max(
+                self._omega_base,
+                min(self._omega_base * self.FAST_OMEGA_GAIN, omega_cap),
+            )
+        self._omega = self._omega_base
+        self._speed_lin = 0.
+        self._speed_ang = 0.
         self.t_in, self.t_out, self.r_in, self.r_out = [
             float(getattr(tuning, key)) for key in
             ("deadband_t_in", "deadband_t_out", "deadband_r_in", "deadband_r_out")]
@@ -89,6 +114,9 @@ class AnchoredPoseTarget:
         self._rest_p, self._rest_R = tp.copy(), tr.copy()
         self._rest_dt_t = self._rest_dt_r = 0.
         self._last_tick = self._last_sample = now
+        self._omega = self._omega_base
+        self._speed_lin = 0.
+        self._speed_ang = 0.
         self._moving_t = self._moving_r = False
         self.started = True
 
@@ -98,6 +126,9 @@ class AnchoredPoseTarget:
         now = _time(now)
         if now < self._last_sample:
             raise ValueError("sample times must not go backwards")
+        prev_p = self._raw_p
+        prev_R = self._raw_R
+        dt_sample = now - self._last_sample
         relative = (self.hand_R0.T @ hr if self.control_frame == "tool"
                     else hr @ self.hand_R0.T)
         mapped = self.rotation_map @ relative @ self.rotation_map.T
@@ -105,6 +136,22 @@ class AnchoredPoseTarget:
         self._raw_R = (self.tcp_R0 @ mapped if self.control_frame == "tool"
                        else mapped @ self.tcp_R0)
         self._last_sample = now
+        if self.alpha < 1. and dt_sample > 1e-6:
+            if dt_sample <= 0.25:
+                v_lin = float(np.linalg.norm(self._raw_p - prev_p)) / dt_sample
+                v_ang = float(np.linalg.norm(
+                    Rotation.from_matrix(prev_R.T @ self._raw_R).as_rotvec())) / dt_sample
+                weight = float(-np.expm1(-dt_sample / self.FAST_SPEED_TAU))
+                self._speed_lin += weight * (v_lin - self._speed_lin)
+                self._speed_ang += weight * (v_ang - self._speed_ang)
+            else:
+                self._speed_lin = 0.
+                self._speed_ang = 0.
+            s_lin = (self._speed_lin - self.FAST_LIN_LOW) / (self.FAST_LIN_HIGH - self.FAST_LIN_LOW)
+            s_ang = (self._speed_ang - self.FAST_ANG_LOW) / (self.FAST_ANG_HIGH - self.FAST_ANG_LOW)
+            s = max(0., min(1., max(s_lin, s_ang)))
+            u = s * s * (3. - 2. * s)
+            self._omega = self._omega_base + u * (self._omega_fast - self._omega_base)
 
     def raw_target(self):
         self._require_start()
@@ -128,7 +175,7 @@ class AnchoredPoseTarget:
             self._stage_R = self._raw_R.copy()
             self._filtered_R = self._raw_R.copy()
         elif dt > 0.:
-            omega = -120. * np.log1p(-self.alpha)
+            omega = self._omega
             od = omega * dt
             decay = float(np.exp(-od))
             weight = float(-np.expm1(-od))

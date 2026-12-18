@@ -230,13 +230,19 @@ class JointTelemetryIntegrationTests(unittest.TestCase):
                     bridge.handle_frame({key: _ctrl(0.0, 0.0, 0.0, grip=True)})
                 t += 1.0 / 60.0
                 with unittest.mock.patch.object(_WS_SERVER.time, "monotonic", return_value=t):
-                    bridge.handle_frame({key: _ctrl(0.08, 0.05, -0.06, grip=True)})
+                    bridge.handle_frame({
+                        key: _ctrl(0.08, 0.05, -0.06, grip=True),
+                        "timestamp": 1712345678901,
+                    })
                 bridge.tick(t)
 
                 # 按下 A 键平滑回零：回零不是 IK 解算，ik 应变为 valid=False, state=homing
                 t += 1.0 / 60.0
                 with unittest.mock.patch.object(_WS_SERVER.time, "monotonic", return_value=t):
-                    bridge.handle_frame({key: _ctrl(0.08, 0.05, -0.06, grip=False, a_btn=True)})
+                    bridge.handle_frame({
+                        key: _ctrl(0.08, 0.05, -0.06, grip=False, a_btn=True),
+                        "timestamp": 1712345678918,
+                    })
                 t += 1.0 / 60.0
                 bridge.tick(t)
             finally:
@@ -265,11 +271,15 @@ class JointTelemetryIntegrationTests(unittest.TestCase):
             self.assertTrue(by_stream[STREAM_SIM_CURRENT][0]["valid"])
             self.assertFalse(by_stream[STREAM_SIM_COMMAND][0]["valid"])
 
-            # 第 2 拍 active 大步跟随：ik 解出的原始角步长大于经外层加减速限制后的 sim_current
+            # 第 2 拍 active 大步跟随：ik 解出的原始角步长大于经外层加减速限制后的 sim_current，并携带头显时间元数据
             ik_q2 = np.asarray(by_stream[STREAM_IK][1]["q"])
             sim_q2 = np.asarray(by_stream[STREAM_SIM_CURRENT][1]["q"])
             cmd_q2 = np.asarray(by_stream[STREAM_SIM_COMMAND][1]["q"])
             self.assertTrue(by_stream[STREAM_IK][1]["valid"])
+            ik_meta2 = by_stream[STREAM_IK][1].get("meta") or {}
+            self.assertEqual(ik_meta2.get("headset_ts_ms"), 1712345678901.0)
+            self.assertIsInstance(ik_meta2.get("input_age_ms"), float)
+            self.assertGreaterEqual(ik_meta2["input_age_ms"], 0.0)
             self.assertTrue(by_stream[STREAM_SIM_COMMAND][1]["valid"])
             np.testing.assert_allclose(sim_q2, cmd_q2, atol=1e-6)
             self.assertGreater(float(np.max(np.abs(ik_q2 - sim_q2))), 1e-3)

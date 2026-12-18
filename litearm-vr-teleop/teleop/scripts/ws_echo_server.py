@@ -283,6 +283,7 @@ class TeleopBridge:
         self._timestamp_origin = None
         self._arrival_origin = None
         self._last_frame = None
+        self._last_headset_ts_ms = None
         # Header recenter counter of the last accepted frame. None until the first
         # frame; a change is a tracking-space discontinuity, not hand motion.
         self._recenter_prev = None
@@ -350,6 +351,8 @@ class TeleopBridge:
         self._last_timestamp = None
         self._timestamp_origin = None
         self._arrival_origin = None
+        self._last_frame = None
+        self._last_headset_ts_ms = None
         self._recenter_prev = None
 
     def _apply_real_limits(self, side, arm, state):
@@ -378,7 +381,8 @@ class TeleopBridge:
         stamp = data.get("timestamp")
         if stamp is not None:
             try:
-                stamp = float(stamp)/1000.0
+                stamp_ms = float(stamp)
+                stamp = stamp_ms / 1000.0
                 if not np.isfinite(stamp):
                     raise ValueError("timestamp")
             except (ValueError, TypeError):
@@ -399,6 +403,9 @@ class TeleopBridge:
                 self._last_timestamp = stamp
                 return
             self._last_timestamp = stamp
+            self._last_headset_ts_ms = stamp_ms
+        else:
+            self._last_headset_ts_ms = None
         self._last_frame = now
         # The headset rebases its tracking space and increments this counter in
         # the same frame. Hold before the per-hand loop so the coordinate jump is
@@ -664,6 +671,14 @@ class TeleopBridge:
                 sim_state = "hold"
                 if not ik_valid:
                     ik_state = "hold"
+
+            last_frame = getattr(self, "_last_frame", None)
+            if ik_valid and last_frame is not None:
+                ik_meta = dict(ik_meta or {})
+                ik_meta["input_age_ms"] = round(max(0.0, (now - last_frame) * 1000.0), 2)
+                headset_ts = getattr(self, "_last_headset_ts_ms", None)
+                if headset_ts is not None:
+                    ik_meta["headset_ts_ms"] = headset_ts
 
             self._joint_pub.publish(
                 STREAM_IK, side, ik_q,

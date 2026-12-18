@@ -42,6 +42,7 @@ SCHEMA = {
         ("q_max", "q-max", "nargs"),
         ("max_speed", "max-speed", "nargs"),
         ("max_accel", "max-accel", "nargs"),
+        ("no_slew_limit", "no-slew-limit", "flag"),
         ("stream_hz", "stream-hz", "scalar"),
         ("arm", "arm", "scalar"),
         ("arm_id", "arm-id", "scalar"),

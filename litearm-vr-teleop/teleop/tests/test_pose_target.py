@@ -298,6 +298,67 @@ class PoseTargetTests(unittest.TestCase):
             np.testing.assert_allclose(p, results[0][0], atol=1e-12)
             np.testing.assert_allclose(rot, results[0][1], atol=1e-12)
 
+    def test_high_speed_motion_adaptively_reduces_group_delay_without_overshoot_or_rate_drift(self):
+        # 1) High-speed sweep (0.90 m/s) under factory smooth_alpha=0.35 must cut
+        #    group delay by > 75% vs fixed base omega and stop with zero overshoot.
+        tuning = SimpleNamespace(
+            smooth_alpha=.35,
+            deadband_t_in=1.5e-4,
+            deadband_t_out=3.0e-4,
+            deadband_r_in=1.5e-3,
+            deadband_r_out=3.0e-3,
+            rest_confirm_frames=3,
+        )
+        adaptive = AnchoredPoseTarget(tuning, np.eye(3), np.eye(3), np.ones(3), "tool")
+        fixed = AnchoredPoseTarget(tuning, np.eye(3), np.eye(3), np.ones(3), "tool")
+        fixed._omega_fast = fixed._omega_base
+        adaptive.start(np.zeros(3), [0, 0, 0, 1], np.zeros(3), np.eye(3), 0.)
+        fixed.start(np.zeros(3), [0, 0, 0, 1], np.zeros(3), np.eye(3), 0.)
+
+        dt = 1. / 60.
+        stop_t = 0.40
+        v_lin = 0.90
+        final_x = v_lin * stop_t
+        lag_adapt_mm = lag_fixed_mm = 0.
+        for step in range(1, 70):
+            t = step * dt
+            x_in = v_lin * min(t, stop_t)
+            adaptive.update([x_in, 0, 0], [0, 0, 0, 1], t)
+            fixed.update([x_in, 0, 0], [0, 0, 0, 1], t)
+            pa, _ = adaptive.target(t)
+            pf, _ = fixed.target(t)
+            if step == 21:
+                lag_adapt_mm = (x_in - pa[0]) * 1000.
+                lag_fixed_mm = (x_in - pf[0]) * 1000.
+            if t > stop_t:
+                self.assertLessEqual(pa[0], final_x + 1e-12)
+        self.assertGreater(lag_fixed_mm, 25.)
+        self.assertLess(lag_adapt_mm, 7.)
+        self.assertLess(lag_adapt_mm, lag_fixed_mm * 0.25)
+
+        # 2) Control-rate invariance (30 / 60 / 120 Hz) remains bit-exact during
+        #    multi-sample high-speed motion where _omega scales dynamically.
+        results = []
+        for hz in (30, 60, 120):
+            obj = self.make(alpha=.35, deadband=False)
+            obj.update([.05, -.02, .01], R.from_euler("xyz", [.3, -.4, .2]).as_quat(), 0.)
+            for seg in range(1, 16):
+                i0 = ((seg - 1) * hz) // 15 + 1
+                i1 = (seg * hz) // 15
+                for i in range(i0, i1 + 1):
+                    out = obj.target(i / hz)
+                if seg < 15:
+                    ts = seg / 15.
+                    obj.update(
+                        [.05 + .8 * ts, -.02, .01],
+                        R.from_euler("xyz", [.3 + 3.5 * ts, -.4, .2]).as_quat(),
+                        ts,
+                    )
+            results.append(out)
+        for p, rot in results[1:]:
+            np.testing.assert_allclose(p, results[0][0], atol=1e-12)
+            np.testing.assert_allclose(rot, results[0][1], atol=1e-12)
+
 
 if __name__ == "__main__":
     unittest.main()
