@@ -173,7 +173,7 @@ class Stm32FollowGainsTests(unittest.TestCase):
         self.addCleanup(server._stop_stream)
 
         self.assertEqual(server._kp, [160.0, 180.0, 100.0, 90.0, 50.0, 50.0, 50.0])
-        self.assertEqual(server._kd, [4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0])
+        self.assertEqual(server._kd, [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0])
         self.assertEqual(server._max_speed, [3.2, 3.2, 3.8, 3.8, 4.8, 4.8, 4.8])
         self.assertEqual(server._max_accel, [12.0, 12.0, 16.0, 16.0, 24.0, 24.0, 24.0])
         for kp_i, kd_i in zip(server._kp, server._kd):
@@ -252,6 +252,178 @@ class Stm32FollowGainsTests(unittest.TestCase):
         self.assertLess(upgraded["reversals"], legacy["reversals"])
         self.assertLess(upgraded["meas_swing_deg"], legacy["meas_swing_deg"] * 0.45)
         self.assertLess(upgraded["final_error_deg"], 0.85)
+
+    def _run_jf_200hz_abrupt_stop(
+        self,
+        *,
+        j4_rad: float = -0.26,
+        inertia_scale: float = 1.0,
+        fb_advances: bool = True,
+        cross_impulse_nm: float = 0.0,
+        legacy_unshaped: bool = False,
+    ) -> dict:
+        fake_arm = _make_fake_arm()
+        dispatched = []
+        fb_state = {"seq": 1, "ts": 10.0, "q": [0.0, 0.0, 0.0, j4_rad, 0.0, 0.0, 0.0]}
+
+        def capture_jf(q7, dq7, kp7, kd7):
+            dispatched.append((list(q7), list(dq7), list(kp7), list(kd7)))
+
+        fake_arm.joint_follow_stream.side_effect = capture_jf
+        fake_arm.read_feedback_frame.side_effect = lambda: (
+            fb_state["seq"], fb_state["ts"], list(fb_state["q"]), 7, 0, None
+        )
+
+        cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm)
+        kd_override = [4.0, 4.5, 3.5, 3.0, 2.0, 2.0, 2.0] if legacy_unshaped else None
+        server = cls("/dev/fake0", mode="jf", kd=kd_override, stream_hz=200.0)
+        self.addCleanup(server._stop_stream)
+        server._following = True
+        server._holding = False
+        server._reset_slew([0.0, 0.0, 0.0, j4_rad, 0.0, 0.0, 0.0])
+        if legacy_unshaped:
+            server._flare_tau = [0.0] * 7
+
+        # Identified J2 shoulder-pitch plant from issue #58 telemetry (`133540.zip`).
+        ext_true = max(0.0, min(1.0, (j4_rad + 2.1) / 2.1))
+        inertia = (0.564 + 0.316 * ext_true) * inertia_scale
+        b_visc = 1.10
+        tau_bias = 1.50
+
+        dt = 1.0 / 200.0
+        substeps = 5
+        sub_dt = dt / substeps
+        move_steps = 90      # 0.45 s at 3.2 rad/s -> 1.44 rad (82.5 deg) then abrupt stop
+        total_steps = 490    # 2.45 s total
+        final_tgt = 3.2 * move_steps * dt
+
+        q_meas = 0.0
+        dq_meas = 0.0
+        q_hist = [0.0] * 15  # 10 ms feedback transport delay
+        t_base = time.monotonic()
+        cmd_history = []
+        post_stop_meas = []
+        cmd_settled = False
+
+        for step in range(1, total_steps + 1):
+            t_sim = t_base + step * dt
+            raw_j2 = 3.2 * min(step, move_steps) * dt
+            server._last_cmd_t = t_sim
+            server._command_target = [0.0, raw_j2, 0.0, j4_rad, 0.0, 0.0, 0.0]
+
+            if fb_advances and step % 2 == 0:
+                fb_state["seq"] += 1
+                fb_state["ts"] = t_sim - 0.01
+                fb_state["q"][1] = q_hist[-10]
+            elif not fb_advances:
+                fb_state["ts"] = t_sim
+
+            dispatched.clear()
+            if legacy_unshaped:
+                q7 = server._slew_target(server._command_target, dt)
+                dq7 = list(server._dq_cmd)
+                q_sent, dq_sent, kp_s, kd_s = q7[1], dq7[1], server._kp[1], server._kd[1]
+            else:
+                server._stream_tick(t_sim, resampled=False)
+                q7, dq7, kp7, kd7 = dispatched[-1]
+                q_sent, dq_sent, kp_s, kd_s = q7[1], dq7[1], kp7[1], kd7[1]
+
+            cmd_history.append(q_sent)
+            if step > move_steps and abs(q_sent - final_tgt) < 1e-3 and abs(server._dq_cmd[1]) < 5e-3:
+                cmd_settled = True
+
+            for sub in range(substeps):
+                t_sub = (step - 1) * dt + (sub + 1) * sub_dt
+                t_stop = move_steps * dt
+                tau_ext = cross_impulse_nm if (t_stop <= t_sub <= t_stop + 0.12) else 0.0
+                tau_pd = kp_s * (q_sent - q_meas) + kd_s * (dq_sent - dq_meas)
+                tau_pd = max(-97.0, min(97.0, tau_pd))
+                ddq = (tau_pd - b_visc * dq_meas - tau_bias + tau_ext) / inertia
+                dq_meas += ddq * sub_dt
+                q_meas += dq_meas * sub_dt
+                q_hist.append(q_meas)
+                if len(q_hist) > 20:
+                    q_hist.pop(0)
+                if cmd_settled:
+                    post_stop_meas.append(q_meas)
+
+        thresh = math.radians(0.25)
+        pivots = [post_stop_meas[0]]
+        reversals = 0
+        direction = 0
+        for val in post_stop_meas[1:]:
+            diff = val - pivots[-1]
+            if direction == 0:
+                if abs(diff) >= thresh:
+                    direction = 1 if diff > 0 else -1
+                    pivots.append(val)
+            elif direction == 1:
+                if val > pivots[-1]:
+                    pivots[-1] = val
+                elif pivots[-1] - val >= thresh:
+                    direction = -1
+                    reversals += 1
+                    pivots.append(val)
+            else:
+                if val < pivots[-1]:
+                    pivots[-1] = val
+                elif val - pivots[-1] >= thresh:
+                    direction = 1
+                    reversals += 1
+                    pivots.append(val)
+
+        return {
+            "cmd_overshoot_deg": math.degrees(max(0.0, max(cmd_history) - final_tgt)),
+            "meas_overshoot_deg": math.degrees(max(0.0, max(post_stop_meas) - final_tgt)),
+            "meas_swing_deg": math.degrees(max(post_stop_meas) - min(post_stop_meas)),
+            "reversals": reversals,
+            "fb_verified": bool(server._fb_verified),
+            "server": server,
+            "fake_arm": fake_arm,
+        }
+
+    def test_jf_200hz_flare_and_feedforward_eliminate_high_speed_stop_ringing(self):
+        # Unshaped trapezoidal deceleration + Damiao kd=4.5 rings multiple times at 3.2 rad/s.
+        baseline = self._run_jf_200hz_abrupt_stop(j4_rad=-0.26, legacy_unshaped=True)
+        self.assertEqual(baseline["cmd_overshoot_deg"], 0.0)
+        self.assertGreaterEqual(baseline["reversals"], 3)
+        self.assertGreater(baseline["meas_overshoot_deg"], 2.0)
+
+        # Upgraded jf control law settles cleanly at both extended and flexed elbow configs.
+        extended = self._run_jf_200hz_abrupt_stop(j4_rad=-0.26, fb_advances=True)
+        flexed = self._run_jf_200hz_abrupt_stop(j4_rad=-2.27, fb_advances=True)
+        coupled = self._run_jf_200hz_abrupt_stop(
+            j4_rad=-0.26, inertia_scale=1.35, cross_impulse_nm=8.0, fb_advances=True
+        )
+        stale_fb = self._run_jf_200hz_abrupt_stop(j4_rad=-0.26, fb_advances=False)
+
+        for label, res, max_over in (
+            ("extended", extended, 0.35),
+            ("flexed", flexed, 0.35),
+            ("coupled+mismatch", coupled, 0.50),
+            ("stale_fb", stale_fb, 0.50),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(res["cmd_overshoot_deg"], 0.0)
+                self.assertEqual(res["reversals"], 0)
+                self.assertLess(res["meas_overshoot_deg"], max_over)
+
+        self.assertLess(extended["meas_swing_deg"], 0.35)
+        self.assertTrue(extended["fb_verified"])
+        self.assertFalse(stale_fb["fb_verified"])
+
+        # hold command and holding keepalive ticks must always emit zero dq.
+        srv = extended["server"]
+        arm = extended["fake_arm"]
+        arm.measured_state.return_value = {"valid": True, "q": [0.1] * 7}
+        arm.joint_follow_stream.reset_mock()
+        self.assertTrue(srv.handle({"cmd": "hold"})["ok"])
+        _, sent_dq, _, _ = arm.joint_follow_stream.call_args[0]
+        self.assertEqual(sent_dq, [0.0] * 7)
+        arm.joint_follow_stream.reset_mock()
+        srv._stream_tick(time.monotonic() + 0.005, resampled=False)
+        _, keepalive_dq, _, _ = arm.joint_follow_stream.call_args[0]
+        self.assertEqual(keepalive_dq, [0.0] * 7)
 
 
 if __name__ == "__main__":
