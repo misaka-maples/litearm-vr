@@ -33,10 +33,12 @@ __all__ = [
     "TELEOP_DIR",
     "FOLLOW_DIR",
     "TELEOP_RECORDER_SCRIPT",
+    "TELEOP_EFFECTOR_SCRIPT",
     "RECORDER_PROCESS",
     "DEFAULT_TELEOP_TELEMETRY_TCP",
     "DEFAULT_FOLLOW_TELEMETRY_TCP",
     "KIND_TELEOP",
+    "KIND_EFFECTOR",
     "KIND_FOLLOW_STM32",
     "KIND_FOLLOW_SDK",
     "KIND_AGGREGATOR",
@@ -52,6 +54,7 @@ __all__ = [
     "with_teleop_telemetry",
     "with_follow_telemetry",
     "build_recorder_spec",
+    "reconfigure_effector",
 ]
 
 # ── 环境变量的旧名字（metavr → teleop 改名留下的） ──────────────────────────
@@ -95,6 +98,7 @@ TELEOP_SUBDIR = "teleop"
 # `_repo_dir()` 解析（`TELEOP_REPO` / `FOLLOW_REPO` 可覆写，默认取 submodule）。
 TELEOP_LAUNCHER = f"{TELEOP_SUBDIR}/launch/run_teleop_webxr.py"
 TELEOP_SCRIPT = f"{TELEOP_SUBDIR}/scripts/ws_echo_server.py"
+TELEOP_EFFECTOR_SCRIPT = f"{TELEOP_SUBDIR}/scripts/effector_node.py"
 TELEOP_RECORDER_SCRIPT = f"{TELEOP_SUBDIR}/scripts/joint_telemetry_tool.py"
 FOLLOW_LAUNCHERS = {
     "stm32": "run_stm32_server.sh",
@@ -110,6 +114,7 @@ SUBMODULES: tuple[str, ...] = (TELEOP_DIR, FOLLOW_DIR)
 
 # 受管进程是哪一种上游：preflight 按它决定该去查什么（串口？CAN？conda 环境？）
 KIND_TELEOP = "teleop"
+KIND_EFFECTOR = "effector"
 KIND_FOLLOW_STM32 = "follow-stm32"
 KIND_FOLLOW_SDK = "follow-sdk"
 KIND_AGGREGATOR = "aggregator"
@@ -258,6 +263,12 @@ class Config:
     teleop_viewer: str = "gui"
     teleop_hand: bool = False
     teleop_gripper: bool = False
+    effector_kind: str = "none"
+    effector_explicit: bool = False
+    effector_driver: str = ""
+    effector_remote: str = ""
+    effector_conflict: str = ""
+    teleop_tcp_offset: tuple[float, float, float] | None = None
     follow_mode: str = "stm32"
     follow_ctrl_mode: str = DEFAULT_FOLLOW_CTRL_MODE
     follow_serial: str = "/dev/ttyACM0"
@@ -371,9 +382,6 @@ class Config:
 
         if overrides is None:
             if overrides_path is None:
-                # 显式设了 `BRIDGE_OVERRIDES_FILE` 就是"读这一份"（即便传了 env）；
-                # 生产入口（env=None）才回落到 XDG 默认路径 —— 用例与 --print-config
-                # 这类调用不该被某台开发机 ~/.config 里的东西影响。
                 pointed = (raw_env.get("BRIDGE_OVERRIDES_FILE") or "").strip()
                 if pointed:
                     overrides_path = Path(os.path.expanduser(pointed))
@@ -412,10 +420,11 @@ class Config:
             else "single_upright" if single_upright
             else "single_side"
         )
-        teleop_gripper = _bool(e, "TELEOP_GRIPPER", False)
-        # 夹爪 CAN 口：显式写了 `GRIPPER_CAN` 就算"这条臂有夹爪"（汇总服务要轮询它，
-        # 臂映射卡要显示它），与 teleop 是否经它下发开合命令是两件事 ——
-        # `machine.gripper` 只开关 teleop 那一侧。
+        eff_kind, eff_explicit, eff_driver, eff_remote, eff_conflict = _resolve_effector_env(
+            e, follow_host
+        )
+        teleop_gripper = (eff_kind == "gripper")
+        teleop_hand = (eff_kind == "hand")
         explicit_gripper_can = (e.get("GRIPPER_CAN") or "").strip()
         gripper_can = explicit_gripper_can or ("can0" if teleop_gripper else "")
         zenoh_listen = _endpoints(
@@ -438,14 +447,17 @@ class Config:
             fallback_enabled=_bool(e, "FALLBACK_ENABLED", True),
             arm_source=_str(e, "ARM_SOURCE", "follow_server"),
             teleop_real=bool(_arm_host(e, follow_endpoint)),
-            # 侧装 = 单臂且不是正装。不能只读 `TELEOP_SIDE`：`TELEOP_UPRIGHT=1`
-            # 也是"切成正装"的写法，判据必须与 `_mount_kind()` 一致，否则页面上
-            # 显示"水平侧装"、实际命令行却是 `--upright`（改回侧装还会被当成没改动）。
             teleop_side=(_bool(e, "TELEOP_SIDE", True) if dual else not single_upright),
             teleop_mount=teleop_mount,
             teleop_viewer=_viewer(e),
-            teleop_hand=_bool(e, "TELEOP_HAND", False),
+            teleop_hand=teleop_hand,
             teleop_gripper=teleop_gripper,
+            effector_kind=eff_kind,
+            effector_explicit=eff_explicit,
+            effector_driver=eff_driver,
+            effector_remote=eff_remote,
+            effector_conflict=eff_conflict,
+            teleop_tcp_offset=_parse_tcp_offset(e.get("TELEOP_TCP_OFFSET")),
             follow_mode=_follow_mode(e),
             follow_ctrl_mode=_str(
                 e, "FOLLOW_SERVER_CTRL_MODE", DEFAULT_FOLLOW_CTRL_MODE
@@ -583,24 +595,21 @@ def _build_processes(env: dict[str, str], cfg: Config) -> dict[str, ProcessSpec]
     """从环境变量构造受管进程。
 
     默认命令 = **上游自己的启动脚本**，位置由仓库布局（submodule）推出；
-    `TELEOP_CMD` / `FOLLOW_SERVER_CMD` 给完整命令行可以整个换掉。
-    显式留空（变量在、内容为空）= 这个进程桥不托管；推导不出布局（没 init
-    submodule、也不是从源码跑的）同样不托管，bridge.py 会把原因写进日志。
-
-    上游仓库根可以显式指路（`TELEOP_REPO` / `FOLLOW_REPO`），不然按桥自己的
-    submodule 布局推 —— 现场把上游放在别处时才需要前者。
+    `TELEOP_CMD` / `FOLLOW_SERVER_CMD` / `EFFECTOR_CMD` 给完整命令行可以整个换掉。
+    显式留空（变量在、内容为空）= 这个进程桥不托管；推导不出布局同样不托管。
     """
     specs: dict[str, ProcessSpec] = {}
-    teleop = _teleop_spec(env, cfg, _repo_dir(env, "TELEOP_REPO", TELEOP_DIR))
+    teleop_dir = _repo_dir(env, "TELEOP_REPO", TELEOP_DIR)
+    teleop = _teleop_spec(env, cfg, teleop_dir)
     if teleop is not None:
         specs["teleop"] = teleop
+    effector = _effector_spec(env, cfg, teleop_dir)
+    if effector is not None:
+        specs["effector"] = effector
     follow_dir = _repo_dir(env, "FOLLOW_REPO", FOLLOW_DIR)
     follow = _follow_spec(env, cfg, follow_dir)
     if follow is not None:
         specs["follow_server"] = follow
-    # 状态汇总跟着 follow 一起托管：它是 `vr_arm` / `vr_grip` 的唯一来源，而这两条
-    # 正是上位机负载 / 温度 / 夹爪面板的数据。**它不驱硬件**（只读轮询），所以默认
-    # 托管是安全的；`STATUS_AGGREGATOR_CMD=` 显式留空 = 不要它。
     aggregator = _aggregator_spec(env, cfg, follow_dir)
     if aggregator is not None:
         specs["status_aggregator"] = aggregator
@@ -653,16 +662,7 @@ def _teleop_spec(
 
 
 def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[str]:
-    """跑上游 launcher（`teleop/launch/run_teleop_webxr.py`）的命令行。
-
-    上游 2026-10-15 起**参数取代了环境变量**（`--help` 即总表）：默认值写在
-    `teleop/config/teleop.yaml`，命令行显式给的最优先。所以桥这边只拼命令行 ——
-    找 metavr-arm 解释器、source ROS2、起 rviz、清残留进程、查端口仍归 launcher，
-    那套环境知识在上游只有一份，桥复制一份就是"手工能起、服务起不来"的来源。
-
-    launcher 只用标准库，随便哪个 python3 都能跑；要指定 metavr-arm 那个解释器
-    用 `TELEOP_SERVER_PY`（转成 `--metavr-py`）或直接写进 teleop.yaml。
-    """
+    """跑上游 launcher（`teleop/launch/run_teleop_webxr.py`）的命令行。"""
     argv = [
         _str(env, "TELEOP_LAUNCH_PY", "python3"),
         str(teleop_dir / TELEOP_LAUNCHER),
@@ -673,9 +673,6 @@ def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[s
     if server_py:
         argv += ["--metavr-py", server_py]
 
-    # 构型：默认单臂水平侧装（左臂，左手柄驱动）；
-    # 设 TELEOP_UPRIGHT=1 或 TELEOP_SIDE=0 切到单臂正装（右臂，右手柄驱动）；
-    # 设 TELEOP_DUAL=1 切到双臂（配 TELEOP_UPRIGHT=1 或 TELEOP_DUAL_UPRIGHT=1 为双臂正装）。
     dual, single_upright = _mount_kind(env)
     if dual:
         argv.append("--dual")
@@ -692,29 +689,246 @@ def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[s
     if ik:
         argv += ["--ik", ik]
 
-    # 真机桥接：显式留空 TELEOP_ARM_HOST = 只跑仿真；未设置 = 默认接本服务的 follow_server
+    if cfg.teleop_tcp_offset is not None:
+        argv += ["--tcp-offset", *(f"{v:g}" for v in cfg.teleop_tcp_offset)]
+
     arm_host = _arm_host(env, cfg.follow_endpoint)
     real_left = (env.get("TELEOP_REAL_LEFT") or "").strip()
     if arm_host:
         if not dual and not single_upright:
-            # 单臂侧装占 left 槽（左手柄驱动），真机挂在 --real-left 上
             argv += ["--real", "--real-left", real_left or arm_host]
             real_left = ""
         else:
-            # 单臂正装 / 双臂右臂占 right 槽，真机挂在 --real-right 上
             argv += ["--real", "--real-right", arm_host]
     if real_left:
         argv += ["--real-left", real_left]
 
-    # 末端执行器：驱动都在 follow 仓（hand_server.py / 夹爪服务），teleop 只经 TCP 发指令，
-    # 默认落在 follow 那台机器上。上游从 CAN 改成远端之后，这里的 `*_CAN*` 就没有意义了。
-    if _bool(env, "TELEOP_HAND", False):
-        argv += ["--hand", "--hand-remote",
-                 _str(env, "TELEOP_HAND_REMOTE", f"{cfg.follow_host}:9004")]
-    if _bool(env, "TELEOP_GRIPPER", False):
-        argv += ["--gripper", "--gripper-remote",
-                 _str(env, "TELEOP_GRIPPER_REMOTE", f"{cfg.follow_host}:9003")]
+    # 末端控制运行在独立的 processes["effector"]；这里只把预设传给 teleop 用于启动时选 tcp_offset，
+    # 并传 --no-spawn-effector 防止 launcher 自己再拉起或误杀桥托管的 effector 进程。
+    argv.extend(_teleop_effector_flags(env, cfg))
     return argv
+
+
+def _teleop_effector_flags(env: dict[str, str], cfg: Config) -> list[str]:
+    kind = cfg.effector_kind
+    if kind == "gripper":
+        remote = cfg.effector_remote or _str(env, "TELEOP_GRIPPER_REMOTE", f"{cfg.follow_host}:9003")
+        return ["--no-spawn-effector", "--gripper", "--gripper-remote", remote, "--no-hand"]
+    if kind == "hand":
+        remote = cfg.effector_remote or _str(env, "TELEOP_HAND_REMOTE", f"{cfg.follow_host}:9004")
+        return ["--no-spawn-effector", "--hand", "--hand-remote", remote, "--no-gripper"]
+    if kind not in ("", "none"):
+        out = ["--no-spawn-effector", "--effector", kind, "--no-gripper", "--no-hand"]
+        if cfg.effector_driver:
+            out += ["--effector-driver", cfg.effector_driver]
+        if cfg.effector_remote:
+            out += ["--effector-remote", cfg.effector_remote]
+        return out
+    if cfg.effector_explicit:
+        return ["--no-spawn-effector", "--no-gripper", "--no-hand", "--no-effector"]
+    return []
+
+
+def _effector_spec(
+    env: dict[str, str], cfg: Config, teleop_dir: Path | None
+) -> ProcessSpec | None:
+    custom = _split_cmd(env.get("EFFECTOR_CMD"))
+    if custom:
+        return ProcessSpec(
+            name="effector",
+            argv=tuple(custom),
+            cwd=_str(env, "EFFECTOR_CWD", "") or None,
+            env=_child_env(env),
+        )
+    if env.get("EFFECTOR_CMD") is not None or teleop_dir is None:
+        return None
+    if cfg.effector_conflict or cfg.effector_kind in ("", "none"):
+        return None
+    dual, single_upright = _mount_kind(env)
+    argv = [
+        _str(env, "EFFECTOR_PYTHON", sys.executable),
+        str(teleop_dir / TELEOP_EFFECTOR_SCRIPT),
+        "--source", "zenoh",
+        "--arm-id", cfg.zenoh_arm_id,
+        "--zenoh-mode", "peer",
+        "--zenoh-connect", cfg.aggregator_zenoh_endpoint,
+    ]
+    if dual:
+        argv.append("--dual")
+        if _bool(env, "TELEOP_UPRIGHT", False) or _bool(env, "TELEOP_DUAL_UPRIGHT", False):
+            argv.append("--upright")
+    elif single_upright:
+        argv.append("--upright")
+    else:
+        argv.append("--side")
+    argv += ["--effector", cfg.effector_kind]
+    if cfg.effector_driver:
+        argv += ["--effector-driver", cfg.effector_driver]
+    if cfg.effector_remote:
+        argv += ["--effector-remote", cfg.effector_remote]
+    return ProcessSpec(
+        name="effector",
+        argv=tuple(argv),
+        cwd=_str(env, "EFFECTOR_CWD", "") or None,
+        env=_child_env(env),
+        kind=KIND_EFFECTOR,
+        probe_script=str(teleop_dir / TELEOP_EFFECTOR_SCRIPT),
+    )
+
+
+def reconfigure_effector(
+    cfg: Config,
+    *,
+    kind: str,
+    driver: str = "",
+    remote: str = "",
+    tcp_offset: tuple[float, float, float] | None = None,
+) -> Config:
+    """Rebuild `teleop` and `effector` specs in-memory for a runtime effector switch."""
+    norm_kind = (kind or "none").strip() or "none"
+    if norm_kind.lower() == "none":
+        norm_kind = "none"
+    env = dict(cfg.base_env or {})
+    env["EFFECTOR_KIND"] = norm_kind
+    env["TELEOP_GRIPPER"] = "1" if norm_kind == "gripper" else "0"
+    env["TELEOP_HAND"] = "1" if norm_kind == "hand" else "0"
+    if driver:
+        env["EFFECTOR_DRIVER"] = driver
+    elif "EFFECTOR_DRIVER" in env:
+        env.pop("EFFECTOR_DRIVER")
+    if remote:
+        env["EFFECTOR_REMOTE"] = remote
+        if norm_kind == "gripper":
+            env["TELEOP_GRIPPER_REMOTE"] = remote
+        elif norm_kind == "hand":
+            env["TELEOP_HAND_REMOTE"] = remote
+    eff_remote = remote
+    if not eff_remote:
+        if norm_kind == "gripper":
+            eff_remote = _str(env, "TELEOP_GRIPPER_REMOTE", f"{cfg.follow_host}:9003")
+        elif norm_kind == "hand":
+            eff_remote = _str(env, "TELEOP_HAND_REMOTE", f"{cfg.follow_host}:9004")
+
+    if tcp_offset is not None:
+        env["TELEOP_TCP_OFFSET"] = " ".join(f"{v:g}" for v in tcp_offset)
+        next_tcp = tuple(float(v) for v in tcp_offset)
+    else:
+        next_tcp = cfg.teleop_tcp_offset
+
+    updated = replace(
+        cfg,
+        effector_kind=norm_kind,
+        effector_explicit=True,
+        effector_driver=driver,
+        effector_remote=(eff_remote if norm_kind != "none" else ""),
+        effector_conflict="",
+        teleop_gripper=(norm_kind == "gripper"),
+        teleop_hand=(norm_kind == "hand"),
+        teleop_tcp_offset=next_tcp,  # type: ignore[arg-type]
+        base_env=env,
+    )
+    teleop_dir = _repo_dir(env, "TELEOP_REPO", TELEOP_DIR)
+    specs = dict(updated.processes)
+    if (teleop := _teleop_spec(env, updated, teleop_dir)) is not None:
+        specs["teleop"] = teleop
+    if (eff := _effector_spec(env, updated, teleop_dir)) is not None:
+        specs["effector"] = eff
+    else:
+        specs.pop("effector", None)
+    return replace(updated, processes=specs)
+
+
+def _parse_tcp_offset(raw: str | None) -> tuple[float, float, float] | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    parts = [p for p in text.replace(",", " ").split() if p]
+    if len(parts) != 3:
+        return None
+    try:
+        vals = tuple(float(p) for p in parts)
+    except ValueError:
+        return None
+    import math
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    return (vals[0], vals[1], vals[2])
+
+
+def _resolve_effector_env(
+    env: dict[str, str], follow_host: str
+) -> tuple[str, bool, str, str, str]:
+    """Return `(kind, explicit, driver, remote, conflict)` from env + custom TELEOP_CMD."""
+    raw_kind = (env.get("EFFECTOR_KIND") or "").strip()
+    if raw_kind.lower() == "none":
+        norm_kind = "none"
+    else:
+        norm_kind = raw_kind
+    opt_g = _opt_bool(env, "TELEOP_GRIPPER")
+    opt_h = _opt_bool(env, "TELEOP_HAND")
+    driver = (env.get("EFFECTOR_DRIVER") or "").strip()
+    remote = (env.get("EFFECTOR_REMOTE") or "").strip()
+
+    explicit = bool(raw_kind) or (opt_g is not None) or (opt_h is not None)
+    positives: list[str] = []
+    if opt_g is True:
+        positives.append("gripper")
+    if opt_h is True:
+        positives.append("hand")
+    if norm_kind and norm_kind != "none":
+        positives.append(norm_kind)
+
+    conflict = ""
+    unique_pos = sorted(set(positives))
+    if len(unique_pos) > 1:
+        conflict = (
+            "末端执行器配置冲突：同时启用了 " + "、".join(unique_pos)
+            + "（一次只能启用一种末端执行器）"
+        )
+        kind = unique_pos[0]
+    elif norm_kind == "none" and unique_pos:
+        conflict = (
+            "末端执行器配置冲突：EFFECTOR_KIND=none 不能与 "
+            + "、".join(unique_pos) + " 同时使用"
+        )
+        kind = "none"
+    elif unique_pos:
+        kind = unique_pos[0]
+    else:
+        kind = "none"
+
+    # Respect custom TELEOP_CMD effector flags when EFFECTOR_KIND is not overriding them.
+    custom = _split_cmd(env.get("TELEOP_CMD"))
+    if custom and not raw_kind and not conflict:
+        cmd_eff = option_value(tuple(custom), "--effector")
+        has_no_eff = "--no-effector" in custom or (cmd_eff is not None and cmd_eff.lower() == "none")
+        cmd_pos: list[str] = []
+        if "--gripper" in custom:
+            cmd_pos.append("gripper")
+        if "--hand" in custom:
+            cmd_pos.append("hand")
+        if cmd_eff and cmd_eff.lower() != "none":
+            cmd_pos.append(cmd_eff)
+        if len(set(cmd_pos)) > 1:
+            conflict = "自定义 TELEOP_CMD 中同时包含多个末端执行器参数：" + "、".join(sorted(set(cmd_pos)))
+        elif has_no_eff or ("--no-gripper" in custom and "--no-hand" in custom):
+            kind = "none"
+            explicit = True
+        elif cmd_pos:
+            kind = cmd_pos[0]
+            explicit = True
+        else:
+            if "--no-gripper" in custom and kind == "gripper":
+                kind = "none"
+            if "--no-hand" in custom and kind == "hand":
+                kind = "none"
+
+    if not remote:
+        if kind == "gripper":
+            remote = _str(env, "TELEOP_GRIPPER_REMOTE", f"{follow_host}:9003")
+        elif kind == "hand":
+            remote = _str(env, "TELEOP_HAND_REMOTE", f"{follow_host}:9004")
+    return kind, explicit, driver, remote, conflict
 
 
 def _follow_spec(
@@ -731,8 +945,6 @@ def _follow_spec(
         return None
 
     mode = _follow_mode(env)
-    # 参数原样透传给上游脚本（它 exec 到真正的 server），所以硬件检查还能从 argv
-    # 里拿到串口 / CAN 口；litearm SDK 的 PYTHONPATH 由上游脚本自己拼。
     argv = [
         "bash", str(follow_dir / FOLLOW_LAUNCHERS[mode]),
         "--host", _str(env, "FOLLOW_SERVER_BIND_HOST", "127.0.0.1"),
@@ -741,11 +953,6 @@ def _follow_spec(
     if mode == "stm32":
         argv += ["--mode", _str(env, "FOLLOW_SERVER_CTRL_MODE", DEFAULT_FOLLOW_CTRL_MODE),
                  "--port", _str(env, "FOLLOW_SERVER_SERIAL", "/dev/ttyACM0")]
-        no_slew = _opt_bool(env, "FOLLOW_SERVER_NO_SLEW_LIMIT")
-        if no_slew is True:
-            argv.append("--no-slew-limit")
-        elif no_slew is False:
-            argv.append("--slew-limit")
     else:
         argv += ["--iface", _str(env, "FOLLOW_SERVER_CAN", "can0")]
         if _bool(env, "FOLLOW_SERVER_DRY_RUN", False):
@@ -762,18 +969,6 @@ def _follow_spec(
 def _aggregator_spec(
     env: dict[str, str], cfg: Config, follow_dir: Path | None
 ) -> ProcessSpec | None:
-    """状态汇总服务：把各 follow 服务的状态只读轮询下来，按臂发 `vr_arm` / `vr_grip`。
-
-    连的是**桥的 zenoh 监听端点**（client 模式，不另开 17449 端口）：这样上位机从桥
-    那一条会话就能同时订到 `vr_status` 与设备状态，不需要再知道第二个端点。
-
-    `--arm` / `--gripper` 的默认值来自环境变量；臂映射记录（`arms.set`）会在进程
-    启动前把它们换成操作员确认过的口（见 `manifest.Manifest.apply_to_processes`）。
-    `AGGREGATOR_PUBLISH_HZ` 显式给了才传 `--publish-hz`，否则用 follow.yaml 的
-    `aggregator.publish_hz`。
-
-    自定义命令（`STATUS_AGGREGATOR_CMD`）原样用；显式留空 = 这个进程桥不托管。
-    """
     custom = _split_cmd(env.get("STATUS_AGGREGATOR_CMD"))
     if custom:
         return ProcessSpec(name="status_aggregator", argv=tuple(custom))

@@ -295,35 +295,10 @@ class ArmFollowServer:
     # 重力/静摩擦死区，而腕部三轴在 50/2 下已过阻尼，故仅提高前四轴刚度与阻尼。
     DEFAULT_KP = (160.0, 180.0, 100.0, 90.0, 50.0, 50.0, 50.0)
     DEFAULT_KD = (5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0)
-    # 按三级关节电机转速余量与负载惯量分级的软件 slew 速度(rad/s)/加速度(rad/s²)上限：
-    # 在达妙 97/27/12.5 Nm 额定力矩安全余量内缩短高速追赶滞后，同时保留充裕制动裕度与 C¹ 收尾，
-    # 配合与固件 jf_vel_max/fb_stale_s 对齐的平滑主动阻尼与前馈限幅，确保跨 10~55ms 反馈延迟零震荡。
-    DEFAULT_MAX_SPEED = (3.8, 3.8, 4.6, 5.2, 6.0, 6.0, 6.0)
-    DEFAULT_MAX_ACCEL = (18.0, 18.0, 24.0, 28.0, 42.0, 42.0, 42.0)
-    # 制动收尾 C¹ 指数平滑时间常数 (s)：将梯形减速末端 -a_max → 0 的无限加加速度拐角
-    # 柔化为有界加加速度指数收敛，避开前四轴 2.3~4.1Hz 欠阻尼模态的半周期同相激励。
-    DEFAULT_FLARE_TAU = (0.055, 0.068, 0.045, 0.040, 0.020, 0.020, 0.020)
-    # jf 模式前四轴惯量前馈与实测速度主动阻尼：补偿 CMD_JOINT_FOLLOW 无 I·ddq 前馈及
-    # 达妙 MIT 帧 kd<=5 硬件上限。通过 dq_sent = dq_ref + tau_aux / kd 注入等效制动/阻尼力矩，
-    # 保持下发位置 q_sent 与限位后单调参考轨迹 q_cmd 严格一致。
-    DEFAULT_INERTIA_BASE = (0.36, 0.56, 0.20, 0.13, 0.015, 0.018, 0.010)
-    DEFAULT_INERTIA_EXT = (0.14, 0.32, 0.0, 0.0, 0.0, 0.0, 0.0)
-    DEFAULT_ACTIVE_KD = (4.5, 6.2, 2.5, 1.8, 0.0, 0.0, 0.0)
-    ACTIVE_FB_FULL_AGE = 0.065     # s: 反馈帧龄 <=65ms 保持全权重主动阻尼
-    ACTIVE_FB_MAX_AGE = 0.085      # s: 65~85ms 线性衰减归零（对齐固件 fb_stale_s=0.08s，消除 50ms 硬阶跃）
-    ACTIVE_FB_LPF_TAU = 0.0045     # s: ~35Hz 一阶低通，提取 2~4Hz 欠阻尼振荡速度
-    ACTIVE_FB_VEL_DEADBAND = 0.02  # rad/s: 静止期彻底静默
-    JF_DQ_AUX_MAX = 5.0            # rad/s: 注入 dq 偏置限幅（维持与主线一致的制动偏置裕度）
-    # 固件 defaults.c jp->jf_vel_max (1.14.3+): control_loop.c 会将 CMD_JOINT_FOLLOW 的 dq_s
-    # 静默钳制在 ±jf_vel_max，PC 侧同步对齐该包络以免发出被固件截断的过冲前馈速度。
-    FW_JF_VEL_MAX = (6.283, 6.283, 5.864, 5.864, 20.944, 20.944, 20.944)
     MIT_KP_MAX = 500.0
     MIT_KD_MAX = 5.0
-    DEFAULT_NO_SLEW_LIMIT = False
 
-    # 实例状态出厂默认值（保持不可变类型，确保离线 __new__ 单元测试可直接读取而无需分散 getattr 兜底）
-    _no_slew_limit = DEFAULT_NO_SLEW_LIMIT
-    _flare_tau = DEFAULT_FLARE_TAU
+    # 实例状态出厂默认值（保持不可变类型，确保离线 __new__ 单元测试可直接读取）
     _mode = "jf"
     _port = None
     _sp = 0.5
@@ -344,28 +319,19 @@ class ArmFollowServer:
     _last_stream_t = None
     _last_stream_err = 0.0
     _last_clamp_warn = 0.0
-    _last_t = None
     _last_target = None
     _anchor = None
     _hold_count = 0
     _command_target = None
     _command_clamped = False
     _q_cmd = None
-    _dq_cmd = None
-    _ddq_cmd = None
-    _fb_last_seq = None
-    _fb_last_ts = None
-    _fb_last_q = None
-    _fb_vel_est = None
-    _fb_verified = False
     _last_upstream_seq = None
     _last_upstream_mono_ns = None
 
     def __init__(self, port, mode="mit", kp=None, kd=None, sp=0.5,
-                 q_min=None, q_max=None, max_speed=None, max_accel=None,
-                 transport_factory=None, joint_publisher=None,
-                 arm_name=None, arm_id=None, default_arm="left",
-                 stream_hz=DEFAULT_STREAM_HZ, no_slew_limit=DEFAULT_NO_SLEW_LIMIT):
+                 q_min=None, q_max=None, transport_factory=None,
+                 joint_publisher=None, arm_name=None, arm_id=None,
+                 default_arm="left", stream_hz=DEFAULT_STREAM_HZ):
         print(f"[真机] 连接 STM32 {port or '(自动发现 CDC)'} mode={mode}", flush=True)
         self._arm = Stm32Arm(port, transport_factory=transport_factory)
         if self._arm.n != 7:
@@ -399,35 +365,14 @@ class ArmFollowServer:
         self._q_max = _to7(q_max) if q_max else \
             [2.949607, 1.797689, 2.80998, 0.593412, 2.80998, 1.553343, 1.553343]
         self._apply_firmware_limits()
-        if max_speed is not None:
-            parsed_speed = _to7(max_speed)
-            if parsed_speed is None or not all(math.isfinite(v) and v > 0.0 for v in parsed_speed):
-                raise ValueError("max_speed 须为 7 个正有限数")
-            self._max_speed = parsed_speed
-        else:
-            self._max_speed = list(self.DEFAULT_MAX_SPEED)
-        if max_accel is not None:
-            parsed_accel = _to7(max_accel)
-            if parsed_accel is None or not all(math.isfinite(v) and v > 0.0 for v in parsed_accel):
-                raise ValueError("max_accel 须为 7 个正有限数")
-            self._max_accel = parsed_accel
-        else:
-            self._max_accel = list(self.DEFAULT_MAX_ACCEL)
         hz = float(stream_hz)
         if not math.isfinite(hz) or hz <= 0.0:
             raise ValueError("stream_hz 须为正有限数")
         self._stream_hz = max(1.0, hz)
         self._stream_period = 1.0 / self._stream_hz
-        self._no_slew_limit = bool(no_slew_limit)
         print(f"[真机] 限位 q_min={self._q_min}", flush=True)
         print(f"[真机] 限位 q_max={self._q_max}", flush=True)
-        slew_desc = (
-            "slew_limit=off(固件限幅对照)"
-            if self._no_slew_limit
-            else f"max_speed={self._max_speed} max_accel={self._max_accel}"
-        )
-        print(f"[真机] {slew_desc} "
-              f"stream_hz={self._stream_hz:g} (jf/js/mit 插值重发; j 模式不生效)", flush=True)
+        print(f"[真机] stream_hz={self._stream_hz:g} (固件侧限幅; jf/js/mit 周期重发; j 模式单帧下发)", flush=True)
 
         self._following = False
         self._holding = False
@@ -435,25 +380,17 @@ class ArmFollowServer:
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
         self._q_cmd = None
-        self._dq_cmd = [0.0] * 7
-        self._ddq_cmd = [0.0] * 7
-        self._last_t = None
-        self._fb_last_seq = None
-        self._fb_last_ts = None
-        self._fb_last_q = None
-        self._fb_vel_est = [0.0] * 7
-        self._fb_verified = False
         self._last_clamp_warn = 0.0
         self._last_stream_err = 0.0          # 流式帧被 SDK 拒的限频打印时刻
         self._shutdown = threading.Event()   # 优雅关闭标志 (信号触发)
-        self._last_target = None             # 最近一帧仿真下发目标(原始, 未 slew)
+        self._last_target = None             # 最近一帧仿真下发目标(原始)
         self._anchor = None                  # 静止保持锚点(粘滞设定点)
         self._hold_count = 0                 # 连续"目标几乎不变"帧计数
         self._stream_stop = threading.Event()
         self._stream_thread = None
         self._last_cmd_t = 0.0               # monotonic: 最近一次 q/hold 命令到达
-        self._last_stream_t = None           # monotonic: 上一次 slew 下发时刻
-        self._command_target = None          # clamp+sticky 后等待插值下发的目标
+        self._last_stream_t = None           # monotonic: 上一次周期重发时刻
+        self._command_target = None          # clamp+sticky 后等待周期重发的目标
         self._command_clamped = False
         self._joint_pub = joint_publisher
         self._explicit_arm = bool(arm_name)
@@ -487,7 +424,7 @@ class ArmFollowServer:
             raise ValueError("跟随配置限位与固件限位没有交集")
         self._q_min, self._q_max = lower, upper
 
-    # ---- slew/限位 ----
+    # ---- 限位与静止保持 ----
     def _clamp_to_joint_limits(self, q):
         out, clamped = [], []
         for i in range(7):
@@ -498,18 +435,10 @@ class ArmFollowServer:
             out.append(v)
         return out, clamped
 
-    def _reset_slew(self, q):
+    def _reset_target(self, q):
         self._q_cmd = list(q)
-        self._dq_cmd = [0.0] * 7
-        self._ddq_cmd = [0.0] * 7
-        self._last_t = None
         self._anchor = list(q)
         self._hold_count = 0
-        self._fb_last_seq = None
-        self._fb_last_ts = None
-        self._fb_last_q = None
-        self._fb_vel_est = [0.0] * 7
-        self._fb_verified = False
 
     def _sticky_hold(self, raw):
         """静止保持：目标几乎不变则冻结到锚点(去随机游走漂移)，变化大则破冰跟随。"""
@@ -525,64 +454,10 @@ class ArmFollowServer:
         if dev < self.REST_EPS:              # 几乎不动 → 累计到阈值后冻结
             self._hold_count += 1
             if self._hold_count >= self.HOLD_FRAMES:
-                # 只冻结输入目标。限速后的指令可能还在追赶，由 _slew_target 到位后清零速度。
                 return list(self._anchor)
         else:
             self._hold_count = 0             # 边缘带内：照常跟随（避免双死区）
         return list(raw)
-
-    def _slew_target(self, raw_target, dt):
-        if self._no_slew_limit:
-            if self._q_cmd is None:
-                self._reset_slew(raw_target)
-            else:
-                self._q_cmd = list(raw_target)
-                self._dq_cmd = [0.0] * 7
-                self._ddq_cmd = [0.0] * 7
-            return list(self._q_cmd)
-        safe_dt = max(dt, 1e-4)
-        flare_tau = self._flare_tau
-        ddq_cmd = self._ddq_cmd
-        if ddq_cmd is None or len(ddq_cmd) != 7:
-            ddq_cmd = [0.0] * 7
-            self._ddq_cmd = ddq_cmd
-        for i in range(7):
-            v_limit = max(1e-4, self._max_speed[i])
-            a_limit = max(1e-4, self._max_accel[i])
-            dv_max = a_limit * safe_dt
-            diff = raw_target[i] - self._q_cmd[i]
-            v_prev = self._dq_cmd[i]
-            # 连续参考点不能当作逐帧停靠点：在制动初段按 max_accel 保持高速追赶，
-            # 进入距离阈值 d0 = a / ω_eff² 后平滑过渡到 C¹ 指数收尾（v = ω_eff · d），
-            # 消除梯形减速末端 -a_max → 0 的无限加加速度阶跃及其半周期同相激励共振。
-            distance = abs(diff)
-            tau_f = flare_tau[i] if flare_tau is not None else 0.0
-            if tau_f > 1e-4:
-                omega = 1.0 / tau_f
-                omega_eff = omega / (1.0 + omega * safe_dt)
-                d0 = a_limit / (omega_eff * omega_eff)
-                if distance <= d0:
-                    speed = omega_eff * distance
-                else:
-                    rem = distance - d0
-                    v0 = a_limit / omega_eff
-                    speed = math.sqrt((v0 + dv_max) ** 2 + 2.0 * a_limit * rem) - dv_max
-            else:
-                root = math.sqrt(dv_max ** 2 + 2.0 * a_limit * distance)
-                speed = 2.0 * a_limit * distance / (root + dv_max)
-            desired_v = math.copysign(min(v_limit, speed), diff)
-            # 目标反向时仍按加速度约束减速。位置、速度和加速度前馈取自同一步积分。
-            v = max(v_prev - dv_max, min(v_prev + dv_max, desired_v))
-            q_next = self._q_cmd[i] + v * safe_dt
-            if diff * (raw_target[i] - q_next) < 0.0:
-                v_exact = diff / safe_dt
-                if v_prev - dv_max - 1e-9 <= v_exact <= v_prev + dv_max + 1e-9:
-                    q_next = raw_target[i]
-                    v = v_exact
-            ddq_cmd[i] = (v - v_prev) / safe_dt
-            self._q_cmd[i] = q_next
-            self._dq_cmd[i] = v
-        return list(self._q_cmd)
 
     def _absorb_identity(self, msg: dict) -> None:
         if not isinstance(msg, dict):
@@ -803,141 +678,13 @@ class ArmFollowServer:
                 if self._stream_stop.wait(period):
                     return
 
-    def _read_cached_feedback(self):
-        """零阻塞读取缓存中的最新有效硬件反馈帧；异常或故障返回 None。"""
-        arm = getattr(self, "_arm", None)
-        read_fn = getattr(arm, "read_feedback_frame", None) if arm is not None else None
-        if read_fn is None:
-            return None
-        try:
-            frame = read_fn()
-        except Exception:  # noqa: BLE001
-            return None
-        if not isinstance(frame, tuple) or len(frame) != 6:
-            return None
-        hw_seq, frame_ts_s, fb_q, n_j, joint_fault, link_err = frame
-        if link_err is not None or joint_fault != 0 or n_j != 7:
-            return None
-        if not isinstance(hw_seq, int) or isinstance(hw_seq, bool):
-            return None
-        try:
-            ts_val = float(frame_ts_s)
-        except (TypeError, ValueError):
-            return None
-        if not math.isfinite(ts_val) or ts_val <= 0.0:
-            return None
-        if not isinstance(fb_q, (list, tuple)) or len(fb_q) != 7:
-            return None
-        try:
-            fb_q7 = [float(v) for v in fb_q]
-        except (TypeError, ValueError):
-            return None
-        if not all(math.isfinite(v) for v in fb_q7):
-            return None
-        return (hw_seq, ts_val, fb_q7)
-
-    def _compute_jf_stream_dq(self, now: float, kd, fb_sample):
-        """在持锁状态下计算 jf 模式补偿后的等效速度前馈 dq_sent。
-
-        仅当 hw_seq 实测推进且未过期时启用低通实测速度主动阻尼；
-        任何离线常数桩（hw_seq 不变）或停滞帧会自动退化为纯开环惯量前馈。
-        """
-        if self._no_slew_limit:
-            return [0.0] * 7
-        fb_vel = self._fb_vel_est
-        if fb_vel is None or len(fb_vel) != 7:
-            fb_vel = [0.0] * 7
-            self._fb_vel_est = fb_vel
-        ddq_cmd = self._ddq_cmd
-        if ddq_cmd is None or len(ddq_cmd) != 7:
-            ddq_cmd = [0.0] * 7
-            self._ddq_cmd = ddq_cmd
-
-        if fb_sample is not None:
-            hw_seq, frame_ts_s, fb_q = fb_sample
-            last_seq = self._fb_last_seq
-            last_ts = self._fb_last_ts
-            last_q = self._fb_last_q
-            if last_seq is None:
-                self._fb_last_seq = hw_seq
-                self._fb_last_ts = frame_ts_s
-                self._fb_last_q = fb_q
-                self._fb_verified = False
-            elif hw_seq != last_seq:
-                dt_fb = (frame_ts_s - last_ts) if last_ts is not None else -1.0
-                if 1e-3 <= dt_fb <= 0.08 and last_q is not None:
-                    alpha = dt_fb / (self.ACTIVE_FB_LPF_TAU + dt_fb)
-                    for i in range(7):
-                        raw_v = (fb_q[i] - last_q[i]) / dt_fb
-                        fb_vel[i] += alpha * (raw_v - fb_vel[i])
-                    self._fb_verified = True
-                else:
-                    fb_vel[:] = [0.0] * 7
-                    self._fb_verified = False
-                self._fb_last_seq = hw_seq
-                self._fb_last_ts = frame_ts_s
-                self._fb_last_q = fb_q
-
-        last_ts = self._fb_last_ts
-        fb_age = (now - last_ts) if last_ts is not None else 999.0
-        fb_weight = 0.0
-        if (
-            self._fb_verified
-            and last_ts is not None
-            and -0.01 <= fb_age <= self.ACTIVE_FB_MAX_AGE
-        ):
-            full_age = self.ACTIVE_FB_FULL_AGE
-            if fb_age <= full_age or self.ACTIVE_FB_MAX_AGE <= full_age:
-                fb_weight = 1.0
-            else:
-                fb_weight = (self.ACTIVE_FB_MAX_AGE - fb_age) / (
-                    self.ACTIVE_FB_MAX_AGE - full_age
-                )
-        if fb_weight <= 0.0:
-            for i in range(7):
-                fb_vel[i] *= 0.8
-
-        ext = max(0.0, min(1.0, (self._q_cmd[3] + 2.1) / 2.1))
-        fw_vel_max = self.FW_JF_VEL_MAX
-        dq_sent = []
-        for i in range(7):
-            dq_ref = self._dq_cmd[i]
-            if kd[i] <= 1e-3:
-                val = dq_ref
-            else:
-                inertia_i = self.DEFAULT_INERTIA_BASE[i] + self.DEFAULT_INERTIA_EXT[i] * ext
-                tau_ff = inertia_i * ddq_cmd[i]
-                tau_damp = 0.0
-                if fb_weight > 0.0 and self.DEFAULT_ACTIVE_KD[i] > 0.0:
-                    v_err = fb_vel[i] - dq_ref
-                    db = self.ACTIVE_FB_VEL_DEADBAND
-                    if abs(v_err) > db:
-                        v_err = math.copysign(abs(v_err) - db, v_err)
-                    else:
-                        v_err = 0.0
-                    tau_damp = -self.DEFAULT_ACTIVE_KD[i] * fb_weight * v_err
-                dq_aux = max(
-                    -self.JF_DQ_AUX_MAX,
-                    min(self.JF_DQ_AUX_MAX, (tau_ff + tau_damp) / kd[i]),
-                )
-                val = dq_ref + dq_aux
-            if fw_vel_max is not None:
-                lim = fw_vel_max[i]
-                val = max(-lim, min(lim, val))
-            dq_sent.append(val)
-        return dq_sent
-
     def _stream_tick(self, now: float, *, upstream_seq=None, resampled: bool = True):
-        """推进一拍 slew 并在锁外下发硬件帧与 follow_command 遥测。返回 (did_attempt, err_str)。"""
+        """在锁外按 stream_hz 周期重发当前目标与 follow_command 遥测。返回 (did_attempt, err_str)。"""
         if resampled:
             if self._stream_stop is not None and self._stream_stop.is_set():
                 return False, None
             if self._shutdown is not None and self._shutdown.is_set():
                 return False, None
-        fb_sample = (
-            self._read_cached_feedback()
-            if (self._mode == "jf" and not self._no_slew_limit) else None
-        )
         with self._lock:
             if not self._following or self._mode == "j":
                 return False, None
@@ -949,24 +696,16 @@ class ArmFollowServer:
                 self._command_target = None
                 self._last_stream_t = None
                 self._idle_timed_out = True
-                if self._dq_cmd is not None:
-                    self._dq_cmd[:] = [0.0] * 7
-                if self._ddq_cmd is not None:
-                    self._ddq_cmd[:] = [0.0] * 7
                 return False, None
-            dt = (self._stream_period if self._last_stream_t is None
-                  else max(1e-4, min(0.05, now - self._last_stream_t)))
             self._last_stream_t = now
-            q7 = self._slew_target(self._command_target, dt)
+            q7 = list(self._command_target)
+            self._q_cmd = list(q7)
+            dq7 = [0.0] * 7
             mode = self._mode
             kp = list(self._kp)
             kd = list(self._kd)
             sp = self._sp
             holding = bool(self._holding)
-            if mode == "jf" and not holding and not self._no_slew_limit:
-                dq7 = self._compute_jf_stream_dq(now, kd, fb_sample)
-            else:
-                dq7 = list(self._dq_cmd)
             up_seq = self._last_upstream_seq if upstream_seq is None else upstream_seq
             up_ts_ns = self._last_upstream_mono_ns
             was_clamped = bool(self._command_clamped)
@@ -1033,7 +772,7 @@ class ArmFollowServer:
                         self._idle_timed_out = False
                         self._last_cmd_t = time.monotonic()
                         if q_now:
-                            self._reset_slew(q_now)
+                            self._reset_target(q_now)
                 self._ensure_stream_thread()
                 return {"ok": True, "cmd": cmd, "already": True}
             ok = self._arm.enable()              # 清故障+使能, 返回是否真的已使能
@@ -1052,7 +791,7 @@ class ArmFollowServer:
                 self._last_stream_t = None
                 self._last_cmd_t = time.monotonic()
                 if q:
-                    self._reset_slew(q)
+                    self._reset_target(q)
             self._ensure_stream_thread()
             resp = {"ok": True, "cmd": cmd}
             if q:
@@ -1077,7 +816,7 @@ class ArmFollowServer:
                     self._idle_timed_out = False
                     self._last_stream_t = None
                     self._last_cmd_t = time.monotonic()
-                    self._reset_slew(q7)
+                    self._reset_target(q7)
                 self._ensure_stream_thread()
             return {"ok": ok, "cmd": cmd}
 
@@ -1092,7 +831,6 @@ class ArmFollowServer:
             up_ts_ns = int(raw_ts_ns) if isinstance(raw_ts_ns, int) and not isinstance(raw_ts_ns, bool) else None
             j_send_q = None
             was_clamped = False
-            fb_sample = self._read_cached_feedback()
             now_mono = time.monotonic()
             with self._lock:
                 last_cmd_t = self._last_cmd_t
@@ -1123,26 +861,12 @@ class ArmFollowServer:
                             print("[真机] 目标超出关节限位, 已 clamp: %s" % detail,
                                   flush=True)
                     q7 = self._sticky_hold(q7)   # 静止保持：目标几乎不变则冻结去漂移
-                    if self._q_cmd is None:
-                        self._reset_slew(q7)
-                    elif was_idle_expired:
+                    if was_idle_expired:
                         self._last_stream_t = None
-                        self._idle_timed_out = False
-                        if (
-                            fb_sample is not None
-                            and -0.01 <= (now_mono - fb_sample[1]) <= 0.25
-                        ):
-                            self._reset_slew(fb_sample[2])
-                        else:
-                            self._reset_slew(q7)
-                    else:
-                        self._idle_timed_out = False
+                    self._idle_timed_out = False
+                    self._q_cmd = list(q7)
                     if mode == "j":
-                        # MOVE_J 每帧重规划，不能固定高频重发（会不断重启 S 曲线）。
-                        dt = (0.05 if self._last_t is None
-                              else max(1e-4, min(0.05, now_mono - self._last_t)))
-                        self._last_t = now_mono
-                        j_send_q = self._slew_target(q7, dt)
+                        j_send_q = list(q7)
                     else:
                         self._command_target = list(q7)
                         self._command_clamped = was_clamped
@@ -1174,8 +898,7 @@ class ArmFollowServer:
                 )
                 return {"ok": True, "cmd": cmd}
 
-            # jf/js/mit：新目标到达时立即锁相推进首拍（零附加延迟、同步回传串口故障），
-            # 随后由后台线程按 stream_hz（默认 200Hz = 5ms）平滑插值填满帧间间隙。
+            # jf/js/mit：新目标到达时立即直发首拍，随后由后台线程按 stream_hz（默认 200Hz）重发喂固件看门狗。
             _, send_err = self._stream_tick(
                 time.monotonic(), upstream_seq=up_seq, resampled=False
             )
@@ -1197,7 +920,7 @@ class ArmFollowServer:
                 self._last_target = None
                 if q is None:
                     return {"ok": False, "cmd": cmd, "error": "no measured or commanded hold position"}
-                self._reset_slew(q)
+                self._reset_target(q)
                 self._last_cmd_t = now_mono
                 self._last_stream_t = now_mono
                 self._command_target = list(q)
@@ -1207,7 +930,7 @@ class ArmFollowServer:
                 sp = self._sp
                 kp = list(self._kp)
                 kd = list(self._kd)
-                dq_zero = list(self._dq_cmd)
+                dq_zero = [0.0] * 7
                 q_hold = list(q)
             # Preserve mode and gains; never use movej/latch for grip release.
             if following:
@@ -1391,15 +1114,8 @@ def build_arg_parser():
     p.add_argument("--sp", type=float, default=0.5, help="move_j 速度倍率 0~1")
     p.add_argument("--q-min", type=float, nargs=7, default=None)
     p.add_argument("--q-max", type=float, nargs=7, default=None)
-    p.add_argument("--max-speed", type=float, nargs=7, default=None)
-    p.add_argument("--max-accel", type=float, nargs=7, default=None)
-    p.add_argument("--no-slew-limit", dest="no_slew_limit", action="store_true",
-                   default=ArmFollowServer.DEFAULT_NO_SLEW_LIMIT,
-                   help="放开 Follow 侧速度/加速度 slew 限幅，交由固件运动保护限幅（保留关节限位、hold 与断连看门狗，供对照测试）")
-    p.add_argument("--slew-limit", dest="no_slew_limit", action="store_false",
-                   help="启用 Follow 侧速度/加速度 slew 限幅（默认）")
     p.add_argument("--stream-hz", type=float, default=ArmFollowServer.DEFAULT_STREAM_HZ,
-                   help="jf/js/mit 目标插值重发频率 Hz (默认 200; j 模式不生效)")
+                   help="jf/js/mit 目标周期重发频率 Hz (默认 200; 固件侧限幅; j 模式不生效)")
     p.add_argument("--arm", choices=["left", "right"], default=None,
                    help="臂侧标识（不传则按遥操握手或端口 9001=left/9002=right 自动推断）")
     p.add_argument("--arm-id", default=None,
@@ -1423,11 +1139,10 @@ def main():
 
     default_arm = "right" if args.tcp_port == 9002 else "left"
     server = ArmFollowServer(args.port, args.mode, args.kp, args.kd, args.sp,
-                             args.q_min, args.q_max, args.max_speed, args.max_accel,
+                             args.q_min, args.q_max,
                              joint_publisher=joint_pub, arm_name=args.arm,
                              arm_id=args.arm_id, default_arm=default_arm,
-                             stream_hz=args.stream_hz,
-                             no_slew_limit=args.no_slew_limit)
+                             stream_hz=args.stream_hz)
 
     # Ctrl+C / kill 时先打断机械臂就地持位, 再退出进程 (防跟随中突然断连塌臂)
     def _on_signal(signum, frame):

@@ -11,6 +11,7 @@ teleop/
 │   ├── teleop_sim.py                  # pybullet 遥操仿真：J4 奇异脱困、IK 调度与速度/加速度限幅
 │   ├── pose_target.py                 # 固定锚点映射、自适应二阶滤波与空间滞回
 │   ├── vr_source.py                   # Zenoh 帧流订阅与队列
+│   ├── effector_node.py               # 独立可插拔末端控制节点与 EffectorDriver 抽象
 │   ├── joint_stream.py                # 异步关节角遥测发布
 │   ├── pin_ik.py                      # pinocchio + pink 微分 IK
 │   ├── exact_ik.py                    # 精确任务速度 + 受限阻尼跟随
@@ -26,7 +27,7 @@ teleop/
 │       ├── urdf/                      # xacro 源 + 生成好的 .urdf
 │       └── meshes/ + meshes_lowpoly/  # 同上分工
 ├── launch/                            # 一键启停脚本（run_teleop_webxr.py / stop_teleop.sh）
-├── scripts/                           # 遥操服务（zenoh 订阅 / WS 监听）、ROS2 发布、动作辅助脚本
+├── scripts/                           # 遥操服务（ws_echo_server.py）、独立末端节点（effector_node.py）、遥测工具
 ├── environments/                      # conda 环境定义 + 一键重建
 ├── tests/                             # 测试
 ├── Makefile                           # 常用命令
@@ -84,7 +85,7 @@ make test         # 全部
 | `sim` | `teleop_sim.SimConfig`（频率、限幅、低通、home、收敛容差） |
 | `mapping` | `teleop_sim.SimConfig` 的轴映射（**标定值**，侧装/正装/单臂各一套） |
 | `pin_ik` / `exact_ik` | 两个 IK 后端的求解器参数 |
-| `real` / `effector` / `controller` | 真机桥接、灵巧手/夹爪远端地址、手柄语义 |
+| `real` / `effector` / `controller` | 真机桥接、独立可插拔末端驱动预设与 `*_tcp_offset` 标定槽、手柄语义 |
 
 ### 加一个新选项要动的地方
 

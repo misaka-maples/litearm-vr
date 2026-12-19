@@ -31,6 +31,14 @@ RECORD=0
 RECORD_DIR=""
 ACTION=up          # up | stop | status | check
 PY=""
+EFF_GRIPPER=""     # "" | "1" | "0"
+EFF_HAND=""        # "" | "1" | "0"
+EFF_KIND=""        # "" | "none" | "gripper" | "hand" | <name>
+EFF_DRIVER=""
+EFF_REMOTE=""
+EFF_GRIPPER_REMOTE=""
+EFF_HAND_REMOTE=""
+TCP_OFFSET=""
 
 die() { echo "错误：$*" >&2; exit 1; }
 note() { echo "[$1] ${*:2}"; }
@@ -42,9 +50,26 @@ usage() {
 选项：
   --env FILE     指定 env 文件（默认依次找 ./bridge.env、/etc/litearm-vr-bridge.env、
                  ~/.config/litearm-vr-bridge/env）
-  --link         接上真机链路：发 teleop.start，按配置拉起 follow_server + teleop
+  --link         接上真机链路：发 teleop.start，按配置拉起 follow_server + teleop (+ effector)
   --no-link      只起桥，不发 teleop.start
   --yes, -y      真机确认不问（非交互环境必须给）
+  --gripper      启用独立夹爪控制节点并选择夹爪标定 tcp_offset（与 --hand 互斥）
+  --no-gripper   禁用夹爪（与 --no-hand 组合可回到裸臂）
+  --hand         启用独立灵巧手控制节点并选择灵巧手标定 tcp_offset（与 --gripper 互斥）
+  --no-hand      禁用灵巧手
+  --effector KIND
+                 指定独立末端设备预设：none | gripper | hand | 自定义 profile 名
+  --no-effector  裸臂模式（不启末端节点，恢复 tuning.tcp_offset）
+  --effector-driver DRIVER
+                 自定义末端驱动：gripper | hand | command | module_or_path.py:ClassName
+  --effector-remote TARGET
+                 自定义末端服务 host:port 或 command 驱动命令模板
+  --gripper-remote HOST:PORT
+                 夹爪服务地址（默认 <follow_host>:9003）
+  --hand-remote HOST:PORT
+                 灵巧手服务地址（默认 <follow_host>:9004）
+  --tcp-offset X Y Z
+                 手动覆盖 3D 法兰系 TCP 偏置（米，包含 0 0 0；优先级高于设备标定）
   --record       自动录制本次会话的五路关节遥测到时间戳 JSONL（默认落 logs/）
   --record-dir DIR
                  指定遥测 JSONL 输出目录（隐含开启 --record）
@@ -70,23 +95,62 @@ resolve_record_dir() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --env)        [ $# -ge 2 ] || die "--env 需要文件路径"; ENV_FILE="$2"; shift 2 ;;
-    --link)       LINK=yes; shift ;;
-    --no-link)    LINK=no; shift ;;
-    --yes|-y)     ASSUME_YES=1; shift ;;
-    --record)     RECORD=1; shift ;;
-    --record-dir) [ $# -ge 2 ] || die "--record-dir 需要目录路径"; RECORD=1; RECORD_DIR="$(resolve_record_dir "$2")"; shift 2 ;;
-    --record-dir=*) RECORD=1; RECORD_DIR="$(resolve_record_dir "${1#*=}")"; shift ;;
-    --no-service) USE_SERVICE=no; shift ;;
-    --no-venv)    USE_VENV=0; shift ;;
-    --no-check)   DO_CHECK=0; shift ;;
-    --check-only) ACTION=check; shift ;;
-    --stop)       ACTION=stop; shift ;;
-    --status)     ACTION=status; shift ;;
-    -h|--help)    usage; exit 0 ;;
-    *)            die "未知参数：$1（-h 看用法）" ;;
+    --env)             [ $# -ge 2 ] || die "--env 需要文件路径"; ENV_FILE="$2"; shift 2 ;;
+    --link)            LINK=yes; shift ;;
+    --no-link)         LINK=no; shift ;;
+    --yes|-y)          ASSUME_YES=1; shift ;;
+    --gripper)         EFF_GRIPPER=1; shift ;;
+    --no-gripper)      EFF_GRIPPER=0; shift ;;
+    --hand)            EFF_HAND=1; shift ;;
+    --no-hand)         EFF_HAND=0; shift ;;
+    --effector)        [ $# -ge 2 ] || die "--effector 需要设备名或 none"; EFF_KIND="$2"; shift 2 ;;
+    --effector=*)      EFF_KIND="${1#*=}"; shift ;;
+    --no-effector)     EFF_KIND=none; shift ;;
+    --effector-driver) [ $# -ge 2 ] || die "--effector-driver 需要驱动名或插件路径"; EFF_DRIVER="$2"; shift 2 ;;
+    --effector-driver=*) EFF_DRIVER="${1#*=}"; shift ;;
+    --effector-remote) [ $# -ge 2 ] || die "--effector-remote 需要地址或命令模板"; EFF_REMOTE="$2"; shift 2 ;;
+    --effector-remote=*) EFF_REMOTE="${1#*=}"; shift ;;
+    --gripper-remote)  [ $# -ge 2 ] || die "--gripper-remote 需要 HOST:PORT"; EFF_GRIPPER_REMOTE="$2"; shift 2 ;;
+    --gripper-remote=*) EFF_GRIPPER_REMOTE="${1#*=}"; shift ;;
+    --hand-remote)     [ $# -ge 2 ] || die "--hand-remote 需要 HOST:PORT"; EFF_HAND_REMOTE="$2"; shift 2 ;;
+    --hand-remote=*)   EFF_HAND_REMOTE="${1#*=}"; shift ;;
+    --tcp-offset)      [ $# -ge 4 ] || die "--tcp-offset 需要三个数值 X Y Z"; TCP_OFFSET="$2 $3 $4"; shift 4 ;;
+    --record)          RECORD=1; shift ;;
+    --record-dir)      [ $# -ge 2 ] || die "--record-dir 需要目录路径"; RECORD=1; RECORD_DIR="$(resolve_record_dir "$2")"; shift 2 ;;
+    --record-dir=*)    RECORD=1; RECORD_DIR="$(resolve_record_dir "${1#*=}")"; shift ;;
+    --no-service)      USE_SERVICE=no; shift ;;
+    --no-venv)         USE_VENV=0; shift ;;
+    --no-check)        DO_CHECK=0; shift ;;
+    --check-only)      ACTION=check; shift ;;
+    --stop)            ACTION=stop; shift ;;
+    --status)          ACTION=status; shift ;;
+    -h|--help)         usage; exit 0 ;;
+    *)                 die "未知参数：$1（-h 看用法）" ;;
   esac
 done
+
+# 校验末端执行器参数互斥（一次只能启用一种设备）
+eff_pos=()
+[ "$EFF_GRIPPER" = "1" ] && eff_pos+=("gripper")
+[ "$EFF_HAND" = "1" ] && eff_pos+=("hand")
+if [ -n "$EFF_KIND" ] && [ "$EFF_KIND" != "none" ]; then
+  case " ${eff_pos[*]:-} " in
+    *" $EFF_KIND "*) ;;
+    *) eff_pos+=("$EFF_KIND") ;;
+  esac
+fi
+if [ "${#eff_pos[@]}" -gt 1 ]; then
+  die "参数冲突：同时指定了 ${eff_pos[*]}（一次只能启用一种末端执行器）"
+fi
+if [ "$EFF_KIND" = "none" ] && [ "${#eff_pos[@]}" -gt 0 ]; then
+  die "参数冲突：--no-effector/--effector none 不能与 ${eff_pos[*]} 同时使用"
+fi
+if [ "$EFF_KIND" = "gripper" ] && [ "$EFF_GRIPPER" = "0" ]; then
+  die "参数冲突：--effector gripper 与 --no-gripper 不能同时使用"
+fi
+if [ "$EFF_KIND" = "hand" ] && [ "$EFF_HAND" = "0" ]; then
+  die "参数冲突：--effector hand 与 --no-hand 不能同时使用"
+fi
 
 # --check-only 要求"跑预检后退出"，--no-check 要求"跳过预检" —— 两者叠加
 # 会什么都不检查就返回 0，脚本里看着"预检通过"其实什么都没跑，所以直接拒。
@@ -157,6 +221,37 @@ pick_python() {
 }
 
 load_env
+# 应用命令行末端开关（覆盖 env 文件里的旧设置）
+if [ "${#eff_pos[@]}" -eq 1 ]; then
+  chosen="${eff_pos[0]}"
+  export EFFECTOR_KIND="$chosen"
+  if [ "$chosen" = "gripper" ]; then
+    export TELEOP_GRIPPER=1 TELEOP_HAND=0
+  elif [ "$chosen" = "hand" ]; then
+    export TELEOP_GRIPPER=0 TELEOP_HAND=1
+  else
+    export TELEOP_GRIPPER=0 TELEOP_HAND=0
+  fi
+elif [ "$EFF_KIND" = "none" ]; then
+  export EFFECTOR_KIND=none TELEOP_GRIPPER=0 TELEOP_HAND=0
+elif [ "$EFF_GRIPPER" = "0" ] && [ "$EFF_HAND" = "0" ]; then
+  export EFFECTOR_KIND=none TELEOP_GRIPPER=0 TELEOP_HAND=0
+else
+  if [ "$EFF_GRIPPER" = "0" ]; then
+    export TELEOP_GRIPPER=0
+    [ "${EFFECTOR_KIND:-}" = "gripper" ] && export EFFECTOR_KIND=none
+  fi
+  if [ "$EFF_HAND" = "0" ]; then
+    export TELEOP_HAND=0
+    [ "${EFFECTOR_KIND:-}" = "hand" ] && export EFFECTOR_KIND=none
+  fi
+fi
+[ -n "$EFF_DRIVER" ] && export EFFECTOR_DRIVER="$EFF_DRIVER"
+[ -n "$EFF_REMOTE" ] && export EFFECTOR_REMOTE="$EFF_REMOTE"
+[ -n "$EFF_GRIPPER_REMOTE" ] && export TELEOP_GRIPPER_REMOTE="$EFF_GRIPPER_REMOTE"
+[ -n "$EFF_HAND_REMOTE" ] && export TELEOP_HAND_REMOTE="$EFF_HAND_REMOTE"
+[ -n "$TCP_OFFSET" ] && export TELEOP_TCP_OFFSET="$TCP_OFFSET"
+
 if [ "$RECORD" = 1 ]; then
   export BRIDGE_RECORD=1
   if [ -n "$RECORD_DIR" ]; then

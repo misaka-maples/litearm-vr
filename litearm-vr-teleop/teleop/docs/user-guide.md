@@ -21,7 +21,7 @@ cp config/teleop.yaml config/my_arm.yaml   # edit this copy, leave the shipped f
   `--no-dual`); a `true` value in the file can still be turned off from the
   command line.
 - Sections marked as **calibration values** (`mapping`, gripper travel, and
-  `tuning.tcp_offset`'s grasp point when a gripper is fitted) were measured
+  per-device `effector.*_tcp_offset` / `tuning.tcp_offset`) were measured
   against the real arm. Do not change them without recalibrating: nothing
   errors, but the hand-to-arm correspondence becomes wrong.
 - Removing a key from the configuration file does not error; that key falls
@@ -34,7 +34,9 @@ cp config/teleop.yaml config/my_arm.yaml   # edit this copy, leave the shipped f
    reads frames from that topic by default.
 2. **Start the server** (PC):
    ```bash
-   ./launch/run_teleop_webxr.py      # one process: zenoh subscription + pybullet simulation
+   ./launch/run_teleop_webxr.py              # bare arm (zenoh + pybullet)
+   ./launch/run_teleop_webxr.py --gripper    # + independent effector_node.py & gripper tcp_offset preset
+   ./launch/run_teleop_webxr.py --hand       # + independent effector_node.py & hand tcp_offset preset
    ```
    A pybullet 3D window opens (drag to rotate, scroll to zoom) and the arm holds
    its initial pose. The terminal prints
@@ -59,7 +61,7 @@ cp config/teleop.yaml config/my_arm.yaml   # edit this copy, leave the shipped f
    | Active controller `A` button pressed | Explicit smooth cosine homing back to `home` |
    | Both grips released + hold the left menu button (or both thumbstick clicks) for 1.2 s | Recenter: rotate the tracking frame to the direction you face now |
    | Release and press `gripActive` again | Re-anchor in the new frame and resume |
-   | Trigger | Gripper / dexterous hand (needs `--gripper` or `--hand`; ignored in pure sim) |
+   | Trigger | Independent `effector_node.py` (needs mutually exclusive `--gripper`, `--hand`, or `--effector <kind>`; ignored by arm IK) |
 
 ## Recenter after turning to face a new direction
 

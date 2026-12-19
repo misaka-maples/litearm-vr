@@ -123,7 +123,6 @@ class HoldTests(unittest.TestCase):
             self.assertTrue(reply["ok"])
             self.assertEqual(server._q_cmd, expected)
             self.assertIsNone(server._last_target)
-            self.assertEqual(server._dq_cmd, [0]*7)
             server._arm.joint_follow_stream.assert_called_once_with(
                 expected, [0]*7, [50]*7, [2]*7)
             server._arm.measured_state.return_value = {"valid": True, "q": [0.5]*7}

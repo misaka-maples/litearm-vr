@@ -97,12 +97,19 @@ class DescribeTest(unittest.TestCase):
         (proc / "77" / "comm").write_text("follow_server\n", encoding="utf-8")
         os.symlink(dev, fd / "0")
 
+        from litearm_vr_bridge.manifest import EffectorRecord
+
         cfg = Config(follow_mode="stm32")
         manifest = Manifest(
             None,
             {
                 "armA": ArmRecord(
-                    "armA", "left", str(dev), "can0", "record", "2026-01-01T00:00:00+00:00"
+                    "armA", "left", str(dev), "record", "2026-01-01T00:00:00+00:00"
+                )
+            },
+            effectors={
+                "armA": EffectorRecord(
+                    "armA", "gripper", "can0", "127.0.0.1:9003", "record", "2026-01-01T00:00:00+00:00"
                 )
             },
         )

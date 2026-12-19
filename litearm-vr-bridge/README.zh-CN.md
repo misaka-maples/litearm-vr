@@ -45,12 +45,18 @@ sudo ./scripts/install.sh     # 一次性：建 venv、装 systemd、生成 /etc
 
 ./scripts/up.sh               # 之后日常就这一条
 ./scripts/up.sh --link        # 接真机链路（见下面的"真机分档"）
+./scripts/up.sh --link --gripper # 接链路 + 独立末端节点与夹爪 tcp_offset 预设
+./scripts/up.sh --link --hand    # 接链路 + 独立末端节点与灵巧手 tcp_offset 预设
+./scripts/up.sh --link --no-gripper --no-hand  # 裸臂模式（不起 effector 进程）
+./scripts/up.sh --link --gripper --tcp-offset 0 0 0.16  # 显式覆盖法兰系工具点偏移
 ./scripts/up.sh --link --record  # 接链路并自动录制本次会话的五路关节遥测（默认落 logs/joints_*.jsonl）
 ./scripts/up.sh --status      # 看一眼链路现状
 ./scripts/up.sh --stop        # 停（它会先 latch 就地持位，刷盘收掉录制进程与子进程）
 ```
 
 `up.sh` 依次做：加载 env → 预检（`--doctor`）→ 起桥 → 按规则拉链路 → 打印头显该填的地址。
+
+末端开关（`--gripper`、`--hand`、`--effector <kind>|none`、`--no-effector`、`--no-gripper`、`--no-hand`）互斥，并配置独立托管的 `effector` 进程（对应 `bridge.env` 的 `EFFECTOR_KIND`、`EFFECTOR_DRIVER`、`EFFECTOR_REMOTE`、`EFFECTOR_CMD`、`TELEOP_TCP_OFFSET`）。停掉或重启 `effector`（甚至其崩溃）均不影响 7 轴臂遥操；`arms.json` v2 将末端独立存放于 `effectors` 段（加载时自动兼容迁移旧版 v1 `arms.<id>.gripper`）。
 
 加 `--record`（或 `--record-dir DIR` 指定输出目录）时，桥会在本次会话启动时自动为托管的 `teleop` 与 `follow_server` 开启本地 TCP 遥测端口（无需手改 `teleop.yaml`、`follow.yaml` 或 env 文件），并在后台托管 `joint_telemetry_tool.py record`，把 `ik`、`sim_current`、`sim_command`、`follow_command`、`real_measured` 五路流一并写入带时间戳的 `joints_YYYYMMDD_HHMMSS.jsonl`。无论是 `./scripts/up.sh --stop`、`Ctrl-C` 还是 `teleop.stop` / `estop`，录制文件都会优雅刷盘关闭，可直接交给 `joint_telemetry_tool.py summary`、`plot` 与 `replay` 分析。
 

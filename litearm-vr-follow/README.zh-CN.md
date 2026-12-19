@@ -203,7 +203,7 @@ python3 status_listen.py                                        # 通配订阅�
 
 ### 实时关节角遥测流（`vr_joints`）
 
-两版臂跟随服务（`arm_follow_server_stm32.py` 与 `arm_follow_server_sdk.py`）默认按硬件原生反馈频率向 Zenoh `litearm/v4/{arm_id}/vr_joints`（及可选 `--telemetry-tcp HOST:PORT`）异步发布 `real_measured`（真机实测关节角）与 `follow_command`（经限位/slew 后实际发往固件的指令角）：
+两版臂跟随服务（`arm_follow_server_stm32.py` 与 `arm_follow_server_sdk.py`）默认按硬件原生反馈频率向 Zenoh `litearm/v4/{arm_id}/vr_joints`（及可选 `--telemetry-tcp HOST:PORT`）异步发布 `real_measured`（真机实测关节角）与 `follow_command`（经关节限位 clamp 后实际发往固件的指令角）：
 
 - 仅当硬件收到新反馈帧（如 STM32 100Hz 状态帧 `seq` 推进、SDK 7 轴 `fresh=true`）时标记 `valid=true`；
 - 超时过期、断连或断轴故障时发布 `valid=false, q=null`，绝不用缓存旧值冒充新反馈；
@@ -278,14 +278,12 @@ sdk 版依赖 `pylitearm`（走 `can0`）。`run_sdk_server.sh` 里有一段对 
 
 # 临时覆盖（命令行 > follow.yaml）
 ./run_stm32_server.sh --mode js --tcp-port 9001               # 免调增益
-./run_stm32_server.sh --no-slew-limit                         # 放开 Follow slew，交由固件限幅对照
-./run_stm32_server.sh --slew-limit                            # 强制开启 Follow slew（覆盖 YAML）
 ./run_sdk_server.sh  --dry-run                                # 无硬件验协议
 ```
 
-`--mode` 四选一，对应固件的四种跟随方式：`jf`（joint follow，**默认**）/ `js` / `j` / `mit`。STM32 版在 `jf` 与 `mit` 模式下默认按关节电机等级与惯量分级设置 `kp = [160, 180, 100, 90, 50, 50, 50]`、`kd = [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0]`（处于达妙 MIT 帧 `kp <= 500`、`kd <= 5` 量程内），提高前四轴高速急停收敛刚度与阻尼，同时保持腕部三轴过阻尼；软件 slew 限幅按肩/肘/腕三级分级为 `max_speed = [3.8, 3.8, 4.6, 5.2, 6.0, 6.0, 6.0]` rad/s、`max_accel = [18.0, 18.0, 24.0, 28.0, 42.0, 42.0, 42.0]` rad/s²，并在制动末端采用 `C¹` 指数收尾，在降低限速内高速跟随滞后的同时保留跨反馈延迟下的充裕阻尼裕度、保持 `cmd_q` 严格单调零超调。对照测试也可通过 `--no-slew-limit` / `--slew-limit`（或桥 `FOLLOW_SERVER_NO_SLEW_LIMIT`、`follow.yaml` 的 `arm_stm32.no_slew_limit`，优先级为 `命令行 > 桥环境变量 > follow.yaml > false`）开关 Follow 侧速度/加速度限幅，同时始终保留关节边界 clamp、松手 `hold` 与 `0.25 s` 断连超时保护。
+`--mode` 四选一，对应固件的四种跟随方式：`jf`（joint follow，**默认**）/ `js` / `j` / `mit`。STM32 版在 `jf` 与 `mit` 模式下默认按关节电机等级与惯量分级设置 `kp = [160, 180, 100, 90, 50, 50, 50]`、`kd = [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0]`（处于达妙 MIT 帧 `kp <= 500`、`kd <= 5` 量程内），提高前四轴高速急停收敛刚度与阻尼，同时保持腕部三轴过阻尼。`arm_follow_server_stm32.py` 已移除 Follow 侧速度/加速度 slew 限幅与主动阻尼：目标角始终全速透传、交由 STM32 固件统一限幅，同时始终保留关节限位 clamp、静止保持（`_sticky_hold`）、松手 `hold`（`dq = 0`）、200 Hz 重发与 `0.25 s` 断连超时保护。
 
-`jf` / `js` / `mit` 下，收到的 `q` 帧在到达当拍立即推进首步，并由后台线程按 `--stream-hz`（默认 200 Hz，对应 `follow.yaml` 的 `stream_hz`）连续插值重发。固件看到的是连续小步目标，而不是上游 60 Hz 的零阶保持阶跃，从而消掉大部分 `Kp·Δq` / `B·Δdq` 力矩台阶（首拍 `follow_command` 遥测还会保留上游 `upstream_ts_mono_ns`，便于定位传输延迟）；其中 `jf` 模式在 `dq` 上叠加构型感知惯量前馈与按反馈帧龄平滑衰减的主动速度阻尼（`65 ms` 内全权重、`65–85 ms` 线性退火对齐固件 `fb_stale_s = 0.08 s`），且输出 `dq` 同步对齐固件 `jf_vel_max`（`[6.283, 6.283, 5.864, 5.864, 20.944x3]` rad/s）。`j` 模式保持「收到一帧发一帧」（`MOVE_J` 每帧重规划 S 曲线）。超过 0.25 s 没有新的 `q`/`hold` 命令就停止重发并清空待追目标，让固件看门狗 fail-soft 持位，且恢复后从实测角重锚、不重放断流前的陈旧目标。
+`jf` / `js` / `mit` 下，收到的 `q` 帧会立即更新经限位 clamp 后的目标角，并由后台线程按 `--stream-hz`（默认 200 Hz，对应 `follow.yaml` 的 `stream_hz`）以 `dq = [0.0] * 7` 持续重发（到达拍的 `follow_command` 遥测仍保留上游 `upstream_ts_mono_ns`，便于定位 TCP 传输延迟）。`j` 模式保持「收到一帧发一帧」（`MOVE_J` 每帧重规划 S 曲线）。超过 `0.25 s` 没有新的 `q`/`hold` 命令就停止重发并清空待追目标，让固件看门狗 fail-soft 持位，且恢复后从实测角重锚、不重放断流前的陈旧目标。
 
 ⚠️ **串口独占**：跑服务时别同时 `cat /dev/ttyACM0`，或用别的串口工具占着串口。
 

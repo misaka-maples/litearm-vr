@@ -279,7 +279,7 @@ missing).
 
 ### Real-time joint angle telemetry (`vr_joints`)
 
-Both arm follow services (`arm_follow_server_stm32.py` and `arm_follow_server_sdk.py`) asynchronously publish `real_measured` (hardware feedback joint angles at native rate) and `follow_command` (post-limit/post-slew firmware command angles) to Zenoh `litearm/v4/{arm_id}/vr_joints` (and optional `--telemetry-tcp HOST:PORT`):
+Both arm follow services (`arm_follow_server_stm32.py` and `arm_follow_server_sdk.py`) asynchronously publish `real_measured` (hardware feedback joint angles at native rate) and `follow_command` (post-clamp firmware command angles) to Zenoh `litearm/v4/{arm_id}/vr_joints` (and optional `--telemetry-tcp HOST:PORT`):
 
 - `valid=true` is emitted only when a fresh hardware feedback frame arrives (STM32 100 Hz `seq` progression or all seven SDK joints `fresh=true`);
 - stale, disconnected, or faulted states emit `valid=false, q=null` and never masquerade cached values as new measurements;
@@ -360,8 +360,6 @@ bypass the old pinocchio shipped with ROS Humble and built against numpy 1.x.
 
 # Temporary overrides (command line > follow.yaml)
 ./run_stm32_server.sh --mode js --tcp-port 9001               # skip gain tuning
-./run_stm32_server.sh --no-slew-limit                         # bypass Follow slew for firmware-limit comparison
-./run_stm32_server.sh --slew-limit                            # force Follow slew on (overrides YAML)
 ./run_sdk_server.sh  --dry-run                                # verify the protocol without hardware
 ```
 
@@ -371,31 +369,21 @@ default to motor-tier graded gains `kp = [160, 180, 100, 90, 50, 50, 50]` and
 `kd = [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0]` (within Damiao MIT frame bounds
 `kp <= 500`, `kd <= 5`), matching the higher inertia and torque rating of the
 proximal joints (J1–J4) while keeping the wrist joints (J5–J7) overdamped.
-Software slew limits are graded by joint tier to `max_speed = [3.8, 3.8, 4.6,
-5.2, 6.0, 6.0, 6.0]` rad/s and `max_accel = [18.0, 18.0, 24.0, 28.0, 42.0, 42.0,
-42.0]` rad/s² with a `C¹` exponential braking flare near target arrival to lower
-sub-limit high-speed tracking lag while preserving damping margin across USB
-feedback jitter. Pass `--no-slew-limit` / `--slew-limit` (or configure
-`FOLLOW_SERVER_NO_SLEW_LIMIT` under `litearm-vr-bridge`, or `arm_stm32.no_slew_limit`
-in `follow.yaml`; precedence `CLI > Bridge env > follow.yaml > false`) to toggle
-Follow-side speed/acceleration slew while still keeping joint-limit clamping,
-grip-release `hold`, and the 0.25 s idle timeout.
+`arm_follow_server_stm32.py` does not apply Follow-side velocity/acceleration
+slew limiting or active damping: targets pass through directly at full speed
+under STM32 firmware limiting, while preserving joint-limit clamping, sticky
+rest hold (`_sticky_hold`), grip-release `hold` (zero `dq`), 200 Hz resend, and
+the `0.25 s` idle watchdog.
 
-For `jf` / `js` / `mit`, incoming `q` frames advance immediately on arrival and
-are continuously resampled by a background thread at `--stream-hz` (default 200 Hz,
-`stream_hz` in `follow.yaml`). The firmware sees small, continuous target steps
-instead of a 60 Hz zero-order-hold staircase, removing most of the `Kp·Δq` /
-`B·Δdq` torque stepping (and arrival `follow_command` telemetry records
-`upstream_ts_mono_ns` when provided so TCP transport latency can be isolated).
-In `jf` mode, `dq` additionally carries configuration-aware inertial
-acceleration/braking feedforward and smooth feedback-age-tapered active velocity
-damping (full weight up to 65 ms, linear fade to 0 by 85 ms, and final `dq`
-aligned to firmware `jf_vel_max` `[6.283, 6.283, 5.864, 5.864, 20.944x3]` rad/s)
-on the proximal joints (J1–J4) without disturbing `cmd_q`. `j` keeps one frame
-per command because `MOVE_J` replans its S-curve. Re-sending stops after 0.25 s
-without a new `q`/`hold`, clearing pending targets and re-anchoring to measured
-angles on recovery so the firmware watchdog fails soft cleanly and stale
-pre-dropout targets are never replayed.
+For `jf` / `js` / `mit`, incoming `q` frames update the active clamped target
+immediately and are resent by a background thread at `--stream-hz` (default
+200 Hz, `stream_hz` in `follow.yaml`) with `dq = [0.0] * 7`, keeping the stream
+alive without Follow-side velocity shaping (and arrival `follow_command`
+telemetry records `upstream_ts_mono_ns` when provided so TCP transport latency
+can be isolated). `j` keeps one frame per command because `MOVE_J` replans its
+S-curve. Re-sending stops after 0.25 s without a new `q`/`hold`, clearing
+pending targets and re-anchoring to measured angles on recovery so the firmware
+watchdog fails soft cleanly and stale pre-dropout targets are never replayed.
 
 Note: **the serial port is exclusive**. Do not run `cat /dev/ttyACM0` or leave
 another serial tool holding the port while the service runs.

@@ -942,5 +942,133 @@ class ShutdownTest(unittest.IsolatedAsyncioTestCase):
             await teardown_stack(stack)
 
 
+class EffectorLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_independent_effector_stop_start_keeps_teleop_running(self) -> None:
+        teleop_spec = ProcessSpec(name="teleop", argv=("sleep", "300"))
+        eff_spec = ProcessSpec(name="effector", argv=("sleep", "300"))
+        async with running_bridge(
+            processes={"teleop": teleop_spec, "effector": eff_spec},
+            effector_kind="gripper",
+            effector_explicit=True,
+            effector_remote="127.0.0.1:9003",
+            wait_teleop=False,
+        ) as stack:
+            r1 = await stack.status.call({"action": "process.start", "name": "teleop"})
+            r2 = await stack.status.call({"action": "process.start", "name": "effector"})
+            assert r1 is not None and r2 is not None
+            self.assertTrue(r1["ok"], r1)
+            self.assertTrue(r2["ok"], r2)
+            try:
+                snap_up = await read_snapshot(
+                    stack.status,
+                    lambda s: s["processes"].get("teleop") == "running"
+                    and s["processes"].get("effector") == "running",
+                )
+                self.assertEqual(snap_up["effector"]["kind"], "gripper")
+                self.assertTrue(snap_up["effector"]["managed"])
+                self.assertEqual(snap_up["effector"]["status"], "running")
+
+                stop_eff = await stack.status.call({"action": "process.stop", "name": "effector"})
+                assert stop_eff is not None
+                self.assertTrue(stop_eff["ok"], stop_eff)
+                snap_down = await read_snapshot(
+                    stack.status,
+                    lambda s: s["processes"].get("effector") == "stopped",
+                )
+                self.assertEqual(snap_down["processes"]["teleop"], "running")
+            finally:
+                await stack.status.call({"action": "process.stop", "name": "effector"})
+                await stack.status.call({"action": "process.stop", "name": "teleop"})
+
+    async def test_teleop_start_switches_effector_dynamically_with_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rec_dir = root / "recs"
+            fake_teleop = root / "fake_teleop.py"
+            fake_eff = root / "fake_eff.py"
+            fake_rec = root / "fake_rec.py"
+            for script in (fake_teleop, fake_eff):
+                script.write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
+            fake_rec.write_text(
+                "import os, time\n"
+                "from pathlib import Path\n"
+                "p = Path(os.environ['LITEARM_RECORD_OUT'])\n"
+                "p.parent.mkdir(parents=True, exist_ok=True)\n"
+                "p.write_text('{}\\n', encoding='utf-8')\n"
+                "time.sleep(300)\n",
+                encoding="utf-8",
+            )
+            (root / "submodules/litearm-vr-teleop/teleop/launch").mkdir(parents=True)
+            (root / "submodules/litearm-vr-teleop/teleop/scripts").mkdir(parents=True)
+            (root / "submodules/litearm-vr-follow").mkdir(parents=True)
+            cfg = Config.from_env({
+                "BRIDGE_HOST": "127.0.0.1",
+                "BRIDGE_PORT": str(free_port()),
+                "BRIDGE_ROOT": str(root),
+                "ZENOH_LISTEN_ENDPOINTS": zenoh_endpoint(free_port()),
+                "FOLLOW_SERVER_CMD": "",
+                "STATUS_AGGREGATOR_CMD": "",
+                "TELEOP_LAUNCH_PY": sys.executable,
+                "EFFECTOR_PYTHON": sys.executable,
+                "TELEMETRY_RECORDER_CMD": f"{sys.executable} {fake_rec}",
+                "EFFECTOR_KIND": "gripper",
+                "TELEOP_GRIPPER_REMOTE": "127.0.0.1:9003",
+                "PROCESS_LOG_DIR": str(root / "logs"),
+            })
+            # Replace real upstream script paths with sleep stubs while keeping real config wiring.
+            (root / "submodules/litearm-vr-teleop/teleop/launch/run_teleop_webxr.py").write_text(
+                "import time\ntime.sleep(300)\n", encoding="utf-8"
+            )
+            (root / "submodules/litearm-vr-teleop/teleop/scripts/effector_node.py").write_text(
+                "import time\ntime.sleep(300)\n", encoding="utf-8"
+            )
+            bridge = Bridge(cfg)
+            await bridge.start()
+            try:
+                # 1) Start with gripper + record=True
+                rep = await bridge.handle_action({
+                    "action": "teleop.start",
+                    "effector": "gripper",
+                    "record": True,
+                    "record_dir": str(rec_dir),
+                })
+                self.assertTrue(rep["ok"], rep)
+                self.assertEqual(bridge.cfg.effector_kind, "gripper")
+                self.assertIn("effector", bridge.cfg.processes)
+                self.assertIn("--gripper", bridge.cfg.processes["teleop"].argv)
+                self.assertIn("--no-spawn-effector", bridge.cfg.processes["teleop"].argv)
+                self.assertTrue(bridge.supervisor.running("effector"))
+                self.assertTrue(bridge.supervisor.running("teleop"))
+                self.assertTrue(bridge.supervisor.running("telemetry_recorder"))
+
+                # 2) Switch to hand
+                rep2 = await bridge.handle_action({
+                    "action": "teleop.start",
+                    "effector": "hand",
+                    "tcp_offset": [0.0, 0.0, 0.12],
+                })
+                self.assertTrue(rep2["ok"], rep2)
+                self.assertEqual(bridge.cfg.effector_kind, "hand")
+                self.assertIn("--hand", bridge.cfg.processes["teleop"].argv)
+                self.assertIn("--tcp-offset", bridge.cfg.processes["teleop"].argv)
+                self.assertTrue(bridge.supervisor.running("effector"))
+                self.assertTrue(bridge.supervisor.running("teleop"))
+
+                # 3) Switch to bare arm (none)
+                rep3 = await bridge.handle_action({
+                    "action": "teleop.start",
+                    "effector": "none",
+                })
+                self.assertTrue(rep3["ok"], rep3)
+                self.assertEqual(bridge.cfg.effector_kind, "none")
+                self.assertNotIn("effector", bridge.cfg.processes)
+                self.assertNotIn("effector", bridge.snapshot()["processes"])
+                self.assertIn("--no-effector", bridge.cfg.processes["teleop"].argv)
+                self.assertFalse(bridge.supervisor.running("effector"))
+                self.assertTrue(bridge.supervisor.running("teleop"))
+            finally:
+                await bridge.close()
+
+
 if __name__ == "__main__":
     unittest.main()

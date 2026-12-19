@@ -289,36 +289,37 @@ def test_launcher_argv_accepted_by_server(launcher):
     server = ilu.module_from_spec(spec)
     spec.loader.exec_module(server)
 
-    # 覆盖到每一种分支：三种构型、base_link 坐标系带符号、真机与两个远端执行器
+    # 覆盖到每一种分支：三种构型、base_link 坐标系带符号、真机与互斥的末端执行器预设
     cases = [
         ([], False, False),
         (["--upright"], False, False),
         (["--no-side"], False, False),
-        (["--dual", "--viewer", "rviz", "--ik", "exact"], True, True),
+        (["--dual", "--viewer", "rviz", "--ik", "exact"], False, False),
         # 无窗口档：Studio 自己有 3D 预览时按次传它（服务端必须原样收到，别被
         # 配置文件里的 robot.viewer=gui 覆盖）
-        (["--viewer", "none"], False, False),
+        (["--viewer", "none", "--no-spawn-effector"], False, False),
         (["--dual", "--upright"], False, False),
         (["--real", "--hand", "--hand-remote", "10.0.0.5:9004",
-          "--gripper", "--gripper-remote", "10.0.0.5:9003",
           "--control-frame", "base_link", "--base-link-signs", "1", "-1", "1",
-          "--probe", "/tmp/x.jsonl"], True, True),
+          "--probe", "/tmp/x.jsonl"], True, False),
         (["--gripper", "--gripper-remote", "10.0.0.5:9003", "--no-hand"], False, True),
+        (["--effector", "my_tool", "--effector-driver", "command",
+          "--effector-remote", "echo {cmd} {side}", "--no-spawn-effector"], False, False),
+        (["--no-effector", "--no-hand", "--no-gripper"], False, False),
         # 数据源走 WS 回退，且 zenoh 那一组显式给成别的值（转发要原样到达）
         (["--source", "ws", "--arm-id", "armB", "--zenoh-mode", "peer",
           "--zenoh-connect", "tcp/10.0.0.9:7447,tcp/10.0.0.9:7448",
           "--zenoh-listen", "tcp/0.0.0.0:7448"], False, False),
     ]
-    for argv, hand_ready, gripper_ready in cases:
+    for argv, expect_hand, expect_gripper in cases:
         args, _cfg = launcher.parse_args(argv)
-        forwarded = launcher.build_server_argv(args, hand_ready, gripper_ready)
+        forwarded = launcher.build_server_argv(args)
         parsed = server._build_parser().parse_args(forwarded)
         # 命令行显式给了的项必须原样到达服务端（否则优先级会静默反转）
         if args.port != 8765:
             assert parsed.port == args.port
         assert parsed.host == args.host
         assert parsed.viewer == args.viewer
-        # 数据源那一组同理：source/arm_id/mode 总是显式转发，端点是空就不传
         assert parsed.source == args.source
         assert parsed.arm_id == args.arm_id
         assert parsed.zenoh_mode == args.zenoh_mode
@@ -331,15 +332,21 @@ def test_launcher_argv_accepted_by_server(launcher):
         assert bool(getattr(parsed, "side", False)) == args.side
         assert parsed.ik == args.ik
         assert parsed.config == args.config
-        # 开关是**显式**传的：服务端不该有「配置说开、其实没准备好」的机会
-        assert bool(getattr(parsed, "hand", False)) == hand_ready
-        assert bool(getattr(parsed, "gripper", False)) == gripper_ready
+        assert bool(getattr(parsed, "hand", False)) == expect_hand
+        assert bool(getattr(parsed, "gripper", False)) == expect_gripper
         assert bool(getattr(parsed, "real", False)) == args.real
-        if hand_ready:
+        if expect_hand:
             assert parsed.hand_remote == args.hand_remote
-        if gripper_ready:
+        if expect_gripper:
             assert parsed.gripper_remote == args.gripper_remote
-    print("[10] 启动脚本拼的 argv 全部被服务端解析器接住（含 --no-hand/--no-real）")
+    for bad_argv in (["--gripper", "--hand"], ["--gripper", "--effector", "hand"],
+                     ["--gripper", "--no-effector"]):
+        try:
+            launcher.parse_args(bad_argv)
+            raise AssertionError("互斥末端参数应被拒绝: %r" % (bad_argv,))
+        except SystemExit as exc:
+            assert exc.code == 2
+    print("[10] 启动脚本拼的 argv 全部被服务端解析器接住（含互斥末端与 --no-spawn-effector）")
 
 
 def test_package_preflight(launcher):

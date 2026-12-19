@@ -189,7 +189,7 @@ configuration file above).
 ### Speed and step limits
 
 - **`tracking.*` (`teleop/config/teleop.yaml`)**: governs shared Cartesian speed limits (`max_linear_velocity`, `max_angular_velocity`) and joint velocity/acceleration/braking caps (`max_joint_velocity`, `max_joint_acceleration`) applied across all active IK backends.
-- **`sim.max_step_rad` (`0.2` rad/frame)** and **`exact_ik.max_joint_vel` (`10.0` rad/s)**: candidate step cap per IK solve and exact-solver velocity box bound (`99.0` effectively disables only the exact-solver speed box bound without affecting real-arm follow slew).
+- **`sim.max_step_rad` (`0.2` rad/frame)** and **`exact_ik.max_joint_vel` (`10.0` rad/s)**: candidate step cap per IK solve and exact-solver velocity box bound (`99.0` effectively disables only the exact-solver speed box bound; STM32 follow runs full-speed under firmware limiting).
 
 ### Display backends
 
@@ -199,21 +199,26 @@ configuration file above).
 | RViz2 | `--viewer rviz` | + ROS2 Humble | Shows RobotModel + TF and can overlay more visualisations |
 | Headless | `--viewer none` | Python environment only | pybullet runs in DIRECT mode; no pybullet window and no RViz2 |
 
-### Real arm / dexterous hand / gripper
+### Real arm / pluggable end-effector node
+
+End-effector trigger control is decoupled from 7-DOF arm IK into a standalone process (`scripts/effector_node.py` / `litearm_teleop.effector_node`) subscribing directly to Zenoh `litearm/v4/{arm_id}/vr_frame` (or `--source ws`). Startup switches are **mutually exclusive** and also select the mounted device's calibrated `tcp_offset` preset once at startup (`--tcp-offset X Y Z`, including `0 0 0`, always overrides device calibration > `tuning.tcp_offset` `[0, 0, 0]`).
 
 | Argument | Default | Notes |
 |---|---|---|
 | `--real` | off | Enable real-arm bridging (`real_arm_client.py`, joint angles over TCP/JSON) |
 | `--real-left` / `--real-right` | `127.0.0.1:9001` / `:9002` | `arm_follow_server` address for the left/right arm |
-| `--hand` | off | Enable the dexterous hand (trigger edge -> fist/open) |
-| `--hand-remote` | empty | `hand_server.py` address; required with `--hand` (the hand is on another industrial PC's bus) |
-| `--gripper` | off | Enable the gripper (trigger edge -> close/open) |
-| `--gripper-remote` | empty | `gripper_server.py` address; required with `--gripper` (the gripper is on another industrial PC's bus) |
+| `--gripper` / `--no-gripper` | off | Enable/disable gripper preset (trigger edge -> close/open via `effector_node.py`) |
+| `--gripper-remote` | `127.0.0.1:9003` | `gripper_server.py` TCP address |
+| `--hand` / `--no-hand` | off | Enable/disable dexterous hand preset (trigger edge -> fist/open via `effector_node.py`) |
+| `--hand-remote` | `127.0.0.1:9004` | `hand_server.py` TCP address |
+| `--effector KIND\|none` / `--no-effector` | unset (`none`) | Unified selector for built-in (`gripper`, `hand`, `command`), custom `effector.profiles.<kind>` entries, or bare arm (`none`) |
+| `--effector-driver SPEC` | from preset | Driver plugin spec: `gripper`, `hand`, `command`, or `module_or_path.py:ClassName` subclassing `EffectorDriver` |
+| `--effector-remote ADDR` | from preset | Driver endpoint or command template (e.g. `HOST:PORT`, or shell template for `command`) |
+| `--spawn-effector` / `--no-spawn-effector` | auto (`on` for Zenoh) | Let `run_teleop_webxr.py` manage `scripts/effector_node.py` as a sibling process (Bridge passes `--no-spawn-effector` and supervises `effector` directly) |
 
-> The hand and gripper are both consumers of the same trigger edge; **normally
-> enable only the one actually mounted on the arm**. Both hardware drivers live
-> in `litearm-vr-follow` (`hand_server.py` / `gripper_server.py`); this machine
-> sends commands over TCP and **never touches CAN or installs the SDK**.
+> `gripper_tcp_offset` and `hand_tcp_offset` ship unset (`~`) in `teleop/config/teleop.yaml` — CAD reference distances along flange `+Z` (`~0.1627 m` gripper, `~0.1182 m` hand) must be verified by pure-wrist-rotation calibration on the real arm before enabling them. Runtime trigger/disconnect events never mutate arm IK.
+>
+> To add a custom end-effector without editing `ws_echo_server.py`, subclass `EffectorDriver` in `litearm_teleop.effector_node` (implementing `send(side, action)` plus optional `check_health()` / `shutdown()`), register a profile under `effector.profiles.<kind>` in `teleop.yaml`, and launch with `--effector <kind> --effector-driver path/to/driver.py:MyDriver`.
 
 ### Full command-line reference (`launch/run_teleop_webxr.py`)
 
@@ -236,7 +241,7 @@ it; it finds the metavr-arm environment itself. The complete table is in
 | `--side` | on (`true` in YAML) | Single-arm side mount = single left arm (left controller, real arm on `:9001`; pass `--no-side` or `--upright` for single-arm upright; ignored when `--dual`) |
 | `--viewer` | `gui` | `gui` = pybullet window, `rviz` = RViz2 (needs ROS2), `none` = headless (DIRECT, no RViz2) |
 | `--ik` | `pybullet` | `pybullet` (factory) / `pin` / `exact` |
-| `--tcp-offset X Y Z` | `0 0 0` | Tool offset in metres in the tool frame along the tool +z axis: offset of the controlled tool point from the tip link. **Factory `0 0 0` = control the flange directly**; with a gripper or dexterous hand set e.g. `0 0 0.18` to reach the grasp point |
+| `--tcp-offset X Y Z` | preset / `0 0 0` | Explicit flange-frame tool offset override in metres (highest precedence, including `0 0 0`). When omitted, uses the selected effector's calibrated `effector.*_tcp_offset` / `effector.profiles.<kind>.tcp_offset`, falling back to `tuning.tcp_offset` (`[0, 0, 0]`) |
 | `--deadband-scale` | `1.0` | Spatial hysteresis deadband multiplier; `0` = off (**lets tracking noise through**). Factory thresholds: `t_in=0.15mm`, `t_out=0.30mm`, `r_in=1.5mrad`, `r_out=3.0mrad` |
 | `--smooth-alpha` | `0.35` | Base 60 Hz equivalent weight of the adaptive 2-pole critically damped filter, in `(0, 1]`; `1.0` = no filtering. `0` is rejected |
 | `--resume-margin` | `1.0` | Legacy compatibility parameter for `--ik exact` (continuous clamping uses no discrete switch hysteresis) |
@@ -246,21 +251,29 @@ it; it finds the metavr-arm environment itself. The complete table is in
 | `--base-link-signs X Y Z` | `-1 -1 1` | Per-axis rotation signs for `--control-frame base_link` (**not re-measured on this bench**) |
 | `--real` | off | Enable real-arm bridging |
 | `--real-left` / `--real-right` | `127.0.0.1:9001` / `:9002` | Follow service addresses for the left/right arm |
-| `--hand` | off | Enable the dexterous hand (trigger edge -> fist/open) |
-| `--hand-remote HOST:PORT` | empty | `hand_server.py` address (required with `--hand`, e.g. `192.168.66.95:9004`) |
-| `--gripper` | off | Enable the gripper (trigger edge -> close/open) |
-| `--gripper-remote HOST:PORT` | empty | `gripper_server.py` address (required with `--gripper`, e.g. `192.168.66.95:9003`) |
+| `--hand` / `--no-hand` | off | Mutually exclusive dexterous hand selector (selects hand `tcp_offset` + spawns `effector_node.py` in standalone Zenoh mode) |
+| `--hand-remote HOST:PORT` | `127.0.0.1:9004` | `hand_server.py` address |
+| `--gripper` / `--no-gripper` | off | Mutually exclusive gripper selector (selects gripper `tcp_offset` + spawns `effector_node.py` in standalone Zenoh mode) |
+| `--gripper-remote HOST:PORT` | `127.0.0.1:9003` | `gripper_server.py` address |
+| `--effector KIND\|none` / `--no-effector` | unset | Unified mutually exclusive end-effector selector (supports custom `effector.profiles.<kind>`) |
+| `--effector-driver SPEC` | from preset | Driver spec (`gripper`, `hand`, `command`, or `module_or_path.py:ClassName`) |
+| `--effector-remote ADDR` | from preset | Driver remote endpoint or command template |
+| `--spawn-effector` / `--no-spawn-effector` | auto | Control whether the launcher spawns/stops `scripts/effector_node.py` |
 
 ### Direct invocation (without the launcher)
 
 ```bash
-# Teleoperation service (data source defaults to zenoh; see --help for real/hand/gripper switches)
+# 7-DOF arm teleoperation service (completely decoupled from effector trigger I/O)
 python scripts/ws_echo_server.py --source zenoh --arm-id armA \
     --zenoh-mode peer --zenoh-connect tcp/127.0.0.1:7447 \
     --viewer gui --ik pybullet [--dual] [--upright] [--side|--no-side] [--no-ros] \
     [--real --real-left 127.0.0.1:9001 --real-right 127.0.0.1:9002] \
-    [--hand --hand-remote host:port] \
-    [--gripper --gripper-remote host:port]
+    [--gripper|--hand|--effector <kind>|--no-effector] [--tcp-offset X Y Z]
+
+# Standalone pluggable end-effector node (subscribes directly to Zenoh vr_frame)
+python scripts/effector_node.py --source zenoh --arm-id armA \
+    --zenoh-mode peer --zenoh-connect tcp/127.0.0.1:7447 \
+    --effector gripper --effector-remote 127.0.0.1:9003
 
 # Headset connects directly to this machine (no bridge, no zenoh)
 python scripts/ws_echo_server.py --source ws --host 0.0.0.0 --port 8765 \
@@ -277,7 +290,7 @@ Teleop and Follow asynchronously publish per-arm joint streams at their native r
 - `ik` (Teleop IK solver target angles; `meta` includes `headset_ts_ms` and `input_age_ms` when available for end-to-end link latency attribution)
 - `sim_current` (simulation current joint angles)
 - `sim_command` (simulation downstream command angles)
-- `follow_command` (Follow post-slew firmware command angles)
+- `follow_command` (Follow post-clamp firmware command angles)
 - `real_measured` (real robot measured feedback angles; stale/disconnected frames report `valid=false, q=null` and never reuse cached values)
 
 ```bash

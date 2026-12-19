@@ -40,6 +40,7 @@ from typing import Callable
 
 from .config import (
     KIND_CUSTOM,
+    KIND_EFFECTOR,
     KIND_FOLLOW_SDK,
     KIND_FOLLOW_STM32,
     KIND_RECORDER,
@@ -311,6 +312,7 @@ def run_checks(
         checks.append(_check_process_files(name, spec, world))
         checks.append(_check_process_contract(name, spec))
     checks.append(_check_hardware(cfg))
+    checks.append(_check_effector_config(cfg, world))
     checks.append(_check_follow_tools(cfg, world, environ))
     checks.append(_check_teleop_python(cfg, world, environ))
     checks.append(_check_display(cfg, environ))
@@ -319,6 +321,33 @@ def run_checks(
     if cfg.record_telemetry:
         checks.extend(_check_recording(cfg, world))
     return checks
+
+
+def _check_effector_config(cfg: Config, world: Probes) -> Check:
+    """检查末端执行器配置互斥及远端 TCP 服务可达性（不可达仅提示，不拦启动）。"""
+    conflict = getattr(cfg, "effector_conflict", "") or ""
+    if conflict:
+        return Check(
+            "effector", FAIL, conflict,
+            "只保留一个末端执行器开关（--gripper / --hand / --effector <name> 或 --no-effector）",
+        )
+    kind = getattr(cfg, "effector_kind", "none") or "none"
+    if kind == "none":
+        return Check("effector", INFO, "未启用末端执行器（裸臂模式）")
+    remote = getattr(cfg, "effector_remote", "") or ""
+    if kind in ("gripper", "hand") and remote:
+        try:
+            host, port = parse_endpoint(remote, 9003 if kind == "gripper" else 9004)
+        except ValueError:
+            return Check("effector", WARN, f"{kind} 远端地址格式异常：{remote}")
+        if world.connect_ok(host, port):
+            return Check("effector", OK, f"{kind} 服务 {host}:{port} 在监听（独立节点解耦运行）")
+        script = "run_gripper_server.sh" if kind == "gripper" else "run_hand_server.sh"
+        return Check(
+            "effector", INFO, f"{kind} 服务 {host}:{port} 暂未监听（不拦启动，独立节点将后台重连）",
+            f"需要驱动硬件时请启动 litearm-vr-follow/{script}",
+        )
+    return Check("effector", OK, f"已配置独立末端节点：{kind}")
 
 
 def _check_legacy_env(cfg: Config) -> Check:

@@ -128,9 +128,9 @@ python3 teleop/scripts/probe.py report --sim /tmp/probe_sim.jsonl --follow /tmp/
 |---|---|---|
 | 帧外断点（`q_before` ≠ 上一帧 `q_after`） | 关节被外部流程同步或重置 | `sync_measured` / `A` 键平滑回零 / `reset` —— **不是 IK** |
 | 关节大跳而**末端几乎没动** | 工具没跑，关节跳了 | IK 冗余零空间换分支 |
-| 增益不足但无跳变 | `ik.at_limit=True` 或 `limited=True` | 关节速度 / 加速度 / slew 上限在限制跟踪速度 |
+| 增益不足但无跳变 | `ik.at_limit=True` 或 `limited=True` | 关节速度 / 加速度上限在限制跟踪速度 |
 | 手在动而关节严格不动 | `resting=True` 或 `zeroed=True` | 空间滞回死区（出厂 `t_out=0.30mm / r_out=3.0mrad`） |
-| 下发目标平滑但实测跟不上 | `wire cmd_q` 平滑、`真机 q` 落后 | 真机侧 slew / 限位 / 看门狗 |
+| 下发目标平滑但实测跟不上 | `wire cmd_q` 平滑、`真机 q` 落后 | STM32 固件限幅 / 关节限位 / 看门狗 |
 
 报告开头那行汇总最有信息量，例如：
 
@@ -155,8 +155,8 @@ CAN 版是「安全停止 + 高刚度持位」。别混用。
 
 ### 已知边界
 
-- **metavr 对真机是开环的**：它不读真机状态，也不知道真机被 slew 拖住。真机滞后在仿真里看不出来。
-- 真机侧还有第二层整形：`ArmFollowServer` 的限位钳制 + `_sticky_hold`（静止保持）+ 梯形 slew。
+- **metavr 对真机是开环的**：它不读真机状态，也不知道真机被固件限幅拖住。真机滞后在仿真里看不出来。
+- 真机侧保留 `ArmFollowServer` 的关节限位钳制、`_sticky_hold`（静止保持）、200 Hz 重发与 `0.25 s` 看门狗；运动速度限制由 STM32 固件统一负责（无 Follow 侧软件 slew 或主动阻尼）。
 
 ## 遥操运行时
 

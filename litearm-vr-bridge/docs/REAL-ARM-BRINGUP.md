@@ -158,6 +158,7 @@ here too; "the real arm is not connected yet" is not an excuse.
 
 ```bash
 ./scripts/up.sh --link        # asks you to confirm "workspace clear, emergency stop in hand" (use --yes when non-interactive)
+./scripts/up.sh --link --gripper   # optional: also launch independent effector node & gripper tcp_offset preset (or --hand / --no-effector)
 ```
 
 **The first time**: keep your hand on the emergency stop and start with **small

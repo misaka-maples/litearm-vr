@@ -157,7 +157,7 @@ cp teleop/config/teleop.yaml teleop/config/my_arm.yaml
 ### 速度与步长限制
 
 - **`tracking.*`（`teleop/config/teleop.yaml`）**：所有激活的 IK 后端共享同一层物理速度与加速度约束（笛卡尔线/角速度限幅 + 关节速度/加速度/制动包络 `max_joint_velocity` / `max_joint_acceleration`）。
-- **`sim.max_step_rad`（`0.2` rad/帧）** 与 **`exact_ik.max_joint_vel`（`10.0` rad/s）**：分别为每拍单步候选增量兜底与 `--ik exact` 速度盒上限（调到 `99.0` 等价于只放开 exact 速度盒，不会绕开真机 follow 限速）。
+- **`sim.max_step_rad`（`0.2` rad/帧）** 与 **`exact_ik.max_joint_vel`（`10.0` rad/s）**：分别为每拍单步候选增量兜底与 `--ik exact` 速度盒上限（调到 `99.0` 等价于只放开 exact 速度盒；真机 STM32 follow 全速透传，交由固件限幅）。
 
 ### 显示后端
 
@@ -167,20 +167,26 @@ cp teleop/config/teleop.yaml teleop/config/my_arm.yaml
 | RViz2 | `--viewer rviz` | + ROS2 humble | 显示 RobotModel + TF，可叠加更多可视化 |
 | 无窗口 | `--viewer none` | 仅 Python 环境 | pybullet 走 DIRECT；既不开 pybullet 窗口也不起 RViz2 |
 
-### 真机 / 灵巧手 / 夹爪
+### 真机 / 独立可插拔末端执行器节点
+
+末端 trigger 控制已与 7 轴臂逆解彻底解耦，拆分为独立进程 `scripts/effector_node.py`（`litearm_teleop.effector_node`），直接订阅 Zenoh `litearm/v4/{arm_id}/vr_frame`（或 `--source ws`）。启动开关**互斥**，并仅在启动时自动选择该设备的标定 `tcp_offset` 预设（优先级：`--tcp-offset X Y Z`（含 `0 0 0`）> `effector.<device>_tcp_offset` / `effector.profiles.<kind>.tcp_offset` / `effector.tcp_offset` > `tuning.tcp_offset` `[0, 0, 0]`）。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--real` | 关 | 启用真机桥接（`real_arm_client.py`，TCP/JSON 下发关节角） |
 | `--real-left` / `--real-right` | `127.0.0.1:9001` / `:9002` | 左右臂 `arm_follow_server` 地址 |
-| `--hand` | 关 | 启用灵巧手（trigger 边沿 → 握拳/张开） |
-| `--hand-remote` | 空 | 灵巧手服务 `hand_server.py` 地址，`--hand` 时必填（灵巧手在另一台工控机的总线上） |
-| `--gripper` | 关 | 启用夹爪（trigger 边沿 → 闭合/张开） |
-| `--gripper-remote` | 空 | 夹爪服务 `gripper_server.py` 地址，`--gripper` 时必填（夹爪在另一台工控机的总线上） |
+| `--gripper` / `--no-gripper` | 关 | 启用/禁用夹爪预设（trigger 边沿 → 经 `effector_node.py` 闭合/张开） |
+| `--gripper-remote` | `127.0.0.1:9003` | 夹爪服务 `gripper_server.py` 地址 |
+| `--hand` / `--no-hand` | 关 | 启用/禁用灵巧手预设（trigger 边沿 → 经 `effector_node.py` 握拳/张开） |
+| `--hand-remote` | `127.0.0.1:9004` | 灵巧手服务 `hand_server.py` 地址 |
+| `--effector KIND\|none` / `--no-effector` | 未设（`none`） | 统一选择内置驱动（`gripper`、`hand`、`command`）、自定义 `effector.profiles.<kind>` 或裸臂（`none`） |
+| `--effector-driver SPEC` | 取自预设 | 驱动插件规格：`gripper`、`hand`、`command` 或继承 `EffectorDriver` 的 `module_or_path.py:ClassName` |
+| `--effector-remote ADDR` | 取自预设 | 驱动远端地址或命令模板（如 `HOST:PORT` 或 `command` 模式 shell 模板） |
+| `--spawn-effector` / `--no-spawn-effector` | 自动（Zenoh 默认开） | 是否由 `run_teleop_webxr.py` 伴随拉起/清理 `scripts/effector_node.py`（桥托管模式传 `--no-spawn-effector` 并独立监管 `effector` 进程） |
 
-> 灵巧手与夹爪都是同一根 trigger 边沿的消费者，**通常只启用实际装在臂上的那个**。
-> 两者的硬件驱动都在 `litearm-vr-follow` 仓（`hand_server.py` / `gripper_server.py`），
-> 本机经 TCP 发指令，**不碰 CAN、不装 SDK**。
+> `teleop/config/teleop.yaml` 中 `gripper_tcp_offset` 与 `hand_tcp_offset` 出厂保持留空（`~`）：CAD 参考距离（沿法兰 `+Z` 方向夹爪约 `0.1627 m`、灵巧手约 `0.1182 m`）需在真机完成纯手腕旋转标定后再填入；运行期 trigger / 断连 / 重连不会修改臂 IK。
+>
+> 新增自定义末端无需修改 `ws_echo_server.py`：继承 `litearm_teleop.effector_node.EffectorDriver`（实现 `send(side, action)` 与可选 `check_health()` / `shutdown()`），在 `teleop.yaml` 的 `effector.profiles.<kind>` 配好参数，再以 `--effector <kind> --effector-driver path/to/driver.py:MyDriver` 启动即可。
 
 ### 命令行参数总表（`launch/run_teleop_webxr.py`）
 
@@ -202,7 +208,7 @@ cp teleop/config/teleop.yaml teleop/config/my_arm.yaml
 | `--side` | 开（YAML 默认 `true`） | 单臂侧装 = 单左臂（左手柄驱动、真机走 `:9001`；传 `--no-side` 或 `--upright` 切单臂正装；`--dual` 时忽略） |
 | `--viewer` | `gui` | `gui`=pybullet 窗口，`rviz`=RViz2（需 ROS2），`none`=无窗口（DIRECT，不起 RViz2） |
 | `--ik` | `pybullet` | `pybullet`（出厂）/ `pin` / `exact` |
-| `--tcp-offset X Y Z` | `0 0 0` | 末端偏移量（米，本体系，沿工具轴 +z）：控制的工具点相对 tip link 的偏移。**出厂 `0 0 0` = 直接控法兰**；装夹爪/灵巧手时设为如 `0 0 0.18` 延伸到抓取点 |
+| `--tcp-offset X Y Z` | 预设 / `0 0 0` | 显式覆盖法兰系工具点偏移（米，最高优先级，含 `0 0 0`）；未传时自动读取所选末端标定的 `effector.*_tcp_offset` / `effector.profiles.<kind>.tcp_offset`，再回退 `tuning.tcp_offset`（`[0, 0, 0]`） |
 | `--deadband-scale` | `1.0` | 空间滞回死区阈值乘数；`0`=关掉（**会放行追踪噪声**）。出厂阈值 `t_in=0.15mm / t_out=0.30mm / r_in=1.5mrad / r_out=3.0mrad` |
 | `--smooth-alpha` | `0.35` | 自适应二阶临界阻尼低通在 60Hz 下的基础响应权重，取值 `(0, 1]`；`1.0`=不滤波，传入 `0` 会被拒绝 |
 | `--resume-margin` | `1.0` | `--ik exact` 兼容参数（连续限幅路径不使用离散开关滞回） |
@@ -212,21 +218,29 @@ cp teleop/config/teleop.yaml teleop/config/my_arm.yaml
 | `--base-link-signs X Y Z` | `-1 -1 1` | `--control-frame base_link` 用的逐轴旋转符号（**本台架未重测**） |
 | `--real` | 关 | 启用真机桥接 |
 | `--real-left` / `--real-right` | `127.0.0.1:9001` / `:9002` | 左右臂 follow 服务地址 |
-| `--hand` | 关 | 启用灵巧手（trigger 边沿 → 握拳/张开） |
-| `--hand-remote HOST:PORT` | 空 | 灵巧手服务 `hand_server.py` 地址（`--hand` 时必填，如 `192.168.66.95:9004`） |
-| `--gripper` | 关 | 启用夹爪（trigger 边沿 → 闭合/张开） |
-| `--gripper-remote HOST:PORT` | 空 | 夹爪服务 `gripper_server.py` 地址（`--gripper` 时必填，如 `192.168.66.95:9003`） |
+| `--hand` / `--no-hand` | 关 | 灵巧手互斥开关（启动选灵巧手 `tcp_offset` 并在独立 Zenoh 模式下伴随拉起 `effector_node.py`） |
+| `--hand-remote HOST:PORT` | `127.0.0.1:9004` | 灵巧手服务 `hand_server.py` 地址 |
+| `--gripper` / `--no-gripper` | 关 | 夹爪互斥开关（启动选夹爪 `tcp_offset` 并在独立 Zenoh 模式下伴随拉起 `effector_node.py`） |
+| `--gripper-remote HOST:PORT` | `127.0.0.1:9003` | 夹爪服务 `gripper_server.py` 地址 |
+| `--effector KIND\|none` / `--no-effector` | 未设 | 统一互斥末端选择开关（支持自定义 `effector.profiles.<kind>`） |
+| `--effector-driver SPEC` | 取自预设 | 驱动插件规格（`gripper`、`hand`、`command` 或 `module_or_path.py:ClassName`） |
+| `--effector-remote ADDR` | 取自预设 | 驱动远端地址或命令模板 |
+| `--spawn-effector` / `--no-spawn-effector` | 自动 | 控制 launcher 是否伴随拉起/停止 `scripts/effector_node.py` |
 
 ### 直接调用（不走一键脚本）
 
 ```bash
-# 遥操服务（数据源默认 zenoh；真机/灵巧手/夹爪开关见 --help）
+# 7 轴遥操服务（已与末端 trigger I/O 解耦）
 python scripts/ws_echo_server.py --source zenoh --arm-id armA \
     --zenoh-mode peer --zenoh-connect tcp/127.0.0.1:7447 \
     --viewer gui --ik pybullet [--dual] [--upright] [--side|--no-side] [--no-ros] \
     [--real --real-left 127.0.0.1:9001 --real-right 127.0.0.1:9002] \
-    [--hand --hand-remote host:port] \
-    [--gripper --gripper-remote host:port]
+    [--gripper|--hand|--effector <kind>|--no-effector] [--tcp-offset X Y Z]
+
+# 独立可插拔末端节点（直订 Zenoh vr_frame）
+python scripts/effector_node.py --source zenoh --arm-id armA \
+    --zenoh-mode peer --zenoh-connect tcp/127.0.0.1:7447 \
+    --effector gripper --effector-remote 127.0.0.1:9003
 
 # 头显直连本机（不经桥、不用 zenoh）
 python scripts/ws_echo_server.py --source ws --host 0.0.0.0 --port 8765 \
@@ -243,7 +257,7 @@ python -m litearm_teleop.teleop_sim --dual --upright --viewer gui --ik pybullet
 - `ik`（遥操 IK 解算目标角；可用时在 `meta` 中记录头显源时间 `headset_ts_ms` 与输入驻留龄 `input_age_ms`，用于全链路分段时延诊断）
 - `sim_current`（仿真当前关节角）
 - `sim_command`（仿真实际下发指令角）
-- `follow_command`（跟随服务限速后发往固件的指令角）
+- `follow_command`（跟随服务经关节限位 clamp 后发往固件的指令角）
 - `real_measured`（真机实测反馈角，缺帧、过期、断连均标 `valid=false, q=null`，绝不用旧缓存冒充）
 
 ```bash

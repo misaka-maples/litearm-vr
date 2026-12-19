@@ -35,9 +35,8 @@ VR 头显（手柄位姿，约 72 Hz）
         ▼
 litearm-vr-bridge      收帧并转发，汇总链路状态                                    （可选）
         │  zenoh  litearm/v4/{arm_id}/vr_frame
-        ▼
-litearm-vr-teleop      手柄位姿 → 遥操映射 → 逆运动学 → 7 个关节角
-        │  TCP/JSON  :9001 / :9002（臂）   :9003（夹爪）   :9004（灵巧手）
+        ├──► litearm-vr-teleop      7 轴臂位姿 → IK → 7 个关节角             （TCP :9001 / :9002）
+        └──► effector_node.py       独立可插拔 trigger 控制节点               （TCP :9003 / :9004 / 自定义）
         ▼
 litearm-vr-follow      关节角 / 开合指令 → 电机
         ├─ arm_follow_server_stm32.py / _sdk.py   臂（串口 / SocketCAN，二选一）
@@ -64,7 +63,8 @@ litearm-vr/
 │   └── submodules/                        # 软链 → ../litearm-vr-teleop、../litearm-vr-follow
 ├── litearm-vr-teleop/                     # 头显遥操（手柄位姿 → 关节角）
 │   ├── teleop/launch/run_teleop_webxr.py  # 一键启动脚本
-│   ├── teleop/src/litearm_teleop/         # 逆解、遥操映射、仿真
+│   ├── teleop/scripts/effector_node.py    # 独立可插拔末端控制节点
+│   ├── teleop/src/litearm_teleop/         # 逆解、遥操映射、末端驱动抽象、仿真
 │   └── teleop/config/teleop.yaml          # 全部可选项，含标定值
 ├── litearm-vr-follow/                     # 硬件服务（关节角 / 开合 → 电机）
 │   ├── arm_follow_server_stm32.py / _sdk.py
@@ -84,9 +84,9 @@ litearm-vr/
 
 | 组件 | 职责 | 主要入口 |
 | --- | --- | --- |
-| **litearm-vr-bridge** | 把头显帧经 zenoh 转给遥操；汇总链路状态；掉帧兜底、受管进程启停 | `litearm-vr-bridge/scripts/up.sh` |
-| **litearm-vr-teleop** | 手柄位姿 → 遥操映射 → 逆运动学 → 7 关节角；3D 预览（pybullet / RViz2） | `litearm-vr-teleop/teleop/launch/run_teleop_webxr.py` |
-| **litearm-vr-follow** | 关节角 / 开合指令 → 电机；只读状态汇总并发布到 zenoh | `litearm-vr-follow/run_{stm32,sdk,gripper,hand}_server.sh` |
+| **litearm-vr-bridge** | 把头显帧经 zenoh 转给遥操与独立 `effector`；汇总链路状态；掉帧兜底、受管进程启停 | `litearm-vr-bridge/scripts/up.sh` |
+| **litearm-vr-teleop** | 手柄位姿 → 遥操映射 → 逆运动学 → 7 关节角；独立可插拔 `effector_node.py`；3D 预览（pybullet / RViz2） | `litearm-vr-teleop/teleop/launch/run_teleop_webxr.py` |
+| **litearm-vr-follow** | 关节角 / 开合指令 → 电机（STM32 全速透传，交由固件限幅）；只读状态汇总并发布到 zenoh | `litearm-vr-follow/run_{stm32,sdk,gripper,hand}_server.sh` |
 
 ---
 
@@ -95,11 +95,11 @@ litearm-vr/
 | 边 | 通道 | 说明 |
 | --- | --- | --- |
 | 头显 → 桥 | WebSocket `ws://<PC-IP>:8765` | 头显客户端只说 WebSocket |
-| 桥 → 遥操 | zenoh `litearm/v4/{arm_id}/vr_frame` | `arm_id` 默认 `armA`（`ZENOH_ARM_ID`） |
+| 桥 → 遥操 / 末端节点 | zenoh `litearm/v4/{arm_id}/vr_frame` | `arm_id` 默认 `armA`（`ZENOH_ARM_ID`） |
 | 桥 ↔ 控制端 | zenoh `.../vr_status`、`.../vr_rpc` | 状态订阅、动作 queryable |
 | 遥操 → 臂 | TCP `:9001`（左 / 单臂）与 `:9002`（右） | 一行一条 JSON |
-| 遥操 → 夹爪 | TCP `:9003` | `{"cmd":"close"}` / `{"cmd":"open"}` |
-| 遥操 → 灵巧手 | TCP `:9004` | `{"cmd":"close","side":"left"}` |
+| effector_node → 夹爪 | TCP `:9003` | `{"cmd":"close"}` / `{"cmd":"open"}` |
+| effector_node → 灵巧手 | TCP `:9004` | `{"cmd":"close","side":"left"}` |
 | 跟随 → 状态 | zenoh `litearm/v4/{armA,armB}/vr_{arm,grip,hand}` | 只读，按臂分 topic |
 
 `arm_id` 才是「左 / 右」的归宿：跟随服务只知道自己打开的串口或 CAN 口，永远不知道自己是

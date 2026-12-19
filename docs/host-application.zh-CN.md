@@ -12,7 +12,7 @@
 | 桥（程序 + 脚本 + SDK） | `/opt/litearm/litearm-vr-bridge` |
 | 桥的配置 | `~/.config/litearm-vr-bridge/config.toml`（没有这份文件 = 全用出厂默认） |
 | 上位机改的覆盖层 | `~/.config/litearm-vr-bridge/overrides.json` |
-| 臂映射记录（串口 / 夹爪 CAN） | `~/.config/litearm-vr-bridge/arms.json` |
+| 臂与末端映射记录（串口 / 独立 `effectors` v2，自动兼容迁移 v1 `gripper`） | `~/.config/litearm-vr-bridge/arms.json` |
 | 受管进程日志 | `~/.local/state/litearm-vr-bridge/logs/` |
 | 上位机 | 应用菜单 **LiteArm VR**，或命令 `litearm-studio` |
 

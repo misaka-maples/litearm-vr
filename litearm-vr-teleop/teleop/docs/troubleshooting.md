@@ -136,9 +136,9 @@ Each cause looks different in the data, and the report states the conclusion:
 |---|---|---|
 | Out-of-frame discontinuity (`q_before` does not match the previous frame's `q_after`) | The joint was moved externally | `sync_measured` / explicit `A`-button homing / reset — **not IK** |
 | Large joint jump while the **end effector barely moves** | The tool stayed while the joints moved | IK null-space branch switch |
-| Insufficient gain without a jump | `ik.at_limit=True` or `limited=True` | Joint velocity/acceleration/slew limits are bounding the answer |
+| Insufficient gain without a jump | `ik.at_limit=True` or `limited=True` | Joint velocity/acceleration limits are bounding the answer |
 | The hand moves while the joints stay strictly still | `resting=True` or `zeroed=True` | Spatial hysteresis deadband (`t_out=0.30mm` / `r_out=3.0mrad`) |
-| Commanded target is smooth but measured joints lag | `wire cmd_q` is smooth, real `q` lags | Real-arm slew, joint limits, or the watchdog |
+| Commanded target is smooth but measured joints lag | `wire cmd_q` is smooth, real `q` lags | STM32 firmware limiting, joint limits, or the watchdog |
 
 The summary line at the top of the report carries the most information, for example:
 
@@ -166,10 +166,12 @@ does a "safe stop plus high-stiffness hold". Do not mix them.
 ### Known boundaries
 
 - **metavr is open-loop with respect to the real arm**: it does not read the
-  real arm state and cannot tell that the real arm is held back by slew. The
+  real arm state and cannot tell that the real arm is limited by firmware. The
   real-arm lag is invisible in the simulation.
-- The real-arm side adds a second shaping layer: `ArmFollowServer`'s limit
-  clamping, `_sticky_hold` (rest hold), and trapezoidal slew.
+- The real-arm side adds `ArmFollowServer`'s joint-limit clamping,
+  `_sticky_hold` (rest hold), 200 Hz resend, and the `0.25 s` watchdog; motion
+  speed limiting is enforced directly by STM32 firmware (no Follow-side
+  software slew or active damping).
 
 ## Teleop runtime
 

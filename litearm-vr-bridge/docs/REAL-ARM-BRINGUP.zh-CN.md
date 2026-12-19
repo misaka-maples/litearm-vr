@@ -140,6 +140,7 @@ TELEOP_ARM_HOST= ./scripts/up.sh --link    # 拉 follow_server；teleop 仍是�
 
 ```bash
 ./scripts/up.sh --link        # 会先拦你确认"工作区无人、急停在手"（非交互要 --yes）
+./scripts/up.sh --link --gripper   # 可选：同时拉起独立末端节点并自动选夹爪 tcp_offset 预设（也可选 --hand / --no-effector）
 ```
 
 **第一次做**：手不要离开急停，先在**小幅度**下走一遍 —— 假头显的默认半径只有 3cm。

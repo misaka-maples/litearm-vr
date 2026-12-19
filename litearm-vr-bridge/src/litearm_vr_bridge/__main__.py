@@ -114,6 +114,12 @@ def _port_part(endpoint: str | None, default: int) -> int | None:
 
 def _config_summary(cfg: Config, manifest: Manifest | None = None) -> dict[str, Any]:
     manifest_record = manifest.record(cfg.zenoh_arm_id) if manifest is not None else None
+    manifest_eff = manifest.effector(cfg.zenoh_arm_id) if manifest is not None else None
+    arm_gripper = (
+        manifest_eff.device
+        if (manifest_eff is not None and manifest_eff.kind == "gripper")
+        else ""
+    )
     return {
         "bridge": f"{cfg.bridge_host}:{cfg.bridge_port}",
         "zenoh_arm_id": cfg.zenoh_arm_id,
@@ -135,7 +141,8 @@ def _config_summary(cfg: Config, manifest: Manifest | None = None) -> dict[str, 
         "arm_side": cfg.arm_side,
         "arm_mount": cfg.teleop_mount,
         "arm_device": (manifest_record.device if manifest_record else ""),
-        "arm_gripper": (manifest_record.gripper if manifest_record else ""),
+        "arm_gripper": arm_gripper,
+        "effector_kind": cfg.effector_kind,
         "log_level": cfg.log_level,
         "log_format": cfg.log_format,
         "log_file": str(cfg.log_file) if cfg.log_file else None,

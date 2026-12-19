@@ -12,7 +12,7 @@ Applies to: the on-machine VR teleoperation environment. The current machine is 
 | Bridge (program + scripts + SDKs) | `/opt/litearm/litearm-vr-bridge` |
 | Bridge configuration | `~/.config/litearm-vr-bridge/config.toml` (no file = all factory defaults) |
 | Overrides written by the host application | `~/.config/litearm-vr-bridge/overrides.json` |
-| Arm mapping record (serial port / gripper CAN) | `~/.config/litearm-vr-bridge/arms.json` |
+| Arm/effector mapping record (serial / decoupled `effectors` v2, auto-migrating v1 `gripper`) | `~/.config/litearm-vr-bridge/arms.json` |
 | Managed-process logs | `~/.local/state/litearm-vr-bridge/logs/` |
 | Host application | Application menu **LiteArm VR**, or the `litearm-studio` command |
 

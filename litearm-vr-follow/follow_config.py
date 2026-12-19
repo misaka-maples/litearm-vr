@@ -40,9 +40,6 @@ SCHEMA = {
         ("sp", "sp", "scalar"),
         ("q_min", "q-min", "nargs"),
         ("q_max", "q-max", "nargs"),
-        ("max_speed", "max-speed", "nargs"),
-        ("max_accel", "max-accel", "nargs"),
-        ("no_slew_limit", "no-slew-limit", "flag"),
         ("stream_hz", "stream-hz", "scalar"),
         ("arm", "arm", "scalar"),
         ("arm_id", "arm-id", "scalar"),
@@ -277,12 +274,6 @@ def load(path=None):
         return parse(f.read())
 
 
-# 互斥布尔 flag 对：命令行给了反向 flag 时，跳过 follow.yaml 里的正向 flag
-NEGATED_FLAGS = {
-    "no-slew-limit": "slew-limit",
-}
-
-
 # ---------------------------------------------------------------------------
 # 段 → 命令行参数
 # ---------------------------------------------------------------------------
@@ -295,13 +286,6 @@ def _present_flags(user_args):
     return found
 
 
-def _flag_overridden(flag, present):
-    if ("--" + flag) in present:
-        return True
-    neg = NEGATED_FLAGS.get(flag)
-    return neg is not None and ("--" + neg) in present
-
-
 def build_argv(section, section_data, user_args):
     """把 yaml 段落翻成 argv 列表；命令行已给的 flag 让位（整段跳过）。"""
     present = _present_flags(user_args)
@@ -311,7 +295,7 @@ def build_argv(section, section_data, user_args):
             continue                      # 用户删了键 → 回退服务脚本出厂值
         value = section_data[key]
         if kind == "flag":
-            if value and not _flag_overridden(flag, present):
+            if value and ("--" + flag) not in present:
                 out.append("--" + flag)
             continue
         if value is None:

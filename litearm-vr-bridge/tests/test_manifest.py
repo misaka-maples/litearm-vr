@@ -62,10 +62,14 @@ class ManifestTest(unittest.TestCase):
         record = manifest.record("armA")
         assert record is not None
         self.assertEqual(record.device, "/dev/ttyACM0")
-        self.assertEqual(record.gripper, "can0")
+        self.assertFalse(hasattr(record, "gripper"))
         self.assertEqual(record.side, "left")
         self.assertEqual(record.source, "config")
         self.assertIsNone(record.confirmed_at)
+        eff = manifest.effector("armA")
+        assert eff is not None
+        self.assertEqual(eff.kind, "gripper")
+        self.assertEqual(eff.device, "can0")
 
     def test_prepare_confirms_only_changed_arms(self) -> None:
         manifest = Manifest.load(self.cfg)
@@ -75,8 +79,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(record.device, "/dev/ttyUSB0")
         self.assertEqual(record.source, "record")
         self.assertIsNotNone(record.confirmed_at)
-        # 没改到的字段保持原样
-        self.assertEqual(record.gripper, "can0")
+        # 没改到的末端记录保持原样
+        self.assertEqual(records.effectors["armA"].device, "can0")
 
     def test_no_change(self) -> None:
         manifest = Manifest.load(self.cfg)
@@ -95,7 +99,6 @@ class ManifestTest(unittest.TestCase):
             manifest.prepare({}, {"armA": ""})
 
     def test_duplicate_ports_rejected_across_the_whole_set(self) -> None:
-        # 文件格式本来就按多臂写（今天桥只认一条臂）
         from litearm_vr_bridge.manifest import ArmRecord
 
         manifest = Manifest(
@@ -110,7 +113,6 @@ class ManifestTest(unittest.TestCase):
         self.assertIn("同一个口", str(ctx.exception))
 
     def test_empty_ports_are_not_duplicates(self) -> None:
-        """两条都还没配口的臂不算"抢同一个口"—— 空值不是口。"""
         from litearm_vr_bridge.manifest import ArmRecord
 
         manifest = Manifest(
@@ -125,36 +127,62 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(records["armB"].device, "/dev/ttyUSB1")
 
     def test_view_reports_the_device_the_current_mode_uses(self) -> None:
-        """切了 follow.mode，回执里的 device 要跟命令行一致，不能报旧写法。"""
-        from litearm_vr_bridge.manifest import ArmRecord
+        from litearm_vr_bridge.manifest import ArmRecord, EffectorRecord
 
         manifest = Manifest(
-            self.path, {"armA": ArmRecord("armA", "left", "/dev/ttyUSB0", "can0")}
+            self.path,
+            {"armA": ArmRecord("armA", "left", "/dev/ttyUSB0")},
+            effectors={"armA": EffectorRecord("armA", "gripper", "can0", "127.0.0.1:9003")},
         )
         sdk_cfg = replace(self.cfg, follow_mode="sdk", follow_can="can0")
         view = manifest.view(sdk_cfg)
         self.assertEqual(view[0]["device"], "can0")
         self.assertEqual(view[0]["gripper"], "can0")
+        self.assertEqual(view[0]["effector"]["kind"], "gripper")
         self.assertEqual(view[0]["follow"], sdk_cfg.follow_endpoint)
 
-    def test_save_and_reload_roundtrip(self) -> None:
+    def test_save_and_reload_roundtrip_and_v1_migration(self) -> None:
         manifest = Manifest.load(self.cfg)
         _, records = manifest.prepare({"armA": "/dev/ttyUSB0"}, {"armA": "can7"})
         manifest.save(records)
         manifest.commit(records)
         payload = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["version"], 2)
         self.assertEqual(payload["arms"]["armA"]["device"], "/dev/ttyUSB0")
+        self.assertNotIn("gripper", payload["arms"]["armA"])
+        self.assertEqual(payload["effectors"]["armA"]["device"], "can7")
 
         reloaded = Manifest.load(self.cfg)
         record = reloaded.record("armA")
-        assert record is not None
+        eff = reloaded.effector("armA")
+        assert record is not None and eff is not None
         self.assertEqual(record.device, "/dev/ttyUSB0")
-        self.assertEqual(record.gripper, "can7")
+        self.assertEqual(eff.device, "can7")
         self.assertEqual(record.source, "record")
 
+        # Legacy v1 arms.<id>.gripper automatically migrates into effectors.<id>.
+        self.path.write_text(
+            json.dumps({
+                "version": 1,
+                "arms": {"armA": {"side": "left", "device": "/dev/ttyACM9", "gripper": "can3", "source": "record"}},
+            }),
+            encoding="utf-8",
+        )
+        migrated = Manifest.load(self.cfg)
+        assert migrated.effector("armA") is not None
+        self.assertEqual(migrated.effector("armA").device, "can3")
+        self.assertEqual(migrated.record("armA").device, "/dev/ttyACM9")
+
+    def test_prepare_accepts_decoupled_effectors_mapping(self) -> None:
+        manifest = Manifest.load(self.cfg)
+        changed, prepared = manifest.prepare(
+            {}, effectors={"armA": {"kind": "hand", "device": "can2", "endpoint": "127.0.0.1:9004"}}
+        )
+        self.assertEqual(changed, ["armA"])
+        self.assertEqual(prepared.effectors["armA"].kind, "hand")
+        self.assertEqual(prepared.effectors["armA"].endpoint, "127.0.0.1:9004")
+
     def test_config_side_beats_a_stale_recorded_side(self) -> None:
-        """mount 改了、桥重启后，arms.json 里旧的 side 不能继续盖住新构型。"""
         self.path.write_text(
             json.dumps(
                 {"version": 1, "arms": {"armA": {"side": "left", "device": "/dev/ttyACM0"}}}
@@ -194,7 +222,6 @@ class ManifestTest(unittest.TestCase):
 
         follow = specs["follow_server"].argv
         self.assertEqual(follow[follow.index("--port") + 1], "/dev/ttyUSB0")
-        # 同段里的 `--tcp-port` 不能被顺手改掉
         self.assertEqual(follow[follow.index("--tcp-port") + 1], "9001")
 
         agg = specs["status_aggregator"].argv
@@ -225,8 +252,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--iface") + 1], "can1")
 
     def test_serial_record_is_not_passed_to_sdk_mode(self) -> None:
-        """换了 follow.mode 之后，stm32 记录里的串口不能塞进 --iface。"""
-        from litearm_vr_bridge.manifest import ArmRecord
+        from litearm_vr_bridge.manifest import ArmRecord, EffectorRecord
 
         cfg = replace(
             self.cfg,
@@ -241,7 +267,9 @@ class ManifestTest(unittest.TestCase):
             },
         )
         manifest = Manifest(
-            None, {"armA": ArmRecord("armA", "left", "/dev/ttyACM0", "can0")}
+            None,
+            {"armA": ArmRecord("armA", "left", "/dev/ttyACM0")},
+            effectors={"armA": EffectorRecord("armA", "gripper", "can0")},
         )
         specs = manifest.apply_to_processes(cfg)
         argv = specs["follow_server"].argv

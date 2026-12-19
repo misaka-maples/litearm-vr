@@ -83,11 +83,21 @@ async def run_ctl(action: str, cfg: Config, *, timeout_s: float | None = None) -
 
 
 async def ctl_up(cfg: Config, timeout_s: float) -> Result:
-    """`teleop.start`：打开转发 + 按配置拉起上游进程（及可选遥测录制）。"""
+    """`teleop.start`：打开转发 + 按配置拉起上游进程（及可选独立末端节点与遥测录制）。"""
+    if getattr(cfg, "effector_conflict", ""):
+        return Result(1, [f"[danger] {cfg.effector_conflict}"])
     try:
         async with _session(cfg) as ws:
             events = _Events(await _snapshot(ws, 3.0))
             payload: dict[str, Any] = {"action": "teleop.start"}
+            if getattr(cfg, "effector_explicit", False):
+                payload["effector"] = cfg.effector_kind
+                if cfg.effector_driver:
+                    payload["effector_driver"] = cfg.effector_driver
+                if cfg.effector_remote:
+                    payload["effector_remote"] = cfg.effector_remote
+            if getattr(cfg, "teleop_tcp_offset", None) is not None:
+                payload["tcp_offset"] = list(cfg.teleop_tcp_offset)
             if cfg.record_telemetry:
                 payload["record"] = True
                 target_dir = cfg.record_dir or cfg.process_log_dir
@@ -111,18 +121,17 @@ async def ctl_up(cfg: Config, timeout_s: float) -> Result:
                     return True
                 if "teleop_started" not in codes:
                     return False
-                # 必须等到 start 命令有结果：进程"running"只说明拉起来了，
-                # 而 start 是随后才下发的（bridge.handle_action 里的顺序）。
                 if not codes & _START_RESULTS:
                     return False
                 if cfg.record_telemetry:
                     rec = snap.get("recording") or {}
                     if "recording_started" not in codes or not rec.get("active"):
                         return False
-                if not cfg.processes:
+                expected = _expected_processes(cfg, snap)
+                if not expected:
                     return True
                 statuses = snap.get("processes") or {}
-                return all(statuses.get(name) == "running" for name in cfg.processes)
+                return all(statuses.get(name) == "running" for name in expected)
 
             snap = await _poll(ws, events, done, timeout_s)
             return _up_result(cfg, snap, events)
@@ -135,17 +144,18 @@ async def ctl_down(cfg: Config, timeout_s: float) -> Result:
     budget = max(timeout_s, 1.0)
     try:
         async with _session(cfg) as ws:
-            events = _Events(await _snapshot(ws, 3.0))
+            baseline = await _snapshot(ws, 3.0)
+            events = _Events(baseline)
 
             await ws.send(json.dumps({"action": "teleop.stop"}, ensure_ascii=False))
             await _await_event(
                 ws, events, {"latch_done", "latch_failed"}, min(budget, _LATCH_TIMEOUT_S)
             )
 
-            # 停的顺序：先 teleop（停止发帧），再跟随服务（持位后关闭），最后汇总
-            # （只读轮询；它早停晚停都不影响机械臂，但留着会让页面上还挂着"连接中"）。
-            for name in ("teleop", "follow_server", "status_aggregator"):
-                if name not in cfg.processes:
+            snap_procs = (baseline or {}).get("processes") or {}
+            # 停的顺序：先独立末端节点与 teleop，再跟随服务，最后汇总
+            for name in ("effector", "teleop", "follow_server", "status_aggregator"):
+                if name not in cfg.processes and snap_procs.get(name) in (None, "unknown", "stopped"):
                     continue
                 await ws.send(
                     json.dumps({"action": "process.stop", "name": name}, ensure_ascii=False)
@@ -161,6 +171,12 @@ async def ctl_down(cfg: Config, timeout_s: float) -> Result:
             return _down_result(cfg, snap, events)
     except BridgeUnreachable as exc:
         return _unreachable(exc)
+
+
+def _expected_processes(cfg: Config, snap: dict[str, Any] | None) -> list[str]:
+    statuses = (snap or {}).get("processes") or {}
+    dynamic = [name for name, st in statuses.items() if st != "unknown"]
+    return dynamic if dynamic else list(cfg.processes)
 
 
 async def ctl_status(cfg: Config, timeout_s: float) -> Result:
@@ -188,6 +204,7 @@ def status_lines(snap: dict[str, Any]) -> list[str]:
     head = snap.get("headset") or {}
     bridge = snap.get("bridge") or {}
     arm = snap.get("arm") or {}
+    effector = snap.get("effector") or {}
     link = snap.get("link") or {}
     fallback = snap.get("fallback") or {}
     processes = snap.get("processes") or {}
@@ -214,6 +231,12 @@ def status_lines(snap: dict[str, Any]) -> list[str]:
         f"进程   : {procs}",
         f"兜底   : {'生效中（' + str(fallback.get('reason')) + '）' if fallback.get('active') else '未生效'}",
     ]
+    if effector.get("kind") not in (None, "", "none"):
+        lines.append(
+            f"末端   : kind={effector.get('kind')}  "
+            f"remote={effector.get('remote') or '—'}  "
+            f"status={effector.get('status') or 'unknown'}"
+        )
     if recording.get("enabled") or recording.get("path") or recording.get("error"):
         rec_err = f"  错误={recording.get('error')}" if recording.get("error") else ""
         lines.append(
@@ -248,7 +271,8 @@ def _up_result(cfg: Config, snap: dict | None, events: _Events) -> Result:
     lines += status_lines(snap)
 
     statuses = snap.get("processes") or {}
-    missing = [name for name in cfg.processes if statuses.get(name) != "running"]
+    expected = _expected_processes(cfg, snap)
+    missing = [name for name in expected if statuses.get(name) != "running"]
     failed = bool(
         codes & {
             "process_start_failed",
@@ -265,7 +289,7 @@ def _up_result(cfg: Config, snap: dict | None, events: _Events) -> Result:
             lines.append("[警告] 关节遥测录制进程未处于运行态")
             failed = True
 
-    if not cfg.processes:
+    if not expected:
         lines.append("[提示] 本机没配受管进程：桥只负责转发，teleop / follow_server 请自己启动")
     elif missing and not failed:
         lines.append(f"[警告] 这些进程还没起来：{', '.join(missing)}")

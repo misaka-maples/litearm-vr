@@ -18,8 +18,7 @@ cp config/teleop.yaml config/my_arm.yaml   # 改这一份，别动出厂的那�
 
 - 布尔项都支持 `--x / --no-x`（如 `--dual` / `--no-dual`），配置文件里写了 `true`
   也能从命令行关掉。
-- **标着「标定值」的段落**（`mapping`、夹爪行程、装夹爪时 `tuning.tcp_offset` 的
-  抓取点）是对着真机量出来的，没有重新标定别改 —— 改了不报错，只会让手和臂的对应
+- **标着「标定值」的段落**（`mapping`、夹爪行程、各末端标定的 `effector.*_tcp_offset` / `tuning.tcp_offset`）是对着真机量出来的，没有重新标定别改 —— 改了不报错，只会让手和臂的对应
   关系错掉。
 - 配置文件里删掉某个键不会报错，该键退回代码里的出厂常量。
 
@@ -29,7 +28,9 @@ cp config/teleop.yaml config/my_arm.yaml   # 改这一份，别动出厂的那�
    `litearm/v4/{arm}/vr_frame`）。本仓默认就从这条话题取帧。
 2. **启动服务端**（电脑）：
    ```bash
-   ./launch/run_teleop_webxr.py      # 单进程：zenoh 订阅 + pybullet 仿真
+   ./launch/run_teleop_webxr.py              # 裸臂（zenoh + pybullet）
+   ./launch/run_teleop_webxr.py --gripper    # + 独立 effector_node.py 与夹爪 tcp_offset 预设
+   ./launch/run_teleop_webxr.py --hand       # + 独立 effector_node.py 与灵巧手 tcp_offset 预设
    ```
    电脑弹出 pybullet 3D 窗口（鼠标拖拽旋转/滚轮缩放），机械臂保持初始位姿；
    终端打印 `数据源: 中间层 zenoh 订阅 litearm/v4/armA/vr_frame（…）`。
@@ -49,7 +50,7 @@ cp config/teleop.yaml config/my_arm.yaml   # 改这一份，别动出厂的那�
    | 主操作手柄 A 键按下 | 显式平滑回零（回到 `home`） |
    | 双手松开 grip，长按左手菜单键（或同时长按两个摇杆键）1.2 秒 | 重定位：把跟踪坐标系转到当前朝向 |
    | 松开再按 gripActive | 在新坐标系里重新锚定并恢复跟随 |
-   | 扳机 | 灵巧手 / 夹爪（需 `--hand` / `--gripper`；纯仿真忽略） |
+   | 扳机 | 独立 `effector_node.py` 消费（需互斥开关 `--gripper` / `--hand` / `--effector <kind>`；臂 IK 完全忽略扳机） |
 
 ## 转身后重定位
 

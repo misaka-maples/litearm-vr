@@ -313,16 +313,32 @@ real:
 
 
 # -----------------------------------------------------------------------------
-# 末端执行器：灵巧手 / 夹爪（trigger 上升沿=闭合/握拳，下降沿=张开）
+# 末端执行器：独立可替换控制节点（effector_node.py 直接订阅 vr_frame）
 # -----------------------------------------------------------------------------
 effector:
-  # ⚠ 灵巧手/夹爪的**实现已移出本仓**（见 CHANGELOG）：本仓只留远端 TCP 客户端，
-  #   真正的 CAN/SDK 驱动跑在电机所在的那台工控机上
-  #   （hand_server.py / gripper_server.py）。故这里只有「开关 + 远端地址」。
-  hand: false            # true = 启用灵巧手（trigger 边沿 → 握拳/张开）
-  hand_remote: ~         # 灵巧手服务 hand_server.py 地址 host:port（--hand 时必填）
-  gripper: false         # true = 启用夹爪（trigger 边沿 → 闭合/张开）
-  gripper_remote: ~      # 夹爪服务 gripper_server.py 地址 host:port（--gripper 时必填）
+  # 当前启用的独立末端执行器：~ / none = 裸臂 | gripper | hand | 自定义 profile 名。
+  # 一次只能启用一种设备（不可同时开启 gripper 与 hand）。
+  kind: ~
+  # 可选驱动覆盖：gripper | hand | command | module_or_path.py:ClassName
+  driver: ~
+  # 可选端点覆盖：host:port（或 command 驱动命令模板）
+  remote: ~
+  # 自定义末端标定 TCP 偏置 [x, y, z]（米，法兰局部系）
+  tcp_offset: ~
+  # 可选多设备预设映射（name -> {driver, remote, tcp_offset}）
+  profiles: ~
+  # 兼容开关：true 等价于 kind: hand（不可与 gripper 同时开启）
+  hand: false
+  hand_remote: 127.0.0.1:9004    # 灵巧手服务 hand_server.py 地址 host:port
+  # 灵巧手标定 TCP 偏置 [x, y, z]（米，法兰局部系）：~ = 未标定，自动回退 tuning.tcp_offset 并告警。
+  # CAD 参考：L6 四指指根中心沿法兰 +Z 约 ~0.1182 m，须以实机旋转标定为准，勿直接硬编码。
+  hand_tcp_offset: ~
+  # 兼容开关：true 等价于 kind: gripper（不可与 hand 同时开启）
+  gripper: false
+  gripper_remote: 127.0.0.1:9003 # 夹爪服务 gripper_server.py 地址 host:port
+  # 夹爪标定 TCP 偏置 [x, y, z]（米，法兰局部系）：~ = 未标定，自动回退 tuning.tcp_offset 并告警。
+  # CAD 参考：夹爪闭合爪心沿法兰 +Z 约 ~0.1627 m，须以实机旋转标定为准，勿直接硬编码。
+  gripper_tcp_offset: ~
 
 
 # 手柄语义（WS 帧 → 动作）

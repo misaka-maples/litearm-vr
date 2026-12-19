@@ -10,12 +10,11 @@ Quest 3 客户端（手柄位姿，~72Hz）
 litearm-vr-bridge（同机；收帧、状态汇总、掉线兜底、进程启停）
    │ **原样透传**每帧（不合并/不节流/不重排），zenoh pub
    ▼ zenoh 话题 litearm/v4/{arm_id}/vr_frame（arm_id 默认 armA）
-遥操服务 scripts/ws_echo_server.py（单进程）
-   │ 订阅上述话题（src/litearm_teleop/vr_source.py）→ 解析 → 遥操语义
-   │ （gripActive 边沿=锚定/暂停，A 键=回零，固定握持锚点）
-   │ 直接驱动 src/litearm_teleop/teleop_sim.py + pose_target.py（同进程 import）
-   ▼
-pybullet calculateInverseKinematics（或 pin/exact）→ 物理速度/加速度限幅 → 显示/真机
+   ├──► 遥操服务 scripts/ws_echo_server.py（仅 7 轴臂 IK + 仿真/真机桥接）
+   │      订阅上述话题（src/litearm_teleop/vr_source.py）→ gripActive/A 键 → teleop_sim.py
+   │      ▼ pybullet calculateInverseKinematics（或 pin/exact）→ 物理速度/加速度限幅 → 显示/真机
+   └──► 独立末端节点 scripts/effector_node.py（可选，可插拔 EffectorDriver）
+          同样订阅 vr_frame → trigger 边沿去抖 → gripper/hand/command/自定义插件驱动
 ```
 
 - 本仓**只订阅、不上报**：话题、arm 段与会话参数都可配（`config/teleop.yaml` 的 `vr:` 段）。
@@ -69,11 +68,8 @@ Quest 3 客户端 ──ws 8765──▶ scripts/ws_echo_server.py（同进程�
 
 ```
 config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己用（host/port/单双臂/显示后端/数据源）
-   （全部可选项）        优先级: 命令行>配置>常量     └─► --config 转发 ──► scripts/ws_echo_server.py
-                                                              │ 读同一份文件取 vr/sim/mapping/pin_ik/
-                                                              │ exact_ik/controller/tracking 参数
-                                                              ▼
-                                                    teleop_sim.Tuning / teleop_sim.SimConfig
+   （全部可选项）        优先级: 命令行>配置>常量     ├─► --config 转发 ──► scripts/ws_echo_server.py（启动时按末端预设选 tcp_offset）
+                                                      └─► 伴随启动/桥独立托管 ──► scripts/effector_node.py（独立订阅 vr_frame）
 ```
 
 - 读取器 `src/litearm_teleop/config.py` **只用标准库**（自带 YAML 子集解析器）。这不是
@@ -84,8 +80,10 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
 - 分两层落到仿真：`Tuning` 管**遥操输入端与运行护栏**（死区、平滑、坐标系、滞回、精确 IK 容差、`tracking`），
   `SimConfig` 管**仿真与运动学**（频率、限幅、home、轴映射、收敛容差、两个 IK 后端的
   求解器参数）。两者的默认值都还是模块常量，逐位不变 —— 配置层是加法，不是行为变更。
-- 灵巧手/夹爪的**开关**由启动脚本说了算并显式转发 `--hand/--no-hand`：校验开关与远端地址成对后，
-  服务端与启动脚本按同一份解析结果运行。
+- 末端执行器**互斥开关**（`--gripper/--no-gripper`、`--hand/--no-hand`、`--effector <kind>|none/--no-effector`）
+  由 `effector_node.resolve_effector_selection()` 统一校验并只在启动时决定 `tcp_offset`
+  （`--tcp-offset X Y Z` 优先于设备标定预设 `effector.*_tcp_offset` 与 `tuning.tcp_offset`）；
+  `ws_echo_server.py` 本身不持有任何末端驱动连接或 trigger 状态。
 
 ## 手柄数据格式
 
@@ -107,7 +105,7 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
 
 - 默认单臂侧装（`robot.side: true`）取 `leftController`，单臂正装（`--upright` / `--no-side`）
   取 `rightController`，双臂模式左右并存；`tracked=false` 时标记追踪缺失并忽略位姿
-- `gripActive` 边沿驱动 `start` / `hold`；`aButton` 上升沿触发平滑回零；`trigger` 驱动远端灵巧手/夹爪
+- `gripActive` 边沿驱动 `start` / `hold`；`aButton` 上升沿触发平滑回零；`trigger` 仅由独立 `scripts/effector_node.py` 消费（7 轴遥操进程完全忽略 `trigger`）
 - `rotation`（欧拉角，度）当前未使用——遥操只用 `position` + `quaternion`
 - `recenter`：头显重定位计数器。计数器变化的那一帧是不连续点：`TeleopBridge`
   在喂 `update_pose` **之前**对每只臂 `hold`（保持当前位姿）并 `pause`（丢弃
