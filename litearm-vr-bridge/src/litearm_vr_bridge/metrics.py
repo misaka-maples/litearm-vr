@@ -23,13 +23,6 @@ class RollingStats:
     def add(self, value: float) -> None:
         self._buf.append(float(value))
 
-    def clear(self) -> None:
-        self._buf.clear()
-
-    @property
-    def count(self) -> int:
-        return len(self._buf)
-
     @property
     def last(self) -> float | None:
         return self._buf[-1] if self._buf else None
@@ -72,7 +65,6 @@ class LatencyEstimator:
         self._min = plausible_min_ms
         self._samples: deque[tuple[float, float]] = deque(maxlen=size)
         self.estimated = False
-        self.clock_skew_ms: float | None = None
 
     def update(self, recv_mono: float, recv_wall_ms: float, ts_ms: float | None) -> float | None:
         if ts_ms is None or recv_wall_ms <= 0:
@@ -83,13 +75,11 @@ class LatencyEstimator:
 
         if timestamp_is_wall_clock(ts_ms) and self._min <= raw <= self._max:
             self.estimated = False
-            self.clock_skew_ms = None
             return max(0.0, raw)
 
         # 时钟不可比：以窗口内最小 raw 为基线，报相对延迟
         baseline = min(sample for _, sample in self._samples)
         self.estimated = True
-        self.clock_skew_ms = baseline
         return max(0.0, raw - baseline)
 
     def _prune(self, now_mono: float) -> None:
@@ -114,7 +104,6 @@ class HeadsetMetrics:
         self.frames_blocked = 0
 
         self.last_recv_mono: float | None = None
-        self.last_recv_wall_ms: float | None = None
         self.last_info: FrameInfo | None = None
         self.last_latency_ms: float | None = None
 
@@ -130,7 +119,6 @@ class HeadsetMetrics:
             self.bad_frames += 1
         self._recv_mono.append(now_mono)
         self.last_recv_mono = now_mono
-        self.last_recv_wall_ms = now_wall_ms
         self.last_info = info
         self.last_latency_ms = self.latency.update(now_mono, now_wall_ms, info.ts_ms)
         self._prune(now_mono)

@@ -17,34 +17,36 @@
     "timestamp": 1787641468151   # 毫秒
   }
 
-遥操语义（gripActive 代替原 A/B 键，左右手各自独立）：
-  - gripActive 上升沿 → 启动（记录当前真实位姿为参考）
-  - gripActive 下降沿 → 暂停
+遥操语义（gripActive 边沿驱动，左右手各自独立）：
+  - gripActive 上升沿 → start（按实测构型锚定，记录当前手柄/TCP 固定锚点）
+  - gripActive 下降沿 → hold（暂停追踪、撤回并清保活，松开不切模式）
+  - A 键上升沿 → 平滑回零（仅显式按键触发，grip 从不自动回 home）
   - position/quaternion 为固定握持锚点的绝对位姿输入
   - 顶层 recenter 计数器变化 → 保持当前位姿、丢弃锚点与缓存样本，等重新握持
-  - trigger 上升沿 → 灵巧手握拳，下降沿 → 张开（需 --hand）
+  - 末端执行器（夹爪/灵巧手/自定义插件）已解耦至独立节点 `scripts/effector_node.py`
+    直接订阅 `litearm/v4/{arm}/vr_frame`；本进程仅在启动时按设备预设解析 `tcp_offset`
 
 用法:
   python scripts/ws_echo_server.py [--source zenoh|ws] [--host 0.0.0.0] [--port 8765]
       [--arm-id armA] [--zenoh-mode client|peer|router]
       [--zenoh-connect tcp/127.0.0.1:7447] [--zenoh-listen tcp/0.0.0.0:7447]
-      [--dual] [--upright] [--side] [--viewer gui|rviz|none] [--ik pin|pybullet]
+      [--dual] [--upright] [--side] [--viewer gui|rviz|none] [--ik pybullet|pin|exact]
       [--tcp-offset X Y Z]
-      [--real] [--hand --hand-remote HOST:PORT] [--gripper --gripper-remote HOST:PORT]
+      [--real] [--effector none|gripper|hand|<profile> | --gripper | --hand]
 """
 import argparse
 import asyncio
 import json
 import os
-import socket
 import sys
-import threading
 import time
 
 import numpy as np
 import websockets
 
 from litearm_teleop.config import DEFAULT_PATH, get, load, set_path
+from litearm_teleop.effector_node import (EffectorConfigError,
+                                          resolve_effector_selection)
 from litearm_teleop.joint_stream import (AsyncJointPublisher, STREAM_IK,
                                          STREAM_SIM_COMMAND, STREAM_SIM_CURRENT,
                                          joints_topic)
@@ -67,20 +69,13 @@ except Exception:
 # 客户端 controller 字段名 → 遥操 side（左手→left 臂，右手→right 臂）
 HAND_TO_SIDE = {"leftController": "left", "rightController": "right"}
 
-# trigger 模拟量阈值：> 该值视为「按下」
+# 兼容配置键（实际 trigger 边沿状态机已迁至独立 effector_node.py）
 TRIGGER_THRESHOLD = 0.5
-
-# trigger 消抖：状态需稳定此秒数才确认边沿（过滤抖动）
 DEBOUNCE_S = 0.05
-# 最小闭合时间：闭合/握拳后至少保持此秒数才响应松开，
-# 防止按动过快导致「刚闭合没到位就松开」
 MIN_CLOSE_S = 0.5
-
-# 旧配置兼容值：固定锚点模式下grip不触发回home
 DOUBLE_CLICK_S = 0.35
 
-# zenoh 取帧的轮询超时（秒）：`recv` 每这么久返回一次 None，主循环据此让出事件循环，
-# 也让 Ctrl-C 时后台线程最多再等一个超时就结束（见 vr_source.ZenohFrameSource.recv）。
+# zenoh 收帧事件循环轮询超时（秒）：用于释放协程并检查退出
 RECV_TIMEOUT_S = 0.5
 
 
@@ -96,178 +91,21 @@ def _parse_controller(c):
     return pos, quat, grip, trigger, a_btn
 
 
-def _parse_addr(s):
-    """'host:port' → (host, int(port))。"""
-    host, _, port = str(s).partition(":")
-    return (host, int(port))
-
-
-class GripperRemoteClient:
-    """远端夹爪 TCP 客户端：把 close/open 发给工控机上的 gripper_server_can.py。
-
-    夹爪 DM 电机接在另一台工控机（如 192.168.66.95）的 CAN 总线上，本机没有 CAN
-    直连，故通过 TCP + JSON 桥接。命令频率低（仅 trigger 边沿），fire-and-forget
-    即可，无需读空响应。
-    """
-
-    def __init__(self, addr):
-        self._addr = _parse_addr(addr) if isinstance(addr, str) else addr
-        self._sock = None
-        self._lock = threading.Lock()
-        self._last_connect = 0.0
-
-    def _connect(self):
-        with self._lock:
-            s = self._sock
-        if s is not None:
-            return s
-        now = time.monotonic()
-        if now - self._last_connect < 2.0:
-            return None  # 连接失败后 2s 内不重试
-        self._last_connect = now
-        try:
-            s = socket.create_connection(self._addr, timeout=1.0)
-            s.settimeout(1.0)
-        except OSError as e:
-            print(f"[夹爪][远端] 连接失败 {self._addr}: {e}", flush=True)
-            return None
-        with self._lock:
-            self._sock = s
-        print(f"[夹爪][远端] 已连接 {self._addr}", flush=True)
-        return s
-
-    def _drop(self, s):
-        with self._lock:
-            if self._sock is s:
-                self._sock = None
-        try:
-            s.close()
-        except OSError:
-            pass
-
-    def _send(self, cmd):
-        s = self._connect()
-        if s is None:
-            return
-        try:
-            s.sendall((json.dumps({"cmd": cmd}) + "\n").encode())
-        except OSError as e:
-            print(f"[夹爪][远端] 发送失败: {e}", flush=True)
-            self._drop(s)
-
-    def close(self):
-        self._send("close")
-
-    def open(self):
-        self._send("open")
-
-    def shutdown(self):
-        with self._lock:
-            s = self._sock
-            self._sock = None
-        if s is not None:
-            try:
-                s.close()
-            except OSError:
-                pass
-
-
-class HandRemoteClient:
-    """远端灵巧手 TCP 客户端：把 close/open(+side) 发给工控机上的 hand_server.py。
-
-    L6 灵巧手接在另一台工控机（如 192.168.66.95）的 CAN 总线上，本机没有 CAN 直连，
-    故通过 TCP + JSON 桥接。命令频率低（仅 trigger 边沿），fire-and-forget 即可，
-    无需读空响应。side 为 "left" / "right"，分别驱动对应手的握拳/张开。
-    """
-
-    def __init__(self, addr):
-        self._addr = _parse_addr(addr) if isinstance(addr, str) else addr
-        self._sock = None
-        self._lock = threading.Lock()
-        self._last_connect = 0.0
-
-    def _connect(self):
-        with self._lock:
-            s = self._sock
-        if s is not None:
-            return s
-        now = time.monotonic()
-        if now - self._last_connect < 2.0:
-            return None  # 连接失败后 2s 内不重试
-        self._last_connect = now
-        try:
-            s = socket.create_connection(self._addr, timeout=1.0)
-            s.settimeout(1.0)
-        except OSError as e:
-            print(f"[灵巧手][远端] 连接失败 {self._addr}: {e}", flush=True)
-            return None
-        with self._lock:
-            self._sock = s
-        print(f"[灵巧手][远端] 已连接 {self._addr}", flush=True)
-        return s
-
-    def _drop(self, s):
-        with self._lock:
-            if self._sock is s:
-                self._sock = None
-        try:
-            s.close()
-        except OSError:
-            pass
-
-    def _send(self, cmd, side):
-        s = self._connect()
-        if s is None:
-            return
-        try:
-            s.sendall((json.dumps({"cmd": cmd, "side": side}) + "\n").encode())
-        except OSError as e:
-            print(f"[灵巧手][远端] 发送失败: {e}", flush=True)
-            self._drop(s)
-
-    def grip(self, side):
-        self._send("close", side)
-
-    def release(self, side):
-        self._send("open", side)
-
-    def shutdown(self):
-        with self._lock:
-            s = self._sock
-            self._sock = None
-        if s is not None:
-            try:
-                s.close()
-            except OSError:
-                pass
-
-
 class TeleopBridge:
-    """WS 手柄帧 → teleop_sim 遥操语义（左右手各自独立）。
+    """VR 手柄帧 → teleop_sim 七轴遥操语义（左右手各自独立，不含末端执行器控制）。
 
     维护每只手的 gripActive 上一状态，检测上升/下降沿，
-    映射为对应臂的 start / pause，然后把位姿喂给对应臂的 feed_pose。
-
-    手柄语义的四个时间/阈值参数可配（见 config/teleop.yaml 的 `controller` 段），
-    默认值 = 本模块常量，一字不改。
+    映射为对应臂的 start / pause，然后通过 update_pose + tick 驱动固定锚点跟踪。
     """
 
-    def __init__(self, sim, ros_pub=None, real_client=None, hand=None, gripper=None,
-                 trigger_threshold=TRIGGER_THRESHOLD, debounce_s=DEBOUNCE_S,
-                 min_close_s=MIN_CLOSE_S, double_click_s=DOUBLE_CLICK_S,
-                 joint_pub=None, input_drain=None):
+    def __init__(self, sim, ros_pub=None, real_client=None,
+                 joint_pub=None, input_drain=None, **_legacy_kwargs):
         self._sim = sim
         self._ros_pub = ros_pub
         self._real = real_client
-        self._hand = hand
-        self._gripper = gripper
         self._joint_pub = joint_pub
         self._input_drain = input_drain
         self._last_idle_cmd_pub = {"left": -1e9, "right": -1e9}
-        self._trigger_threshold = float(trigger_threshold)
-        self._debounce_s = float(debounce_s)
-        self._min_close_s = float(min_close_s)
-        # double_click_s retained for config compatibility; grip never commands home.
         self._grip_prev = {"left": False, "right": False}
         self._a_prev = {"left": False, "right": False}
         self._blocked = {"left": False, "right": False}
@@ -288,12 +126,6 @@ class TeleopBridge:
         # frame; a change is a tracking-space discontinuity, not hand motion.
         self._recenter_prev = None
 
-        self._trigger_prev = {"left": False, "right": False}   # 稳定状态（消抖后）
-        self._trigger_raw = {"left": False, "right": False}    # 原始状态
-        self._trigger_since = {"left": 0.0, "right": 0.0}      # 原始状态变化时刻
-        self._last_close = {"left": -1e9, "right": -1e9}       # 上次闭合时刻
-        self._n = 0
-
     def set_input_drain(self, drain_fn):
         """注册主线程非阻塞输入排空钩子，在每个控制拍前同步摄取已入队的帧。"""
         self._input_drain = drain_fn
@@ -302,6 +134,12 @@ class TeleopBridge:
         """在采样控制时刻与执行 tick 前同步排空待处理输入帧，消除异步唤醒跨拍抖动。"""
         if self._input_drain is not None:
             self._input_drain()
+
+    def _check_tracking_lost(self, side, arm, now):
+        if (self._tracking_missing[side] and self._last_seen[side] is not None
+                and now - self._last_seen[side] > arm._tuning.tracking["input_timeout"]
+                and (self._engaged[side] or self._starting[side] is not None)):
+            self.hold(side, "手柄追踪持续丢失")
 
     def hold(self, side, reason):
         arm = self._sim.arms()[side]
@@ -314,8 +152,6 @@ class TeleopBridge:
         homing = getattr(arm, "is_homing", lambda: False)()
         if homing or (newly_blocked and (arm._active or arm._hold_reason != reason)):
             arm.hold(reason)
-        if homing:
-            self._homing_started[side] = False
         self._blocked[side] = True
         self._engaged[side] = False
         if self._real is not None and (was_engaged or homing or newly_blocked):
@@ -477,10 +313,7 @@ class TeleopBridge:
                 self._engaged[side] = False
                 self._blocked[side] = False
                 self._starting[side] = None
-            if (self._tracking_missing[side] and self._last_seen[side] is not None
-                    and now-self._last_seen[side] > arm._tuning.tracking["input_timeout"]
-                    and (self._engaged[side] or self._starting[side] is not None)):
-                self.hold(side, "手柄追踪持续丢失")
+            self._check_tracking_lost(side, arm, now)
             self._tracking_missing[side] = False
             self._last_seen[side] = now
             self._last_pose[side] = (pos, quat)
@@ -513,60 +346,17 @@ class TeleopBridge:
                     self._starting[side] = now
             self._grip_prev[side] = grip
 
-            # trigger 边沿 → 灵巧手/夹爪，带消抖 + 最小闭合时间。
-            # 末端执行器二选一（同时下发，只有一个 CAN ID 回应）。
-            pressed = trigger > self._trigger_threshold
-            now = time.monotonic()
-
-            raw_prev = self._trigger_raw[side]
-            if pressed != raw_prev:
-                self._trigger_since[side] = now
-                self._trigger_raw[side] = pressed
-
-            stable = self._trigger_prev[side]
-            if pressed != stable and (now - self._trigger_since[side]) >= self._debounce_s:
-                if pressed:
-                    # 上升沿 → 握拳/夹爪闭合
-                    self._trigger_prev[side] = True
-                    self._last_close[side] = now
-                    if self._hand is not None:
-                        self._hand.grip(side)
-                    if self._gripper is not None:
-                        # 现场排查用：一次扳机**只能打一行**。多行 = 触发边沿在反复翻
-                        # （阈值是硬判据 `> 0.5` 且无滞回，手柄停在阈值附近就会来回跨），
-                        # 见 litearm-vr-follow/docs/gripper-jitter-analysis.md §5.2。
-                        print("[夹爪][遥操][%s] trigger %.3f 上升沿 → close" % (side, trigger),
-                              flush=True)
-                        self._gripper.close()
-                else:
-                    # 下降沿 → 张开，但受最小闭合时间限制（防止没到位就松开）
-                    if now - self._last_close[side] >= self._min_close_s:
-                        self._trigger_prev[side] = False
-                        if self._hand is not None:
-                            self._hand.release(side)
-                        if self._gripper is not None:
-                            print("[夹爪][遥操][%s] trigger %.3f 下降沿 → open"
-                                  "（闭合保持 %.2fs）"
-                                  % (side, trigger, now - self._last_close[side]),
-                                  flush=True)
-                            self._gripper.open()
-                    # 仍在最小闭合窗口内：保持稳定 pressed，等窗口结束自动张开
-
-            # 每帧喂位姿（暂停帧由 teleop_sim 内部喂零增量）
+            # 仅在跟踪激活时更新绝对位姿（未激活时 update_pose 内部直接返回）
             self._sim.update_pose(side, pos, quat, now)
             if self._engaged[side] and not arm._active:
                 self.hold(side, arm._hold_reason or "目标跟踪停止")
-        self._n += 1
 
     def tick(self, now=None):
         """固定频率控制，与输入帧到达解耦。"""
         now = time.monotonic() if now is None else now
         measured = {}
         for side, arm in self._sim.arms().items():
-            if (self._tracking_missing[side] and self._last_seen[side] is not None
-                    and now-self._last_seen[side] > arm._tuning.tracking["input_timeout"]
-                    and (self._engaged[side] or self._starting[side] is not None)):
-                self.hold(side, "手柄追踪持续丢失")
+            self._check_tracking_lost(side, arm, now)
             homing = getattr(arm, "is_homing", lambda: False)()
             if self._real is not None:
                 self._real.request_state(side)
@@ -632,7 +422,7 @@ class TeleopBridge:
             self._send_real(positions)
         if self._joint_pub is not None:
             self._publish_joint_telemetry(now, positions)
-        # marker 已在各 arm.tick() 内刷新（并已按 10/2 Hz 限流），此处不再重复绘制：
+        # marker 已在各 arm.tick() 内刷新（几何线段限频 5 Hz），此处不再重复绘制：
         # 重复一次等于加倍 GUI 同步 IPC，会把控制环拖慢、饿死真机跟随看门狗。
         if hasattr(self._sim, "poll_keyboard"):
             self._sim.poll_keyboard()
@@ -720,7 +510,16 @@ class TeleopBridge:
             arm = arms[side]
             is_homing = getattr(arm, "is_homing", lambda: False)()
             if (self._engaged[side] and arm._active) or is_homing:
-                self._real.send_q(side, positions[index*7:(index+1)*7])
+                q_slice = positions[index*7:(index+1)*7]
+                raw_vel = getattr(arm, "_command_velocity", None)
+                if raw_vel is not None:
+                    try:
+                        dq_list = [float(x) for x in raw_vel]
+                        self._real.send_q(side, q_slice, dq_list)
+                        continue
+                    except TypeError:
+                        pass
+                self._real.send_q(side, q_slice)
 
 
 async def _control_loop(bridge):
@@ -733,14 +532,13 @@ async def _control_loop(bridge):
 
 
 async def main(host, port, dual, side, use_ros, viewer, ik, real, real_left, real_right,
-               hand, hand_remote, gripper, gripper_remote,
                tcp_offset=None, tuning=None, probe=None, sim_config=None,
                upright=False, controller_kwargs=None,
                source=DEFAULT_SOURCE, arm_id=DEFAULT_ARM_ID,
                zenoh_mode=DEFAULT_ZENOH_MODE,
                zenoh_connect=DEFAULT_ZENOH_CONNECT,
                zenoh_listen=DEFAULT_ZENOH_LISTEN,
-               joint_telemetry=True, joint_tcp=None):
+               joint_telemetry=True, joint_tcp=None, **_legacy_kwargs):
     # 单进程：直接实例化 pybullet 遥操仿真（viewer 决定显示后端）
     sim = LiteArmTeleopSim(dual=dual, viewer=viewer, side=side, upright=upright,
                            ik_backend=ik,
@@ -779,19 +577,7 @@ async def main(host, port, dual, side, use_ros, viewer, ik, real, real_left, rea
                                     joint_publisher=joint_pub, arm_id=arm_id)
         print("真机桥接已启用（左臂 %s，右臂 %s）" % (real_left, real_right))
 
-    hand_ctrl = None
-    if hand:
-        hand_ctrl = HandRemoteClient(hand_remote)
-        print("灵巧手控制已启用（远端 TCP=%s，trigger 边沿 → 握拳/张开）" % hand_remote)
-
-    gripper_ctrl = None
-    if gripper:
-        gripper_ctrl = GripperRemoteClient(gripper_remote)
-        print("夹爪控制已启用（远端 TCP=%s，trigger 边沿 → 闭合/张开）"
-              % gripper_remote)
-
     bridge = TeleopBridge(sim, ros_pub=ros_pub, real_client=real_client,
-                          hand=hand_ctrl, gripper=gripper_ctrl,
                           joint_pub=joint_pub,
                           **(controller_kwargs or {}))
 
@@ -823,10 +609,6 @@ async def main(host, port, dual, side, use_ros, viewer, ik, real, real_left, rea
             real_client.close()
         if joint_pub is not None:
             joint_pub.close()
-        if hand_ctrl is not None:
-            hand_ctrl.shutdown()
-        if gripper_ctrl is not None:
-            gripper_ctrl.shutdown()
         sim.close()
 
 
@@ -953,25 +735,24 @@ def _build_parser():
     ap.add_argument("--ik", choices=["pin", "pybullet", "exact"],
                     default=argparse.SUPPRESS,
                     help="IK 后端：pybullet=calculateInverseKinematics（出厂）/ "
-                         "pin=pinocchio+pink（metavr 策略）/ "
-                         "exact=精确任务速度（无阻尼，增益 1 或 0）")
+                         "pin=pinocchio+pink（抗奇异）/ "
+                         "exact=精确任务速度（不可行时受限阻尼跟随）")
     ap.add_argument("--deadband-scale", type=float, default=argparse.SUPPRESS,
                     metavar="S",
                     help="静止死区阈值的乘数：1.0=出厂值，0.0=关掉死区"
-                         "（出厂值在 60Hz 下等于平移 1.8cm/s / 旋转 0.18rad/s）")
+                         "（出厂值 t_out=0.3mm / r_out=3mrad 空间滞回）")
     ap.add_argument("--smooth-alpha", type=float, default=argparse.SUPPRESS,
                     metavar="A",
-                    help="位姿低通在60Hz下的新样本权重，取值 (0, 1]；1.0=不平滑")
+                    help="自适应二阶低通在60Hz下的基础响应权重，取值 (0, 1]；1.0=不平滑")
     ap.add_argument("--resume-margin", type=float, default=argparse.SUPPRESS,
                     metavar="M",
-                    help="--ik exact 的持位滞回：<1 时恢复需多留余量（1.0=朴素规则）")
+                    help="--ik exact 兼容参数（出厂 1.0，连续限幅不使用开关滞回）")
     ap.add_argument("--task-residual-tolerance", type=float,
                     default=argparse.SUPPRESS, metavar="T",
-                    help="--ik exact 判定「任务被产生」的残差比例上限，出厂 1e-3")
+                    help="--ik exact 判定精确求解可行的残差比例上限，出厂 1e-3")
     ap.add_argument("--manip-weight", type=float, default=argparse.SUPPRESS,
                     metavar="W",
-                    help="--ik pin 的操纵度任务权重（把冗余推向雅可比更良态的构型，"
-                         "预防奇异）；0=关闭（出厂）")
+                    help="--ik pin 的操纵度任务权重；0=关闭（出厂），调大会牺牲工具精度")
     ap.add_argument("--control-frame", choices=["tool", "base_link"],
                     default=argparse.SUPPRESS,
                     help="旋转增量读在哪个系：tool=末端局部系（出厂，现状）/ "
@@ -1002,22 +783,36 @@ def _build_parser():
                     help="左臂 arm_follow_server 地址 host:port")
     ap.add_argument("--real-right", default=argparse.SUPPRESS,
                     help="右臂 arm_follow_server 地址 host:port")
+    # 末端执行器实际控制已迁至独立节点 scripts/effector_node.py；
+    # 这里保留同一组参数仅用于在启动时按设备预设选择 tcp_offset（并保持与冻结版参数兼容）。
+    ap.add_argument("--effector", default=argparse.SUPPRESS, metavar="KIND",
+                    help="末端设备预设（仅用于启动时选择 tcp_offset）：none | gripper | hand | 自定义 profile")
+    ap.add_argument("--no-effector", dest="effector", action="store_const", const="none",
+                    default=argparse.SUPPRESS,
+                    help="裸臂模式（禁用末端设备预设，使用 tuning.tcp_offset）")
+    ap.add_argument("--effector-driver", default=argparse.SUPPRESS, metavar="DRIVER",
+                    help="兼容参数：透传给独立 effector_node.py")
+    ap.add_argument("--effector-remote", default=argparse.SUPPRESS, metavar="TARGET",
+                    help="兼容参数：透传给独立 effector_node.py")
+    ap.add_argument("--spawn-effector", action=argparse.BooleanOptionalAction,
+                    default=argparse.SUPPRESS,
+                    help="兼容参数（本服务不直接拉起 effector_node.py）")
     ap.add_argument("--hand", action=argparse.BooleanOptionalAction,
                     default=argparse.SUPPRESS,
-                    help="启用灵巧手控制：trigger 边沿 → 远端 hand_server 握拳/张开")
+                    help="末端预设=灵巧手（自动选择 effector.hand_tcp_offset；控制由独立 effector_node.py 执行）")
     ap.add_argument("--hand-remote", default=argparse.SUPPRESS,
-                    help="灵巧手服务 hand_server.py 地址 host:port（--hand 时必填）")
+                    help="灵巧手服务 hand_server.py 地址 host:port（供独立节点与启动校验用）")
     ap.add_argument("--gripper", action=argparse.BooleanOptionalAction,
                     default=argparse.SUPPRESS,
-                    help="启用夹爪控制：trigger 边沿 → 远端 gripper_server 闭合/张开")
+                    help="末端预设=夹爪（自动选择 effector.gripper_tcp_offset；控制由独立 effector_node.py 执行）")
     ap.add_argument("--gripper-remote", default=argparse.SUPPRESS,
-                    help="夹爪服务 gripper_server.py 地址 host:port（--gripper 时必填）")
+                    help="夹爪服务 gripper_server.py 地址 host:port（供独立节点与启动校验用）")
     ap.add_argument("--trigger-threshold", type=float, default=argparse.SUPPRESS,
-                    help="扳机模拟量 > 该值视为「按下」")
+                    help="兼容配置项（由独立 effector_node.py 读取）")
     ap.add_argument("--debounce-s", type=float, default=argparse.SUPPRESS,
-                    help="扳机消抖秒数")
+                    help="兼容配置项（由独立 effector_node.py 读取）")
     ap.add_argument("--min-close-s", type=float, default=argparse.SUPPRESS,
-                    help="最小闭合时间（秒）")
+                    help="兼容配置项（由独立 effector_node.py 读取）")
     ap.add_argument("--double-click-s", type=float, default=argparse.SUPPRESS,
                     help="旧配置兼容项，固定锚点模式不再用双击grip回home")
     return ap
@@ -1052,6 +847,9 @@ _OPTION_PATHS = {
     "real": "real.enabled",
     "real_left": "real.left_addr",
     "real_right": "real.right_addr",
+    "effector": "effector.kind",
+    "effector_driver": "effector.driver",
+    "effector_remote": "effector.remote",
     "hand": "effector.hand",
     "hand_remote": "effector.hand_remote",
     "gripper": "effector.gripper",
@@ -1080,19 +878,37 @@ if __name__ == "__main__":
     parser = _build_parser()
     args = parser.parse_args()
     print("[配置] %s" % (args.config or DEFAULT_PATH))
-    cfg = _merge_args(load(args.config), args)
+    base_cfg = load(args.config)
+
+    try:
+        selection = resolve_effector_selection(
+            base_cfg,
+            cli_effector=getattr(args, "effector", None),
+            cli_gripper=getattr(args, "gripper", None),
+            cli_hand=getattr(args, "hand", None),
+            cli_driver=getattr(args, "effector_driver", None),
+            cli_remote=getattr(args, "effector_remote", None),
+            cli_gripper_remote=getattr(args, "gripper_remote", None),
+            cli_hand_remote=getattr(args, "hand_remote", None),
+            cli_tcp_offset=getattr(args, "tcp_offset", None),
+            default_tcp_offset=tuple(DEFAULT_TCP_OFFSET),
+        )
+    except EffectorConfigError as err:
+        parser.error(str(err))
+
+    cfg = _merge_args(base_cfg, args)
 
     def C(path, default):
         return get(cfg, path, default)
 
-    # 灵巧手/夹爪的实现已移出本仓（只留远端 TCP 客户端），所以开关与地址必须成对：
-    # 只开了开关却没给地址，服务端会静默什么都不做，操作者会以为「按了没反应」是硬件问题。
-    if C("effector.hand", False) and not C("effector.hand_remote", None):
-        parser.error("effector.hand 需要 effector.hand_remote host:port"
-                     "（灵巧手服务在电机所在的工控机上，见 litearm-vr-follow/hand_server.py）")
-    if C("effector.gripper", False) and not C("effector.gripper_remote", None):
-        parser.error("effector.gripper 需要 effector.gripper_remote host:port"
-                     "（夹爪服务在电机所在的工控机上，见 litearm-vr-follow/gripper_server.py）")
+    if selection.fallback_warning:
+        print(selection.fallback_warning, flush=True)
+    print(
+        "[末端配置] 末端设备=%s 服务=%s tcp_offset=%s m（来源=%s）"
+        % (selection.kind, selection.remote or "-", list(selection.tcp_offset),
+           selection.offset_source),
+        flush=True,
+    )
 
     probe = None
     probe_path = C("robot.probe", None)
@@ -1118,19 +934,9 @@ if __name__ == "__main__":
         real=bool(C("real.enabled", False)),
         real_left=C("real.left_addr", "127.0.0.1:9001"),
         real_right=C("real.right_addr", "127.0.0.1:9002"),
-        hand=bool(C("effector.hand", False)),
-        hand_remote=C("effector.hand_remote", None),
-        gripper=bool(C("effector.gripper", False)),
-        gripper_remote=C("effector.gripper_remote", None),
-        tcp_offset=C("tuning.tcp_offset", list(DEFAULT_TCP_OFFSET)),
+        tcp_offset=list(selection.tcp_offset),
         probe=probe,
         joint_telemetry=bool(C("telemetry.enabled", True)),
         joint_tcp=C("telemetry.tcp_listen", None),
         tuning=tuning_from_config(cfg),
-        sim_config=sim_config_from_config(cfg),
-        controller_kwargs={
-            "trigger_threshold": C("controller.trigger_threshold", TRIGGER_THRESHOLD),
-            "debounce_s": C("controller.debounce_s", DEBOUNCE_S),
-            "min_close_s": C("controller.min_close_s", MIN_CLOSE_S),
-            "double_click_s": C("controller.double_click_s", DOUBLE_CLICK_S),
-        }))
+        sim_config=sim_config_from_config(cfg)))

@@ -253,7 +253,6 @@ def verdict(rec, fol, prev_rec=None, sigma_th=0.05):
         if dq_inf * 0.25 < 0.005 and max(abs(v) for v in dq) > 0.15:
             why.append("末端几乎没动 → 冗余零空间换分支(工具没跑, 但关节跳了)")
     if fol:
-        dtarget = fol.get("target")
         dq_cmd = fol.get("cmd_q")
         if dq_cmd is not None and mag_t + mag_r < 1e-6 and dq_inf > 1e-6:
             why.append("手不动但目标在动 → 查上游/锚定")

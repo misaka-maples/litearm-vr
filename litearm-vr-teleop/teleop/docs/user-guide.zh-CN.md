@@ -18,8 +18,7 @@ cp config/teleop.yaml config/my_arm.yaml   # 改这一份，别动出厂的那�
 
 - 布尔项都支持 `--x / --no-x`（如 `--dual` / `--no-dual`），配置文件里写了 `true`
   也能从命令行关掉。
-- **标着「标定值」的段落**（`mapping`、夹爪行程、装夹爪时 `tuning.tcp_offset` 的
-  抓取点）是对着真机量出来的，没有重新标定别改 —— 改了不报错，只会让手和臂的对应
+- **标着「标定值」的段落**（`mapping`、夹爪行程、各末端标定的 `effector.*_tcp_offset` / `tuning.tcp_offset`）是对着真机量出来的，没有重新标定别改 —— 改了不报错，只会让手和臂的对应
   关系错掉。
 - 配置文件里删掉某个键不会报错，该键退回代码里的出厂常量。
 
@@ -29,7 +28,9 @@ cp config/teleop.yaml config/my_arm.yaml   # 改这一份，别动出厂的那�
    `litearm/v4/{arm}/vr_frame`）。本仓默认就从这条话题取帧。
 2. **启动服务端**（电脑）：
    ```bash
-   ./launch/run_teleop_webxr.py      # 单进程：zenoh 订阅 + pybullet 仿真
+   ./launch/run_teleop_webxr.py              # 裸臂（zenoh + pybullet）
+   ./launch/run_teleop_webxr.py --gripper    # + 独立 effector_node.py 与夹爪 tcp_offset 预设
+   ./launch/run_teleop_webxr.py --hand       # + 独立 effector_node.py 与灵巧手 tcp_offset 预设
    ```
    电脑弹出 pybullet 3D 窗口（鼠标拖拽旋转/滚轮缩放），机械臂保持初始位姿；
    终端打印 `数据源: 中间层 zenoh 订阅 litearm/v4/armA/vr_frame（…）`。
@@ -43,12 +44,13 @@ cp config/teleop.yaml config/my_arm.yaml   # 改这一份，别动出厂的那�
 3. **遥操**：
    | 操作 | 功能 |
    |---|---|
-   | 右手手柄 gripActive 按下 | 开始 / 恢复（重新锚定） |
-   | 右手手柄 gripActive 松开 | 暂停 |
-   | 手柄移动 / 旋转 | 驱动机械臂 |
+   | 主操作手柄 gripActive 按下（默认单臂侧装用左手；`--upright` / `--no-side` 正装用右手） | 启动 / 锚定（`start`） |
+   | 主操作手柄 gripActive 松开 | 暂停（`hold`） |
+   | 手柄移动 / 旋转 | 在固定锚点下持续追踪 |
+   | 主操作手柄 A 键按下 | 显式平滑回零（回到 `home`） |
    | 双手松开 grip，长按左手菜单键（或同时长按两个摇杆键）1.2 秒 | 重定位：把跟踪坐标系转到当前朝向 |
    | 松开再按 gripActive | 在新坐标系里重新锚定并恢复跟随 |
-   | 扳机 | 夹爪（当前仿真忽略夹爪） |
+   | 扳机 | 独立 `effector_node.py` 消费（需互斥开关 `--gripper` / `--hand` / `--effector <kind>`；臂 IK 完全忽略扳机） |
 
 ## 转身后重定位
 
@@ -78,10 +80,10 @@ cp config/teleop.yaml config/my_arm.yaml   # 改这一份，别动出厂的那�
 |---|---|
 | 连不上 ws | 检查 IP、电脑/头显同网段、**桥**在跑、端口 8765（`--source ws` 时才是本仓在听） |
 | 服务端在跑但一条帧都收不到 | ① 桥起了吗（默认数据源是中间层）；② `--arm-id` 与桥的 `ZENOH_ARM_ID` 是否一致（**不一致不报错，只是收不到**）；③ `--zenoh-connect` 是否指向桥的监听端点（默认 `tcp/127.0.0.1:7447`）；④ 看终端有没有 `[诊断] 首帧原始数据`。退一步：`--source ws` 让头显直连本机，先确认头显自己在发 |
-| 机械臂不动 | 先按下 gripActive 开始；手柄需被追踪（放在头显视野内） |
-| 机械臂卡住不动 | 松开 gripActive 暂停 → 手柄回中立位 → 重新按下 gripActive 开始（重新锚定）；看终端有无 `[持位]` 预警 |
+| 机械臂不动 | 确认握下的是生效那一侧的手柄 gripActive（默认侧装为左，正装 `--upright` 为右）；手柄需处于头显追踪视野内 |
+| 机械臂暂停保持或触及极限 | 松开 gripActive 暂停 → 手柄回中立位 → 重新按下 gripActive 重新锚定；查看终端 `[保持]` 提示 |
 | 转身面向显示器后，前后左右的手感方向不对 | 做重定位手势（双手松开 grip，长按左手菜单键或两个摇杆键 1.2 秒），再重新按 grip。不要重标定 `mapping.*` |
-| 大幅挥手时跟着跟着停住，终端刷 `[持位]…[box]` | 这是 `--ik exact` 的设计语义：手速需要的关节速度超出盒（`exact_ik.max_joint_vel` 与「行程/dt」的交集）⇒ 就地持位，不做部分交付。预警句里的 `起作用的是关节速度上限` / `关节行程` 指明是哪一半在管；后半句说明该位姿**是否**接近奇异 —— σ_min 正常时别往奇异点上找原因。嫌停得太早、或想取消速度这一界，见 `config/teleop.yaml` 的 `exact_ik.max_joint_vel` |
+| `--ik exact` 快速大幅挥动时跟得偏慢 | 连续受限回落设计语义：所需速度超出速度盒（`exact_ik.max_joint_vel` 与行程限制）时自动切换为 `bounded_task_velocity` 受限阻尼跟随，不再直接锁停 |
 | 运动方向/镜像不对 | 调 `config/teleop.yaml` 的 `mapping` 段（`axis_remap`/`translation_remap`/`rotation_signs`/`dual_*`），改完重跑（见 architecture.md） |
 | 改了 `config/teleop.yaml` 没生效 | ① 看启动时打的 `[配置] <路径>` 是不是你改的那份（`--config` 换文件）；② 同一项在命令行上也给了 —— **命令行赢**；③ 键名写错/缩进错了会退回出厂常量且不报错，跑 `make test-config` 会帮你查出来 |
 | 换网络后连不上 | 重跑 run_teleop_webxr.py（自动更新 IP）→ 客户端重新连接 |

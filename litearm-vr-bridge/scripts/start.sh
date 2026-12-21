@@ -11,7 +11,7 @@
 # follow server 得手工起 —— 本脚本就是把那两步 + up.sh --link 合成一条。
 #
 # 前提：
-#   1) 机械臂已上电、工作区无人、急停在手（首次按 grip 会 movej 回 q_home，动作很大）。
+#   1) 机械臂已上电、工作区无人、急停在手（按住 grip 将以当前关节姿态锚定并驱动真机，A 键回零）。
 #   2) 在**图形会话**的终端里跑 —— GUI teleop 需要 DISPLAY/XAUTHORITY/DBUS/XDG_RUNTIME_DIR。
 #   3) follow 仓与 bridge 仓是同级目录（monorepo 布局）；否则用 FOLLOW_DIR= 指定。
 set -euo pipefail

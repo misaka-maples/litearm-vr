@@ -89,10 +89,10 @@ make teleop     # 或 ./launch/run_teleop_webxr.py（单臂）/ …… --dual（
 ## 6. 快速开始（配置完成后）
 
 ```bash
-make teleop          # 一键启动：清残留 → robot_state_publisher + rviz2 → 遥操服务（默认 zenoh 订阅）
-                     # 帧要先有源：另开一个终端跑 litearm-vr-bridge（它收头显的 ws 8765）
+make teleop          # 一键启动：按 config/teleop.yaml 配置（默认 pybullet 窗口 + zenoh 订阅）
+                     # 如需 RViz2 显示可传 ARGS="--viewer rviz"；帧要先有源（另开终端起 litearm-vr-bridge）
 make teleop ARGS="--source ws"   # 不接桥：本仓自己监听 8765，头显直连
 make stop            # 停止
 ```
 
-详见 [使用手册](user-guide.md) 与 [排障手册](troubleshooting.md)。
+详见 [使用手册](user-guide.zh-CN.md) 与 [排障手册](troubleshooting.zh-CN.md)。

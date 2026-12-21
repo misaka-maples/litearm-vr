@@ -12,7 +12,7 @@
 #   ./run_stm32_server.sh --mode j --tcp-port 9002
 #   ./run_stm32_server.sh --mode mit --kp 50 50 50 50 50 50 50 --kd 2 2 2 2 2 2 2
 #
-# ⚠️ 单臂遥操时 metavr 只往 "right" 发 ⇒ 端口要用 9002 (或给 metavr --real-right)。
+# ⚠️ 端口需与 teleop 对齐：单臂侧装（默认）/双臂左臂走 9001，单臂正装/双臂右臂走 9002。
 # ⚠️ 串口独占: 跑本 server 时别同时 cat /dev/ttyACM0 或开别的程序占串口。
 set -euo pipefail
 

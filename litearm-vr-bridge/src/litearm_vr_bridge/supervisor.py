@@ -14,7 +14,7 @@ import logging
 import os
 import signal
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, IO
 
@@ -27,7 +27,6 @@ __all__ = ["ProcessSupervisor", "ProcessRuntime"]
 STATUS_RUNNING = "running"
 STATUS_STOPPED = "stopped"
 STATUS_CRASHED = "crashed"
-STATUS_UNKNOWN = "unknown"
 
 
 @dataclass
@@ -44,10 +43,8 @@ class ProcessRuntime:
     exit_code: int | None = None
     last_error: str | None = None
     starts: int = 0
-    stops: int = 0
     stopping: bool = False
     stopped_by_us: bool = False
-    extra: dict[str, Any] = field(default_factory=dict)
 
     def status(self) -> str:
         if self.proc is not None:
@@ -80,9 +77,6 @@ class ProcessSupervisor:
         self._lock = asyncio.Lock()
 
     # ── 查询 ────────────────────────────────────────────────────────────────
-    def names(self) -> list[str]:
-        return list(self._specs)
-
     def configured(self, name: str) -> bool:
         return name in self._specs
 
@@ -231,7 +225,6 @@ class ProcessSupervisor:
                 rt.proc = None
                 return {"ok": True, "already_stopped": True}
             rt.stopping = True
-            rt.stops += 1
             pid = proc.pid
             killed = await _terminate(proc, timeout)
             rt.exit_code = proc.returncode

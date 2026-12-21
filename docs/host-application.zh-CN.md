@@ -12,7 +12,7 @@
 | 桥（程序 + 脚本 + SDK） | `/opt/litearm/litearm-vr-bridge` |
 | 桥的配置 | `~/.config/litearm-vr-bridge/config.toml`（没有这份文件 = 全用出厂默认） |
 | 上位机改的覆盖层 | `~/.config/litearm-vr-bridge/overrides.json` |
-| 臂映射记录（串口 / 夹爪 CAN） | `~/.config/litearm-vr-bridge/arms.json` |
+| 臂与末端映射记录（串口 / 独立 `effectors` v2，自动兼容迁移 v1 `gripper`） | `~/.config/litearm-vr-bridge/arms.json` |
 | 受管进程日志 | `~/.local/state/litearm-vr-bridge/logs/` |
 | 上位机 | 应用菜单 **LiteArm VR**，或命令 `litearm-studio` |
 
@@ -124,8 +124,8 @@ echo "ws://$(hostname -I | awk '{print $1}'):8765"
    - **双手松开 grip，长按左手菜单键（或同时长按两个摇杆键）1.2 秒 = 按当前朝向重定位**；松开再按 grip 继续。
      重新握持前链路卡显示「需重新按 grip」。不需要重标定 `mapping.*`。
 
-> 首次按 grip 会先 `movej` 回零位，再开始跟随。这是机械臂自己的动作，不是手柄实时控制的。
-> 确认机械臂已上电、工作区无人、急停在手后再按。
+> 按住 grip 会从当前关节姿态直接锚定并开始跟随；需要主动回零位时按激活手柄的 **A 键**（执行 `movej` 回零）。
+> 操作前请确认机械臂已上电、工作区无人、急停在手。
 
 如果之前 teleop 意外退出（页面显示“兜底持位”）：**再点一次「开始遥操」** 即可重新拉起。
 
@@ -512,7 +512,7 @@ tail -f ~/.local/state/litearm-vr-bridge/logs/gripper_server_armA.log
 
 ## 8. 安全提醒
 
-- 首次按 grip 会 **`movej` 回零位**，确认工作区无人、急停在手。
+- 按住 grip 会直接从当前姿态锚定跟随（**A 键**执行 **`movej` 回零位**）；操作前确认工作区无人、急停在手。
 - 页面上的 **急停** 会向 follow 下发 stop。
 - 真机模式（`real = true`）下，「开始遥操」会真的驱动机械臂；调试界面先用 `litearm-studio --fake`。
 - 松开 grip 只是暂停跟随，不是断电；需要保持时让机械臂自己持位。

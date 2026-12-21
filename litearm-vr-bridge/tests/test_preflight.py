@@ -47,8 +47,12 @@ p.add_argument("--config")
 p.add_argument("--metavr-py")
 p.add_argument("--host")
 p.add_argument("--port", type=int)
-for flag in ("--dual", "--upright", "--side", "--real", "--hand", "--gripper"):
+for flag in ("--dual", "--upright", "--side", "--real", "--hand", "--gripper", "--spawn-effector"):
     p.add_argument(flag, action=argparse.BooleanOptionalAction)
+p.add_argument("--effector")
+p.add_argument("--no-effector", action="store_true")
+p.add_argument("--effector-driver")
+p.add_argument("--effector-remote")
 p.add_argument("--viewer", choices=["gui", "rviz"])
 p.add_argument("--probe")
 p.add_argument("--ik", choices=["pin", "pybullet", "exact"])
@@ -58,6 +62,21 @@ p.add_argument("--real-left")
 p.add_argument("--real-right")
 p.add_argument("--hand-remote")
 p.add_argument("--gripper-remote")
+p.parse_args()
+"""
+
+EFFECTOR_NODE_SRC = """
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument("--source", choices=["zenoh", "ws"])
+p.add_argument("--arm-id")
+p.add_argument("--zenoh-mode")
+p.add_argument("--zenoh-connect")
+for flag in ("--dual", "--upright", "--side"):
+    p.add_argument(flag, action=argparse.BooleanOptionalAction)
+p.add_argument("--effector")
+p.add_argument("--effector-driver")
+p.add_argument("--effector-remote")
 p.parse_args()
 """
 
@@ -153,12 +172,16 @@ class PreflightTest(unittest.TestCase):
         *,
         launcher: str = TELEOP_LAUNCHER_SRC,
         teleop: str = TELEOP_SRC,
+        effector: str = EFFECTOR_NODE_SRC,
         follow: str = FOLLOW_STM32_SRC,
         sdk: bool = False,
     ) -> None:
         (self.root / TELEOP_LAUNCHER).write_text(launcher, encoding="utf-8")
         (self.root / TELEOP_SCRIPTS / "ws_echo_server.py").write_text(
             teleop, encoding="utf-8"
+        )
+        (self.root / TELEOP_SCRIPTS / "effector_node.py").write_text(
+            effector, encoding="utf-8"
         )
         if sdk:
             (self.root / FOLLOW_DIR / "run_sdk_server.sh").write_text(
@@ -274,6 +297,23 @@ class PreflightTest(unittest.TestCase):
         check = find(self.run_checks(), "flags:follow_server")
         self.assertEqual(check.status, WARN)
         self.assertIn("--mode=jf", check.detail)
+
+    def test_flag_contract_effector_node_and_conflict(self) -> None:
+        checks = self.run_checks(EFFECTOR_KIND="gripper")
+        self.assertEqual(find(checks, "flags:effector").status, OK)
+        self.assertEqual(find(checks, "effector").status, OK)
+        self.assertIn("--effector", find(checks, "flags:effector").detail)
+        self.assertIn("--effector-remote", find(checks, "flags:effector").detail)
+
+        conflict_checks = self.run_checks(TELEOP_HAND="1", TELEOP_GRIPPER="1")
+        eff_check = find(conflict_checks, "effector")
+        self.assertEqual(eff_check.status, FAIL)
+        self.assertIn("冲突", eff_check.detail)
+        self.assertTrue(has_failures(conflict_checks))
+
+        self.probes = probes(connect_ok=lambda host, port: False)
+        offline_checks = self.run_checks(EFFECTOR_KIND="gripper")
+        self.assertEqual(find(offline_checks, "effector").status, INFO)
 
     def test_flag_contract_skipped_for_custom_command(self) -> None:
         """FOLLOW_SERVER_CMD 换成非 .py 的东西时不该瞎报。"""

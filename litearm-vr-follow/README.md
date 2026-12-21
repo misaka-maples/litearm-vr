@@ -26,8 +26,8 @@ sends (joint angles or switch commands), the hardware does.
 
 Besides "receive command -> drive hardware", this repository also carries a
 **read-only status aggregator**: `status_aggregator.py` polls each service over
-TCP, merges the measurements into a `FollowStatus`, and publishes it on Zenoh
-(see below).
+TCP and publishes per-arm device status on Zenoh (`vr_arm` / `vr_grip` /
+`vr_hand`; see below).
 
 ## Two versions, choose one
 
@@ -127,7 +127,7 @@ starting point):
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `--speed` | 50 mm/s | Maximum advance speed of the commanded trajectory (**not** the MIT frame's dq field, which is always 0) |
+| `--speed` | 50 mm/s (`follow.yaml`: 100) | Maximum advance speed of the commanded trajectory (**not** the MIT frame's dq field, which is always 0) |
 | `--force` | 20 N | **Torque budget** on the closing side (×0.1 = 2 Nm) = grip-force limit |
 | `--rate-hz` | 200 | Control-loop period |
 | `--kp` / `--kd` | 20 / 0.5 | Gain caps; the actual values are reduced by the budget for the worst case |
@@ -279,7 +279,7 @@ missing).
 
 ### Real-time joint angle telemetry (`vr_joints`)
 
-Both arm follow services (`arm_follow_server_stm32.py` and `arm_follow_server_sdk.py`) asynchronously publish `real_measured` (hardware feedback joint angles at native rate) and `follow_command` (post-limit/post-slew firmware command angles) to Zenoh `litearm/v4/{arm_id}/vr_joints` (and optional `--telemetry-tcp HOST:PORT`):
+Both arm follow services (`arm_follow_server_stm32.py` and `arm_follow_server_sdk.py`) asynchronously publish `real_measured` (hardware feedback joint angles at native rate) and `follow_command` (post-clamp firmware command angles) to Zenoh `litearm/v4/{arm_id}/vr_joints` (and optional `--telemetry-tcp HOST:PORT`):
 
 - `valid=true` is emitted only when a fresh hardware feedback frame arrives (STM32 100 Hz `seq` progression or all seven SDK joints `fresh=true`);
 - stale, disconnected, or faulted states emit `valid=false, q=null` and never masquerade cached values as new measurements;
@@ -295,8 +295,10 @@ in `litearm-vr-teleop`, and `litearm-vr-bridge`) speak this contract.
 | Command | Effect | Reply |
 | --- | --- | --- |
 | `{"cmd":"start"}` | Start following: enable + read current angles + `following=True` | `{"ok":true,"cmd":"start","q":[7]}`; adds `"already":true` when already following; enable failure returns `{"ok":false,"error":...}` |
-| `{"cmd":"q","q":[7]}` | One frame of seven joint targets, followed per frame | `{"ok":true,"cmd":"q"}` |
-| `{"cmd":"latch"}` | Hold in place | `{"ok":true,"cmd":"latch"}` |
+| `{"cmd":"q","q":[7],"dq":[7]}` | One frame of seven joint targets (`"dq"` optional finite velocity feedforward, rad/s), followed per frame | `{"ok":true,"cmd":"q"}` |
+| `{"cmd":"hold"}` | Hold in place without switching modes (grip release / invalid input) | `{"ok":true,"cmd":"hold","measured":bool}` |
+| `{"cmd":"state"}` | Read-only fresh measured joint feedback + effective limits + `cmd_q` | `{"ok":true,"cmd":"state","valid":bool,"q":[7],...}` |
+| `{"cmd":"latch"}` | Hold in place (`movej` to current measured angles) | `{"ok":true,"cmd":"latch"}` |
 | `{"cmd":"stop"}` | Emergency stop | `{"ok":true,"cmd":"stop"}` |
 | `{"cmd":"movej","q":[7]}` | Joint trajectory to target (**blocks** until `\|q-target\|<tol`) | `{"ok":bool,"cmd":"movej"}` |
 | `{"cmd":"home"}` | Return home (**blocks** until `\|q\|≈0`) | — |
@@ -358,7 +360,6 @@ bypass the old pinocchio shipped with ROS Humble and built against numpy 1.x.
 
 # Temporary overrides (command line > follow.yaml)
 ./run_stm32_server.sh --mode js --tcp-port 9001               # skip gain tuning
-./run_stm32_server.sh --no-slew-limit                         # bypass Follow slew for firmware-limit comparison
 ./run_sdk_server.sh  --dry-run                                # verify the protocol without hardware
 ```
 
@@ -368,28 +369,29 @@ default to motor-tier graded gains `kp = [160, 180, 100, 90, 50, 50, 50]` and
 `kd = [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0]` (within Damiao MIT frame bounds
 `kp <= 500`, `kd <= 5`), matching the higher inertia and torque rating of the
 proximal joints (J1–J4) while keeping the wrist joints (J5–J7) overdamped.
-Software slew limits are graded by joint tier to `max_speed = [3.8, 3.8, 4.6,
-5.2, 6.0, 6.0, 6.0]` rad/s and `max_accel = [18.0, 18.0, 24.0, 28.0, 42.0, 42.0,
-42.0]` rad/s² with a `C¹` exponential braking flare near target arrival to lower
-sub-limit high-speed tracking lag while preserving damping margin across USB
-feedback jitter. Pass `--no-slew-limit` (or set `no_slew_limit: true` in
-`follow.yaml`) to bypass Follow-side speed/acceleration slew for firmware-managed
-limiting comparisons while still keeping joint-limit clamping, grip-release
-`hold`, and the 0.25 s idle timeout.
+`arm_follow_server_stm32.py` does not apply Follow-side position/velocity/acceleration
+slew limiting or active feedback damping: targets `q` pass through directly at
+full speed under STM32 firmware limiting, while preserving joint-limit clamping,
+sticky rest hold (`_sticky_hold`), grip-release `hold` (zero `dq`), 200 Hz resend,
+and the `0.25 s` idle watchdog.
 
-For `jf` / `js` / `mit`, incoming `q` frames advance immediately on arrival and
-are continuously resampled by a background thread at `--stream-hz` (default 200 Hz,
-`stream_hz` in `follow.yaml`). The firmware sees small, continuous target steps
-instead of a 60 Hz zero-order-hold staircase, removing most of the `Kp·Δq` /
-`B·Δdq` torque stepping (and arrival `follow_command` telemetry records
-`upstream_ts_mono_ns` when provided so TCP transport latency can be isolated).
-In `jf` mode, `dq` additionally carries configuration-aware inertial
-acceleration/braking feedforward and smooth feedback-age-tapered active velocity
-damping (full weight up to 65 ms, linear fade to 0 by 85 ms, and final `dq`
-aligned to firmware `jf_vel_max` `[6.283, 6.283, 5.864, 5.864, 20.944x3]` rad/s)
-on the proximal joints (J1–J4) without disturbing `cmd_q`. `j` keeps one frame
-per command because `MOVE_J` replans its S-curve. Re-sending stops after 0.25 s
-without a new `q`/`hold`, clearing pending targets and re-anchoring to measured
+For `jf` / `js` / `mit`, incoming `q` frames update the active clamped target
+immediately and are resent by a background thread at `--stream-hz` (default
+200 Hz, `stream_hz` in `follow.yaml`). Because the firmware passes `dq_cmd`
+directly into the MIT damping term without differentiating `q`, `jf` and `js`
+forward lightweight velocity feedforward `dq` (explicit `"dq"` from teleop
+`arm._command_velocity`, or a causal finite-difference fallback when omitted,
+clamped to firmware `jf_vel_max`, tapered linearly to `0` for outward motion
+within `0.25 rad` (`~14.3°`) of `[q_min, q_max]` so motor damping prevents
+inertial overshoot while leaving inward pullback `dq` untouched, and zeroed at
+or beyond joint limits, sticky rest hold, `hold`, and stall keepalive). If no
+new `q` frame arrives for `25 ms`, `dq` decays exponentially (`τ = 15 ms`) back
+to `0` so packet gaps do not keep pushing. Arrival `follow_command` telemetry
+records `upstream_ts_mono_ns` when provided (and non-zero `dq`) so transport
+latency and feedforward can be inspected. `j` keeps one frame per command
+because `MOVE_J`
+replans its S-curve. Re-sending stops after 0.25 s without a new `q`/`hold`,
+clearing pending targets and feedforward state and re-anchoring to measured
 angles on recovery so the firmware watchdog fails soft cleanly and stale
 pre-dropout targets are never replayed.
 

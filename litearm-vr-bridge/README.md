@@ -55,6 +55,10 @@ sudo ./scripts/install.sh     # one-time: create the venv, install systemd, gene
 
 ./scripts/up.sh               # the everyday command
 ./scripts/up.sh --link        # attach the real-arm chain (see "real-arm staging" below)
+./scripts/up.sh --link --gripper # attach chain + independent effector node + gripper tcp_offset preset
+./scripts/up.sh --link --hand    # attach chain + independent effector node + hand tcp_offset preset
+./scripts/up.sh --link --no-gripper --no-hand  # bare arm (no effector process)
+./scripts/up.sh --link --gripper --tcp-offset 0 0 0.16  # explicit flange-frame TCP offset override
 ./scripts/up.sh --link --record  # attach the chain and auto-record all five joint streams (defaults to logs/joints_*.jsonl)
 ./scripts/up.sh --status      # print one link snapshot
 ./scripts/up.sh --stop        # stop (it latches in place first, flushes any active recording, then stops the children)
@@ -63,6 +67,14 @@ sudo ./scripts/install.sh     # one-time: create the venv, install systemd, gene
 `up.sh` loads the env file, runs the preflight (`--doctor`), starts the bridge,
 starts the chain according to the rules, and prints the address to enter on the
 headset.
+
+Effector switches (`--gripper`, `--hand`, `--effector <kind>|none`, `--no-effector`,
+`--no-gripper`, `--no-hand`) are mutually exclusive and also configure the
+standalone `effector` supervised process (`EFFECTOR_KIND`, `EFFECTOR_DRIVER`,
+`EFFECTOR_REMOTE`, `EFFECTOR_CMD`, `TELEOP_TCP_OFFSET` in `bridge.env`). Stopping
+or crashing `effector` never interrupts 7-DOF arm teleoperation; `arms.json` v2
+stores end-effectors in a decoupled `effectors` section (auto-migrated from v1
+`arms.<id>.gripper`).
 
 Passing `--record` (or `--record-dir DIR` to choose the output directory) automatically enables local TCP telemetry on the managed `teleop` and `follow_server` processes for that session—without editing `teleop.yaml`, `follow.yaml`, or the env file—and supervises `joint_telemetry_tool.py record` to capture all five streams (`ik`, `sim_current`, `sim_command`, `follow_command`, `real_measured`) into a timestamped `joints_YYYYMMDD_HHMMSS.jsonl` file. Ending the session via `./scripts/up.sh --stop`, `Ctrl-C`, `teleop.stop`, or `estop` flushes and closes the JSONL cleanly so it is directly consumable by `joint_telemetry_tool.py summary`, `plot`, and `replay`.
 
@@ -201,7 +213,8 @@ application subscribes to `litearm/v4/{arm}/vr_status`.
    occasional alarms. The `event.clear` action clears them explicitly.
 2. **Managed child processes are not restarted automatically.** Both teleop and
    the follow service drive the arm, so restarting them automatically could
-   power the arm or home it without an operator (teleop homes on the first grip press).
+   power or move the arm without an operator (holding grip immediately anchors
+   and drives the real arm).
    The bridge only reports `running/stopped/crashed`; keeping the bridge itself
    alive and restarting it on crashes is left to systemd.
 3. **3D preview uses `STATUS_HZ` rather than a second message channel.** The

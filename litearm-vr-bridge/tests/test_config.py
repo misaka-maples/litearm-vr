@@ -300,7 +300,7 @@ class ConfigFromEnvTest(unittest.TestCase):
         argv = cfg.processes["teleop"].argv
         self.assertEqual(argv[argv.index("--real-left") + 1], "127.0.0.1:9002")
 
-    def test_hand_and_gripper(self) -> None:
+    def test_hand_and_gripper_are_mutually_exclusive(self) -> None:
         cfg = Config.from_env(
             self.env(
                 TELEOP_HAND="1",
@@ -308,14 +308,8 @@ class ConfigFromEnvTest(unittest.TestCase):
                 TELEOP_GRIPPER_REMOTE="192.168.31.9:9100",
             )
         )
-        argv = cfg.processes["teleop"].argv
-        self.assertIn("--hand", argv)
-        self.assertEqual(argv[argv.index("--hand-remote") + 1], "127.0.0.1:9004")
-        self.assertIn("--gripper", argv)
-        self.assertEqual(argv[argv.index("--gripper-remote") + 1], "192.168.31.9:9100")
-        # 驱动移到 follow 仓之后，本地 CAN 参数不再存在
-        self.assertNotIn("--hand-can", argv)
-        self.assertNotIn("--gripper-can", argv)
+        self.assertTrue(cfg.effector_conflict)
+        self.assertNotIn("effector", cfg.processes)
 
     def test_stm32_serial_and_ctrl_mode(self) -> None:
         cfg = Config.from_env(
@@ -341,6 +335,18 @@ class ConfigFromEnvTest(unittest.TestCase):
                                        "--iface", "can1", "--dry-run"))
         self.assertEqual(follow.kind, KIND_FOLLOW_SDK)
         self.assertEqual(follow.probe_script, str(self.root / FOLLOW_SDK_SCRIPT))
+
+    def test_stm32_never_forwards_slew_limit_flags(self) -> None:
+        for env_over in (
+            {},
+            {"FOLLOW_SERVER_NO_SLEW_LIMIT": "  "},
+            {"FOLLOW_SERVER_NO_SLEW_LIMIT": "1"},
+            {"FOLLOW_SERVER_NO_SLEW_LIMIT": "0"},
+            {"FOLLOW_SERVER_MODE": "sdk", "FOLLOW_SERVER_NO_SLEW_LIMIT": "1"},
+        ):
+            argv = Config.from_env(self.env(**env_over)).processes["follow_server"].argv
+            self.assertNotIn("--no-slew-limit", argv)
+            self.assertNotIn("--slew-limit", argv)
 
     # ── 自定义命令与不托管 ──────────────────────────────────────────────────
 
@@ -423,28 +429,84 @@ class ConfigFromEnvTest(unittest.TestCase):
             self.env(TELEOP_HAND="1", FOLLOW_SERVER_ENDPOINT="192.168.31.139:9001")
         )
         teleop = cfg.processes["teleop"].argv
+        self.assertIn("--no-spawn-effector", teleop)
         self.assertIn("--hand", teleop)
+        self.assertIn("--no-gripper", teleop)
         self.assertEqual(teleop[teleop.index("--hand-remote") + 1], "192.168.31.139:9004")
+        eff = cfg.processes["effector"].argv
+        self.assertIn("--effector", eff)
+        self.assertEqual(eff[eff.index("--effector") + 1], "hand")
+        self.assertEqual(eff[eff.index("--effector-remote") + 1], "192.168.31.139:9004")
 
     def test_hand_remote_flag_override(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_HAND="1",
                                        TELEOP_HAND_REMOTE="10.0.0.9:9104"))
         teleop = cfg.processes["teleop"].argv
         self.assertEqual(teleop[teleop.index("--hand-remote") + 1], "10.0.0.9:9104")
+        eff = cfg.processes["effector"].argv
+        self.assertEqual(eff[eff.index("--effector-remote") + 1], "10.0.0.9:9104")
 
     def test_gripper_remote_flag_defaults_to_follow_host(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_GRIPPER="1"))
         teleop = cfg.processes["teleop"].argv
+        self.assertIn("--no-spawn-effector", teleop)
         self.assertIn("--gripper", teleop)
+        self.assertIn("--no-hand", teleop)
         self.assertEqual(teleop[teleop.index("--gripper-remote") + 1], "127.0.0.1:9003")
         # 远端模式不再出现本地 CAN 参数
         self.assertNotIn("--gripper-can", teleop)
         self.assertNotIn("--gripper-can-id", teleop)
+        eff = cfg.processes["effector"].argv
+        self.assertEqual(eff[eff.index("--effector") + 1], "gripper")
+        self.assertEqual(eff[eff.index("--effector-remote") + 1], "127.0.0.1:9003")
+
+    def test_custom_effector_kind_none_and_cmd_overrides(self) -> None:
+        custom_kind = Config.from_env(
+            self.env(
+                EFFECTOR_KIND="my_tool",
+                EFFECTOR_DRIVER="pkg.mod:MyDriver",
+                EFFECTOR_REMOTE="tcp://127.0.0.1:9999",
+            )
+        )
+        teleop_argv = custom_kind.processes["teleop"].argv
+        self.assertIn("--no-spawn-effector", teleop_argv)
+        self.assertEqual(teleop_argv[teleop_argv.index("--effector") + 1], "my_tool")
+        self.assertEqual(teleop_argv[teleop_argv.index("--effector-driver") + 1], "pkg.mod:MyDriver")
+        eff_argv = custom_kind.processes["effector"].argv
+        self.assertEqual(eff_argv[eff_argv.index("--effector") + 1], "my_tool")
+        self.assertEqual(eff_argv[eff_argv.index("--effector-driver") + 1], "pkg.mod:MyDriver")
+        self.assertEqual(eff_argv[eff_argv.index("--effector-remote") + 1], "tcp://127.0.0.1:9999")
+
+        none_cfg = Config.from_env(self.env(EFFECTOR_KIND="none"))
+        self.assertEqual(none_cfg.effector_kind, "none")
+        self.assertNotIn("effector", none_cfg.processes)
+        self.assertIn("--no-effector", none_cfg.processes["teleop"].argv)
+
+        custom_cmd = Config.from_env(
+            self.env(EFFECTOR_KIND="gripper", EFFECTOR_CMD="python3 /opt/my_eff.py --foo")
+        )
+        self.assertEqual(
+            custom_cmd.processes["effector"].argv,
+            ("python3", "/opt/my_eff.py", "--foo"),
+        )
+
+        disabled_cmd = Config.from_env(
+            self.env(EFFECTOR_KIND="gripper", EFFECTOR_CMD="")
+        )
+        self.assertNotIn("effector", disabled_cmd.processes)
+
+        custom_teleop_no_grip = Config.from_env(
+            self.env(TELEOP_GRIPPER="1", TELEOP_CMD="python3 /tmp/t.py --no-gripper")
+        )
+        self.assertEqual(custom_teleop_no_grip.effector_kind, "none")
+        self.assertNotIn("effector", custom_teleop_no_grip.processes)
 
     def test_hand_flag_absent_by_default(self) -> None:
-        teleop = Config.from_env(self.env()).processes["teleop"].argv
+        cfg = Config.from_env(self.env())
+        teleop = cfg.processes["teleop"].argv
         self.assertNotIn("--hand", teleop)
         self.assertNotIn("--gripper", teleop)
+        self.assertNotIn("effector", cfg.processes)
 
     # ── 旧的 METAVR_* 变量名（metavr → teleop 改名留下） ────────────────────
 

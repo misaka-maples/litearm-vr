@@ -72,7 +72,7 @@ export TELEOP_SERVER_PY=<envs/metavr-arm/bin/python>            # 找不到 cond
 ### 1.3 安全前置（照 `deploy/bridge.env.example` 那条 ⚠ 来）
 
 臂已上电、**工作区清空**、**急停在手**、重力补偿参数写好。
-**首次按 grip 会 `movej` 回 `q_home`** —— 那是臂自己动，不是你控制的。
+**按住 grip 会直接从当前关节姿态锚定并驱动真机**；按对应手柄 **A 键** 才会主动 **`movej` 回 `q_home`**。
 
 ## 2. 四档推进
 
@@ -140,12 +140,13 @@ TELEOP_ARM_HOST= ./scripts/up.sh --link    # 拉 follow_server；teleop 仍是�
 
 ```bash
 ./scripts/up.sh --link        # 会先拦你确认"工作区无人、急停在手"（非交互要 --yes）
+./scripts/up.sh --link --gripper   # 可选：同时拉起独立末端节点并自动选夹爪 tcp_offset 预设（也可选 --hand / --no-effector）
 ```
 
 **第一次做**：手不要离开急停，先在**小幅度**下走一遍 —— 假头显的默认半径只有 3cm。
 
-**过了是什么样**：按 grip → 臂先 `movej` 回 `q_home`，然后跟着手柄小幅移动；
-松 grip → 暂停；再按 grip → 从当前位置重新锚定（不会跳）。
+**过了是什么样**：按住 grip → 臂从当前姿态锚定并平滑跟随手柄；
+松 grip → 暂停；再按 grip → 从当前位置重新锚定（不会跳）；按 **A 键** → 主动 `movej` 回 `q_home`。
 
 ### 档 4 · 兜底验收（M2 的验收项，别跳）
 

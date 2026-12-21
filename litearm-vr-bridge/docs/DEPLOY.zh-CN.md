@@ -175,6 +175,7 @@ PY
 ```bash
 ./scripts/up.sh            # 起桥 → 预检 → 打印头显该填的地址
 ./scripts/up.sh --link     # 接真机：发 teleop.start，按配置拉起上游
+./scripts/up.sh --link --gripper   # + 独立末端节点与夹爪 tcp_offset 预设（也可选 --hand / --effector <kind> / --no-effector）
 ```
 
 两个上游默认从 submodule 里取，所以不用配路径；放在别处时给 `TELEOP_REPO` /
@@ -187,9 +188,12 @@ PY
 2. 拉起 `status_aggregator`（只读轮询 → `vr_arm` / `vr_grip` 发到桥的 zenoh 端点；
    见 DESIGN 4.4）；
 3. 拉起 `teleop`（8766）—— 接真机（`--real`）时会先回一条黄色警告事件；
-   teleop 启动**不会自动 home**，首次按 grip 才 movej 回 q_home 再跟随；
-4. 打开帧转发，并向跟随服务下发 `start`；
-4. 操作员戴上头显、按右手 grip 开始跟随。
+   teleop 启动**不会自动 home**，按住 grip 从当前关节姿态锚定并跟随真机（按对应手柄 A 键回零）；
+   桥会传 `--no-spawn-effector`，使 teleop 仅解析启动时的 `tcp_offset` 预设而不自启末端进程；
+4. 若配置了末端（`EFFECTOR_KIND` / `--gripper` / `--hand` / `--effector`），
+   独立拉起 `effector` 进程（`effector_node.py` 直订 Zenoh `vr_frame`）；该进程启动失败仅记告警，不阻塞 7 轴臂遥操；
+5. 打开帧转发，并向跟随服务下发 `start`；
+6. 操作员戴上头显、按住对应激活手柄的 grip（默认单臂侧装为左手、正装为右手）开始跟随。
 
 > `up.sh` 默认只在**仿真**时自动做这一步；生成的 teleop 命令带 `--real` 时会停下来，
 > 让你确认工作区无人、急停在手之后再敲 `--link`。想让桥完全不托管上游进程，把

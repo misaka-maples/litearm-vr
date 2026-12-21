@@ -40,6 +40,7 @@ from typing import Callable
 
 from .config import (
     KIND_CUSTOM,
+    KIND_EFFECTOR,
     KIND_FOLLOW_SDK,
     KIND_FOLLOW_STM32,
     KIND_RECORDER,
@@ -48,6 +49,7 @@ from .config import (
     Config,
     ProcessSpec,
     build_recorder_spec,
+    option_value,
     parse_endpoint,
     with_follow_telemetry,
     with_teleop_telemetry,
@@ -310,6 +312,7 @@ def run_checks(
         checks.append(_check_process_files(name, spec, world))
         checks.append(_check_process_contract(name, spec))
     checks.append(_check_hardware(cfg))
+    checks.append(_check_effector_config(cfg, world))
     checks.append(_check_follow_tools(cfg, world, environ))
     checks.append(_check_teleop_python(cfg, world, environ))
     checks.append(_check_display(cfg, environ))
@@ -318,6 +321,33 @@ def run_checks(
     if cfg.record_telemetry:
         checks.extend(_check_recording(cfg, world))
     return checks
+
+
+def _check_effector_config(cfg: Config, world: Probes) -> Check:
+    """检查末端执行器配置互斥及远端 TCP 服务可达性（不可达仅提示，不拦启动）。"""
+    conflict = getattr(cfg, "effector_conflict", "") or ""
+    if conflict:
+        return Check(
+            "effector", FAIL, conflict,
+            "只保留一个末端执行器开关（--gripper / --hand / --effector <name> 或 --no-effector）",
+        )
+    kind = getattr(cfg, "effector_kind", "none") or "none"
+    if kind == "none":
+        return Check("effector", INFO, "未启用末端执行器（裸臂模式）")
+    remote = getattr(cfg, "effector_remote", "") or ""
+    if kind in ("gripper", "hand") and remote:
+        try:
+            host, port = parse_endpoint(remote, 9003 if kind == "gripper" else 9004)
+        except ValueError:
+            return Check("effector", WARN, f"{kind} 远端地址格式异常：{remote}")
+        if world.connect_ok(host, port):
+            return Check("effector", OK, f"{kind} 服务 {host}:{port} 在监听（独立节点解耦运行）")
+        script = "run_gripper_server.sh" if kind == "gripper" else "run_hand_server.sh"
+        return Check(
+            "effector", INFO, f"{kind} 服务 {host}:{port} 暂未监听（不拦启动，独立节点将后台重连）",
+            f"需要驱动硬件时请启动 litearm-vr-follow/{script}",
+        )
+    return Check("effector", OK, f"已配置独立末端节点：{kind}")
 
 
 def _check_legacy_env(cfg: Config) -> Check:
@@ -677,7 +707,7 @@ def _check_hardware(cfg: Config) -> Check:
     variant = _follow_variant(spec)
 
     if variant == "sdk":
-        iface = _value_of(argv, "--iface") or "can0"
+        iface = option_value(spec.argv, "--iface") or "can0"
         sysfs = Path("/sys/class/net") / iface
         if not sysfs.exists():
             return Check(
@@ -694,7 +724,7 @@ def _check_hardware(cfg: Config) -> Check:
                      f"sudo ip link set {iface} up type can bitrate 1000000")
 
     if variant == "stm32":
-        device = _value_of(argv, "--port") or "/dev/ttyACM0"
+        device = option_value(spec.argv, "--port") or "/dev/ttyACM0"
         if not os.path.exists(device):
             return Check(
                 "hardware", FAIL, f"串口 {device} 不存在",
@@ -839,11 +869,11 @@ def _check_real_arm(cfg: Config) -> Check:
         return Check("real_arm", INFO, "未托管 teleop，未知是否接真机")
     if not cfg.real_arm:
         return Check("real_arm", INFO, "teleop 只跑仿真，不会碰真机")
-    argv = list(spec.argv)
-    target = _value_of(argv, "--real-left") or _value_of(argv, "--real-right") or cfg.follow_endpoint
+    argv = spec.argv
+    target = option_value(argv, "--real-left") or option_value(argv, "--real-right") or cfg.follow_endpoint
     return Check(
         "real_arm", WARN, f"teleop 接真机：--real → {target}",
-        "首次按 grip 会 movej 回 q_home 并跟随真机；确认已上电、工作区无人、急停在手",
+        "按住 grip 将以当前关节姿态锚定并驱动真机（A 键回零）；确认已上电、工作区无人、急停在手",
     )
 
 
@@ -901,16 +931,7 @@ def _follow_variant(spec: ProcessSpec) -> str | None:
 
 def _viewer_of(spec: ProcessSpec) -> str | None:
     """teleop 用哪个显示后端 —— 2026-10-15 起是命令行参数，不再走环境变量。"""
-    return _value_of(list(spec.argv), "--viewer")
-
-
-def _value_of(argv: list[str], flag: str) -> str | None:
-    for index, token in enumerate(argv):
-        if token == flag and index + 1 < len(argv):
-            return argv[index + 1]
-        if token.startswith(flag + "="):
-            return token.split("=", 1)[1]
-    return None
+    return option_value(spec.argv, "--viewer")
 
 
 _DECL_RE = re.compile(r"add_argument\(\s*[\"'](--[A-Za-z0-9_-]+)[\"']([^)]*)")

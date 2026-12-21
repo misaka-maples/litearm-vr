@@ -36,9 +36,8 @@ VR headset (controller poses, ~72 Hz)
         ▼
 litearm-vr-bridge      receives frames, relays them, reports link status            (optional)
         │  zenoh  litearm/v4/{arm_id}/vr_frame
-        ▼
-litearm-vr-teleop      controller pose → teleop mapping → inverse kinematics → 7 joint angles
-        │  TCP/JSON  :9001 / :9002 (arms)   :9003 (gripper)   :9004 (hand)
+        ├──► litearm-vr-teleop      7-DoF arm pose → IK → 7 joint angles   (TCP :9001 / :9002)
+        └──► effector_node.py       pluggable trigger consumer              (TCP :9003 / :9004 / custom)
         ▼
 litearm-vr-follow      joint angles / open-close commands → motors
         ├─ arm_follow_server_stm32.py / _sdk.py   arm   (serial / SocketCAN — mutually exclusive)
@@ -66,7 +65,8 @@ litearm-vr/
 │   └── submodules/                        # symlinks → ../litearm-vr-teleop, ../litearm-vr-follow
 ├── litearm-vr-teleop/                     # headset teleop (controller pose → joint angles)
 │   ├── teleop/launch/run_teleop_webxr.py  # one-shot launcher
-│   ├── teleop/src/litearm_teleop/         # IK, teleop mapping, simulation
+│   ├── teleop/scripts/effector_node.py    # standalone pluggable end-effector node
+│   ├── teleop/src/litearm_teleop/         # IK, teleop mapping, effector drivers, simulation
 │   └── teleop/config/teleop.yaml          # all options, including calibration
 ├── litearm-vr-follow/                     # hardware services (joint angles / commands → motors)
 │   ├── arm_follow_server_stm32.py / _sdk.py
@@ -86,9 +86,9 @@ Each component keeps its own README and `docs/`; those are authoritative for int
 
 | Component | Responsibility | Main entry point |
 | --- | --- | --- |
-| **litearm-vr-bridge** | Relays headset frames to teleop over zenoh; reports link status; handles frame-loss fallback and supervised process start/stop | `litearm-vr-bridge/scripts/up.sh` |
-| **litearm-vr-teleop** | Controller pose → teleop mapping → inverse kinematics → 7 joint angles; 3D preview (pybullet / RViz2) | `litearm-vr-teleop/teleop/launch/run_teleop_webxr.py` |
-| **litearm-vr-follow** | Joint angles / open-close commands → motors; read-only status aggregation published to zenoh | `litearm-vr-follow/run_{stm32,sdk,gripper,hand}_server.sh` |
+| **litearm-vr-bridge** | Relays headset frames to teleop and `effector` over zenoh; reports link status; handles frame-loss fallback and supervised process start/stop | `litearm-vr-bridge/scripts/up.sh` |
+| **litearm-vr-teleop** | Controller pose → teleop mapping → inverse kinematics → 7 joint angles; standalone pluggable `effector_node.py`; 3D preview (pybullet / RViz2) | `litearm-vr-teleop/teleop/launch/run_teleop_webxr.py` |
+| **litearm-vr-follow** | Joint angles / open-close commands → motors (STM32 runs full-speed under firmware limiting); read-only status aggregation published to zenoh | `litearm-vr-follow/run_{stm32,sdk,gripper,hand}_server.sh` |
 
 ---
 
@@ -97,11 +97,11 @@ Each component keeps its own README and `docs/`; those are authoritative for int
 | Edge | Channel | Notes |
 | --- | --- | --- |
 | headset → bridge | WebSocket `ws://<PC-IP>:8765` | the headset client speaks WebSocket only |
-| bridge → teleop | zenoh `litearm/v4/{arm_id}/vr_frame` | `arm_id` defaults to `armA` (`ZENOH_ARM_ID`) |
+| bridge → teleop / effector | zenoh `litearm/v4/{arm_id}/vr_frame` | `arm_id` defaults to `armA` (`ZENOH_ARM_ID`) |
 | bridge ↔ control UI | zenoh `.../vr_status`, `.../vr_rpc` | status subscription, action queryable |
 | teleop → arm | TCP `:9001` (left / single) and `:9002` (right) | one JSON object per line |
-| teleop → gripper | TCP `:9003` | `{"cmd":"close"}` / `{"cmd":"open"}` |
-| teleop → hand | TCP `:9004` | `{"cmd":"close","side":"left"}` |
+| effector_node → gripper | TCP `:9003` | `{"cmd":"close"}` / `{"cmd":"open"}` |
+| effector_node → hand | TCP `:9004` | `{"cmd":"close","side":"left"}` |
 | follow → status | zenoh `litearm/v4/{armA,armB}/vr_{arm,grip,hand}` | read-only, one topic set per arm |
 
 `arm_id` is where "left / right" lives: a follow service only knows the serial port or

@@ -199,6 +199,7 @@ Interpretation:
 ```bash
 ./scripts/up.sh            # start the bridge -> preflight -> print the headset address
 ./scripts/up.sh --link     # real-arm chain: send teleop.start and start the upstreams per configuration
+./scripts/up.sh --link --gripper   # + independent effector node & gripper tcp_offset preset (or --hand / --effector <kind> / --no-effector)
 ```
 
 Both upstreams default to the submodules, so no paths are needed; when they live
@@ -214,11 +215,18 @@ branch of `bridge.handle_action`):
 2. Start `status_aggregator` (read-only polling → `vr_arm` / `vr_grip` on the
    bridge's zenoh endpoint; see DESIGN 4.4).
 3. Start `teleop` (8766) — with the real arm (`--real`) it first emits a yellow
-   warning event; teleop **does not home automatically** at startup, and only
-   the first grip press sends `movej` back to `q_home` before following.
-4. Open frame forwarding and send `start` to the follow service.
-4. The operator puts on the headset and presses the right grip to start
-   following.
+   warning event; teleop **does not home automatically** at startup, and holding
+   grip anchors to the arm's current joint posture (press button `A` on the
+   active controller to home). Bridge passes `--no-spawn-effector` so teleop
+   only resolves the startup `tcp_offset` preset and never spawns an effector.
+4. When an end-effector is configured (`EFFECTOR_KIND` / `--gripper` / `--hand`
+   / `--effector`), start the independent `effector` process (`effector_node.py`
+   subscribing directly to Zenoh `vr_frame`). A failure here emits a warning
+   without blocking 7-DOF arm teleoperation.
+5. Open frame forwarding and send `start` to the follow service.
+6. The operator puts on the headset and holds the active controller's grip (left
+   controller in default single side-mount mode, right in upright/dual mode) to
+   start following.
 
 > By default `up.sh` performs this step automatically only in **simulation**;
 > when the generated teleop command carries `--real`, it stops and asks you to

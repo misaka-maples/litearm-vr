@@ -122,10 +122,6 @@ class EventLog:
             self._reset_dedupe()
         return removed
 
-    @property
-    def size(self) -> int:
-        return len(self._items)
-
     def _reset_dedupe(self) -> None:
         self._counts.clear()
         self._last_code = None

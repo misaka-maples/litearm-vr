@@ -1,9 +1,8 @@
 """头显入口：监听 8765，收手柄帧（DESIGN 2.1 / 5）。
 
-**这个端口现在只服务头显。** 上位机的状态订阅迁到 zenoh 了（协议见 protocol.py），
-但旧的 `/ws/status` 路径仍在 `_process_request` 里被明确回绝 —— 不能只是"不再特判"：
-本模块的纪律是"新的头显连接顶替旧的"，所以一个缓存了旧页面的上位机连上
-`/ws/status` 会**顶掉真正的头显**，还会开始往帧路径里灌它自己的空 socket。
+**这个端口现在只服务头显。** 上位机的状态订阅迁到 zenoh 了（协议见 protocol.py）；
+新头显连接会顶替旧连接，非 WebSocket 且非 `/healthz` / `/health` / `/` 的 HTTP
+请求在 `_process_request` 中统一返回 404。
 
 另外提供一个只读的 HTTP `/healthz`，给 systemd / 巡检脚本用（非 WebSocket 请求）。
 zenoh 挂了的时候，它是唯一的带外通道，所以别删。
@@ -21,8 +20,6 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Response
 
-from .config import LEGACY_STATUS_PATHS
-
 log = logging.getLogger("litearm_vr_bridge.headset")
 
 __all__ = ["HeadsetServer"]
@@ -37,30 +34,19 @@ class HeadsetServer:
         port: int,
         *,
         on_frame: FrameHandler,
-        on_client_change: Callable[[], None] | None = None,
         health_provider: Callable[[], dict[str, Any]] | None = None,
-        legacy_status_paths: tuple[str, ...] = LEGACY_STATUS_PATHS,
         ping_interval_s: float = 10.0,
         ping_timeout_s: float = 10.0,
     ) -> None:
         self._host = host
         self._port = port
         self._on_frame = on_frame
-        self._on_client_change = on_client_change
         self._health_provider = health_provider
-        self._legacy_status_paths = set(legacy_status_paths)
         self._ping_interval_s = ping_interval_s
         self._ping_timeout_s = ping_timeout_s
 
         self._server: Any = None
         self._active: ServerConnection | None = None
-
-        self.messages_in = 0
-        self.bytes_in = 0
-        self.bad_messages = 0
-        self.connections = 0
-        self.last_connect_at: float | None = None
-        self.last_disconnect_at: float | None = None
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -100,9 +86,6 @@ class HeadsetServer:
 
     # ── 分流 ────────────────────────────────────────────────────────────────
     async def _handle(self, conn: ServerConnection) -> None:
-        await self._handle_headset(conn)
-
-    async def _handle_headset(self, conn: ServerConnection) -> None:
         peer = _peer(conn)
         previous, self._active = self._active, conn
         if previous is not None and _is_open(previous):
@@ -112,10 +95,7 @@ class HeadsetServer:
             except Exception:  # noqa: BLE001
                 pass
 
-        self.connections += 1
-        self.last_connect_at = time.time()
         log.info("头显已连接：%s（路径 %s）", peer, _path_of(conn))
-        self._notify_change()
         try:
             async for message in conn:
                 now_mono = time.monotonic()
@@ -124,17 +104,13 @@ class HeadsetServer:
                     try:
                         raw = bytes(message).decode("utf-8")
                     except UnicodeDecodeError:
-                        self.bad_messages += 1
                         continue
                 else:
                     raw = message
-                self.messages_in += 1
-                self.bytes_in += len(raw)
                 try:
                     await self._on_frame(raw, now_mono, now_wall_ms)
                 except Exception as exc:  # noqa: BLE001
                     # 桥是链路的唯一入口：单帧处理出问题不能把整条连接带走
-                    self.bad_messages += 1
                     log.error("处理头显帧出错（继续收帧）：%s", exc)
         except ConnectionClosed:
             pass
@@ -143,9 +119,7 @@ class HeadsetServer:
         finally:
             if self._active is conn:
                 self._active = None
-            self.last_disconnect_at = time.time()
             log.info("头显断开：%s", peer)
-            self._notify_change()
 
     # ── 健康检查 ────────────────────────────────────────────────────────────
     def _process_request(self, conn: ServerConnection, request: Any) -> Response | None:
@@ -167,10 +141,6 @@ class HeadsetServer:
             Headers({"Content-Type": "text/plain; charset=utf-8"}),
             b"litearm-vr-bridge: headset frames only; status is on zenoh\n",
         )
-
-    def _notify_change(self) -> None:
-        if self._on_client_change is not None:
-            self._on_client_change()
 
 
 def _path_of(conn: ServerConnection) -> str:

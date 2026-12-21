@@ -199,8 +199,9 @@ def describe(
         if record is not None:
             if record.device:
                 _mark(record.device, record.arm_id)
-            if record.gripper:
-                _mark(record.gripper, f"{record.arm_id}.gripper")
+            eff = manifest.effector(record.arm_id) if hasattr(manifest, "effector") else None
+            if eff is not None and eff.device:
+                _mark(eff.device, f"{record.arm_id}.{eff.kind or 'gripper'}")
 
     ports: list[dict[str, Any]] = []
     for item in candidates:

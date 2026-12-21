@@ -170,14 +170,17 @@ litearm-vr-follow/run_hand_server.sh --can can0 --port 9004
 # 只接臂
 litearm-vr-teleop/teleop/launch/run_teleop_webxr.py --real
 
-# 臂 + 夹爪
+# 臂 + 夹爪（互斥；伴随拉起独立 effector_node.py 并自动选夹爪 tcp_offset 预设）
 litearm-vr-teleop/teleop/launch/run_teleop_webxr.py --real \
     --gripper --gripper-remote 127.0.0.1:9003
 
-# 臂 + 灵巧手
+# 臂 + 灵巧手（互斥；伴随拉起独立 effector_node.py 并自动选灵巧手 tcp_offset 预设）
 litearm-vr-teleop/teleop/launch/run_teleop_webxr.py --real \
     --hand --hand-remote 127.0.0.1:9004
 ```
+
+也支持 `--effector <kind>` / `--no-effector` 与 `--tcp-offset X Y Z`（显式覆盖 `teleop.yaml`
+中的设备标定偏移）；同一套互斥参数同样适用于 `litearm-vr-bridge/scripts/up.sh --link`。
 
 单臂默认端口 `9001`；双臂配置左 `9001` / 右 `9002`。必须与跟随服务的 `--tcp-port` 一致
 （或显式传 `--real-left` / `--real-right`）。

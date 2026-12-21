@@ -146,7 +146,6 @@ class ZenohFrameSource:
         self.frames_received = 0
         self.frames_dropped = 0
         self.last_error = None
-        self.last_frame_mono = None
 
     def set_frame_callback(self, callback):
         """设置新帧入队后的轻量唤醒钩子（在 zenoh 回调线程触发，切勿做重活）。"""
@@ -248,7 +247,6 @@ class ZenohFrameSource:
             self.frames_dropped += discarded
             self.last_error = "合并旧位姿或队列溢出（%d 帧）" % discarded
         self.frames_received += 1
-        self.last_frame_mono = time.monotonic()
         callback = self._on_frame
         if callback is not None:
             try:

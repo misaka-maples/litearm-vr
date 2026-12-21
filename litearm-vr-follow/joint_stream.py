@@ -14,7 +14,6 @@ from __future__ import annotations
 from collections import deque
 import json
 import math
-import os
 import queue
 import select
 import signal
@@ -50,7 +49,6 @@ ALL_STREAMS = (
     STREAM_REAL_MEASURED,
 )
 TELEOP_STREAMS = (STREAM_IK, STREAM_SIM_CURRENT, STREAM_SIM_COMMAND)
-FOLLOW_STREAMS = (STREAM_FOLLOW_COMMAND, STREAM_REAL_MEASURED)
 
 JOINT_NAMES = ("J1", "J2", "J3", "J4", "J5", "J6", "J7")
 
@@ -251,7 +249,6 @@ class AsyncJointPublisher:
         self._ring: deque[Dict[str, Any]] = deque()
         self._seq: Dict[Tuple[str, str], int] = {}
         self._dropped_total = 0
-        self._dropped_by_stream: Dict[Tuple[str, str], int] = {}
 
         self._wakeup = threading.Event()
         self._stop_evt = threading.Event()
@@ -266,17 +263,9 @@ class AsyncJointPublisher:
         with self._lock:
             return self._dropped_total
 
-    def stream_dropped(self, stream: str, arm: str) -> int:
-        with self._lock:
-            return self._dropped_by_stream.get((arm, stream), 0)
-
     @property
     def tcp_address(self) -> Optional[Tuple[str, int]]:
         return self._tcp_addr
-
-    @property
-    def zenoh_ready(self) -> bool:
-        return self._zenoh_session is not None
 
     def set_zenoh_session(self, session: Any) -> None:
         """注入外部已打开的 Zenoh 会话（如 teleop 的 ZenohFrameSource._session）。"""
@@ -469,12 +458,8 @@ class AsyncJointPublisher:
                     self._seq[key] = cur_seq
 
             if len(self._ring) >= self._maxsize:
-                evicted = self._ring.popleft()
-                ev_key = (evicted["arm"], evicted["stream"])
+                self._ring.popleft()
                 self._dropped_total += 1
-                self._dropped_by_stream[ev_key] = (
-                    self._dropped_by_stream.get(ev_key, 0) + 1
-                )
             dropped_now = self._dropped_total
 
             rec: Dict[str, Any] = {
@@ -619,6 +604,37 @@ class AsyncJointPublisher:
             self._drain_once()
         # 退出前做最后一次快速排空
         self._drain_once()
+
+
+def start_joint_publisher_from_args(
+    args: Any,
+    *,
+    default_arm_id: str = DEFAULT_ARM_ID,
+    log_prefix: str = "[真机]",
+) -> Optional[AsyncJointPublisher]:
+    """根据通用 CLI 参数构造并启动 AsyncJointPublisher；关闭或无输出端点时返回 None。"""
+    if getattr(args, "no_telemetry", False):
+        return None
+    zenoh_ep = (getattr(args, "telemetry_zenoh", "") or "").strip()
+    use_zenoh = bool(zenoh_ep and zenoh_ep.lower() != "none")
+    tcp_listen = getattr(args, "telemetry_tcp", None)
+    if not (use_zenoh or tcp_listen):
+        return None
+    eff_arm_id = getattr(args, "arm_id", None) or default_arm_id
+    joint_pub = AsyncJointPublisher(
+        arm_id=eff_arm_id,
+        zenoh_enabled=use_zenoh,
+        zenoh_mode=getattr(args, "telemetry_zenoh_mode", DEFAULT_ZENOH_MODE),
+        zenoh_connect=zenoh_ep if use_zenoh else (),
+        tcp_listen=tcp_listen,
+    ).start()
+    notes = []
+    if use_zenoh:
+        notes.append(f"zenoh={joints_topic(eff_arm_id)}")
+    if joint_pub.tcp_address:
+        notes.append(f"tcp={joint_pub.tcp_address[0]}:{joint_pub.tcp_address[1]}")
+    print(f"{log_prefix} 关节角实时发布已启动（{'，'.join(notes)}）", flush=True)
+    return joint_pub
 
 
 class TimelineAligner:

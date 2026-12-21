@@ -181,14 +181,18 @@ in one command (`--stop` tears down in reverse). Defaults are
 # arm only
 litearm-vr-teleop/teleop/launch/run_teleop_webxr.py --real
 
-# arm + gripper
+# arm + gripper (mutually exclusive; spawns effector_node.py & selects gripper tcp_offset preset)
 litearm-vr-teleop/teleop/launch/run_teleop_webxr.py --real \
     --gripper --gripper-remote 127.0.0.1:9003
 
-# arm + dexterous hand
+# arm + dexterous hand (mutually exclusive; spawns effector_node.py & selects hand tcp_offset preset)
 litearm-vr-teleop/teleop/launch/run_teleop_webxr.py --real \
     --hand --hand-remote 127.0.0.1:9004
 ```
+
+You can also pass `--effector <kind>` (or `--no-effector`) and `--tcp-offset X Y Z`
+(overrides per-device calibration in `teleop.yaml`); the same mutually exclusive
+flags work on `litearm-vr-bridge/scripts/up.sh --link`.
 
 The arm defaults to `9001` for a single arm; a dual-arm configuration uses left `9001` /
 right `9002`. These must match the follow services' `--tcp-port` (or pass
@@ -337,7 +341,7 @@ service running while another program takes over the serial port or CAN interfac
 | CAN will not open | Is the interface `up` at 1 Mbps? Is another program using it? |
 | Gripper closes on power-up | `gripper_server` opens on start by design — do not pass `--no-startup-open` |
 | `ModuleNotFoundError: litearm` / `litegrip` / `linkerbot` | Install the SDK or set `LITEARM_PY_SRC` / `LITEGRIP_SDK` / `LINKERBOT_SDK` |
-| Teleop reports tracking error but the arm is fine | Check that the applied command (`cmd_q`) matches the measured `q`; the follow side may be limiting slew |
+| Teleop reports tracking error but the arm is fine | Check that the applied command (`cmd_q`) matches the measured `q`; STM32 firmware may be limiting speed |
 | pybullet window does not appear | No graphical session or `DISPLAY`; run from a desktop session on this computer |
 
 For deeper troubleshooting, see each component's `README.md` and its `docs/`.

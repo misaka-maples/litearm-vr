@@ -1,26 +1,13 @@
-"""臂映射记录：哪条串口接在哪条臂、夹爪在哪个 CAN 口（`arms.set`）。
+"""臂与末端执行器映射记录（`arms.set`）。
 
-这份记录是**落盘的、按臂存的**（默认 `~/.config/litearm-vr-bridge/arms.json`）：换一台
-上位机连过来、桥重启，看到的都是同一份答案。这正是"每次开始遥操在界面上现选一遍"
-做不到的 —— 而这条映射**填错不报错**：表现只是左手柄的解发给了右边那条臂，动作是错的、
-看起来却在动。所以它必须看得见、改得动、并且记得住。
+这份记录落盘在 `~/.config/litearm-vr-bridge/arms.json`：
+  * `arms`（`ArmRecord`）只存机械臂本身（`side` / 串口或 CAN 口 / 来源 / 确认时间）；
+  * `effectors`（`EffectorRecord`）独立存储槽位对应的末端设备（`kind` / CAN 或设备口 /
+    远端端点 / 来源 / 确认时间）。
 
-三层值分开报（上位机臂映射卡读的就是这个分工）：
-
-    config   装机时写在 EnvironmentFile / 出厂默认里的
-    record   操作员在界面上按实物确认过的（压过 config）
-    真机     跟随服务真正打开的那个口（`vr_arm` / `vr_grip` 的 `device`）
-
-**一条记录按臂存**：`device`（串口）与 `gripper`（CAN 口）是同一条的两个字段，
-只改一样也走同一次保存。今天桥只认一条臂（`ZENOH_ARM_ID`）；文件格式按多臂写，
-将来加臂不用换格式。
-
-**它怎么生效**：跟随服务与汇总服务的命令行在进程启动那一刻冻下来。所以 `arms.set`
-只在**受管进程都没在跑**时接受（忙时回 `Busy`），然后重建这两条命令行 ——
-下一次 `teleop.start` 拉起的就是新口。记录本身已经落盘，重启桥也不会丢。
-
-自定义命令（`FOLLOW_SERVER_CMD` / `STATUS_AGGREGATOR_CMD`）里的口桥改不了：
-`arms.set` 会拒绝并点名，而不是落一份"界面看着改了、机器没改"的记录。
+兼容旧版 v1 `arms.<id>.gripper` 字段：加载时自动迁移到 `effectors.<id>`，`view()`
+同时保留顶层 `effector` 与兼容字段 `gripper`（供外部 `litearm-studio` 使用），
+`arms.set` 同时接受新表 `effectors` 与旧表 `grippers`。
 """
 
 from __future__ import annotations
@@ -38,7 +25,7 @@ from . import config as bridge_config
 
 log = logging.getLogger("litearm_vr_bridge.manifest")
 
-__all__ = ["ArmRecord", "Manifest", "ManifestError"]
+__all__ = ["ArmRecord", "EffectorRecord", "Manifest", "ManifestError", "PreparedArms"]
 
 
 class ManifestError(ValueError):
@@ -47,12 +34,11 @@ class ManifestError(ValueError):
 
 @dataclass(frozen=True)
 class ArmRecord:
-    """一条臂的映射。`source` 是这两个口**是谁定的**（`config` / `record`）。"""
+    """一条臂的硬件映射（与末端执行器解耦）。"""
 
     arm_id: str
     side: str = ""
     device: str = ""
-    gripper: str = ""
     source: str = "config"
     confirmed_at: str | None = None
 
@@ -60,7 +46,6 @@ class ArmRecord:
         return {
             "side": self.side,
             "device": self.device,
-            "gripper": self.gripper,
             "source": self.source,
             "confirmed_at": self.confirmed_at,
         }
@@ -77,10 +62,59 @@ class ArmRecord:
             arm_id=arm_id,
             side=str(data.get("side") or ""),
             device=str(data.get("device") or ""),
-            gripper=str(data.get("gripper") or ""),
             source=source,
             confirmed_at=str(confirmed) if confirmed else None,
         )
+
+
+@dataclass(frozen=True)
+class EffectorRecord:
+    """一个槽位上的独立末端执行器记录（夹爪 / 灵巧手 / 自定义插件）。"""
+
+    slot: str
+    kind: str = "gripper"
+    device: str = ""
+    endpoint: str = ""
+    source: str = "config"
+    confirmed_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "device": self.device,
+            "endpoint": self.endpoint,
+            "source": self.source,
+            "confirmed_at": self.confirmed_at,
+        }
+
+    @classmethod
+    def from_dict(cls, slot: str, data: Any) -> "EffectorRecord":
+        if not isinstance(data, dict):
+            return cls(slot=slot)
+        source = str(data.get("source") or "config")
+        if source not in ("config", "record"):
+            source = "config"
+        confirmed = data.get("confirmed_at")
+        return cls(
+            slot=slot,
+            kind=str(data.get("kind") or "gripper"),
+            device=str(data.get("device") or ""),
+            endpoint=str(data.get("endpoint") or ""),
+            source=source,
+            confirmed_at=str(confirmed) if confirmed else None,
+        )
+
+
+class PreparedArms(dict[str, ArmRecord]):
+    """`Manifest.prepare()` 的返回值：按臂 dict 使用，同时携带解耦的 `effectors`。"""
+
+    def __init__(
+        self,
+        arms: Mapping[str, ArmRecord],
+        effectors: Mapping[str, EffectorRecord],
+    ) -> None:
+        super().__init__(arms)
+        self.effectors: dict[str, EffectorRecord] = dict(effectors)
 
 
 def _now_iso() -> str:
@@ -104,15 +138,17 @@ def _mode_device(device: str, cfg: Any) -> str:
 
 
 class Manifest:
-    """一台机器上所有臂的映射记录 + 落盘/生效两件事。"""
+    """一台机器上所有臂与末端执行器的映射记录 + 落盘 / 生效。"""
 
     def __init__(
         self,
         path: Path | None,
         records: Mapping[str, ArmRecord],
+        effectors: Mapping[str, EffectorRecord] | None = None,
     ) -> None:
         self.path = path
         self._records = dict(records)
+        self._effectors: dict[str, EffectorRecord] = dict(effectors or {})
 
     # ── 读 ──────────────────────────────────────────────────────────────────
     @classmethod
@@ -125,35 +161,53 @@ class Manifest:
                 arm_id=arm_id,
                 side=cfg.arm_side,
                 device=_config_device(cfg),
-                gripper=cfg.gripper_can,
                 source="config",
                 confirmed_at=None,
             )
         }
+        effectors: dict[str, EffectorRecord] = {}
+        eff_kind = getattr(cfg, "effector_kind", "none") or "none"
+        eff_endpoint = getattr(cfg, "effector_remote", "") or getattr(cfg, "gripper_endpoint", "")
+        if cfg.gripper_can or eff_kind != "none":
+            effectors[arm_id] = EffectorRecord(
+                slot=arm_id,
+                kind=(eff_kind if eff_kind != "none" else "gripper"),
+                device=cfg.gripper_can,
+                endpoint=(eff_endpoint if eff_kind != "none" else cfg.gripper_endpoint),
+                source="config",
+                confirmed_at=None,
+            )
+
         if resolved is not None:
-            for key, record in _read_records(resolved, known=set(records)).items():
+            file_arms, file_effs = _read_file(resolved, known=set(records))
+            for key, record in file_arms.items():
                 base = records[key]
-                # 文件里缺的字段回落到 config（手写的记录可能只写了 device）。
-                # 当前这条臂的 side 以 config 为准：mount 改了、桥重启后，
-                # arms.json 里旧的 side 不能继续盖住新构型（issue #31/#29）。
                 records[key] = replace(
                     record,
                     side=cfg.arm_side if key == arm_id else (record.side or base.side),
                     device=record.device or base.device,
-                    gripper=record.gripper or base.gripper,
                 )
-        return cls(resolved, records)
+            for slot, eff in file_effs.items():
+                base_eff = effectors.get(slot)
+                if base_eff is None:
+                    effectors[slot] = eff
+                else:
+                    effectors[slot] = replace(
+                        eff,
+                        kind=eff.kind or base_eff.kind,
+                        device=eff.device or base_eff.device,
+                        endpoint=eff.endpoint or base_eff.endpoint,
+                    )
+        return cls(resolved, records, effectors)
 
     def record(self, arm_id: str) -> ArmRecord | None:
         return self._records.get(arm_id)
 
-    def record_for(self, cfg: Any) -> ArmRecord | None:
-        """这条臂在**当前 follow.mode 下**生效的记录。
+    def effector(self, slot: str) -> EffectorRecord | None:
+        return self._effectors.get(slot)
 
-        记录里的"臂的口"是按保存那一刻的模式写下的（stm32 是串口路径，sdk 是 CAN
-        口名）。现场换了 `follow.mode` 之后，旧写法不能直接塞进另一种模式的命令行
-        （`--iface /dev/ttyACM0` 是当场就废的），也不能在界面上显示成"现在用的口"。
-        """
+    def record_for(self, cfg: Any) -> ArmRecord | None:
+        """这条臂在**当前 follow.mode 下**生效的记录。"""
         record = self._records.get(cfg.zenoh_arm_id)
         if record is None:
             return None
@@ -164,45 +218,71 @@ class Manifest:
     def arm_ids(self) -> tuple[str, ...]:
         return tuple(self._records)
 
-    def view(self, cfg: Any) -> list[dict[str, Any]]:
-        """给回执/快照用的臂清单（与上位机 `--fake` 的 `_arm_view()` 同形）。
+    def effector_view(self, cfg: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for slot, eff in self._effectors.items():
+            out.append(
+                {
+                    "slot": slot,
+                    "kind": eff.kind,
+                    "device": eff.device,
+                    "endpoint": eff.endpoint or cfg.gripper_endpoint,
+                    "source": eff.source,
+                    "confirmed_at": eff.confirmed_at,
+                }
+            )
+        return out
 
-        `device` 用**当前 follow.mode 下生效**的写法，与快照、`ports.list` 和真正
-        重建出来的命令行一致 —— 否则切了模式之后，回执会报一个命令里并不用的旧口。
-        """
+    def view(self, cfg: Any) -> list[dict[str, Any]]:
+        """给回执 / 快照用的臂清单（保留兼容字段 `gripper` 供外部 Studio 使用）。"""
         follow = cfg.follow_endpoint
-        return [
-            {
-                "arm_id": record.arm_id,
-                "side": record.side,
-                "device": _mode_device(record.device, cfg),
-                "gripper": record.gripper,
-                "device_source": record.source,
-                "device_confirmed_at": record.confirmed_at,
-                "follow": follow,
-            }
-            for record in self._records.values()
-        ]
+        out: list[dict[str, Any]] = []
+        for record in self._records.values():
+            eff = self._effectors.get(record.arm_id)
+            gripper_device = (
+                eff.device if (eff is not None and eff.kind == "gripper") else ""
+            )
+            eff_dict = eff.to_dict() if eff is not None else None
+            out.append(
+                {
+                    "arm_id": record.arm_id,
+                    "side": record.side,
+                    "device": _mode_device(record.device, cfg),
+                    "gripper": gripper_device,
+                    "effector": eff_dict,
+                    "device_source": record.source,
+                    "device_confirmed_at": record.confirmed_at,
+                    "follow": follow,
+                }
+            )
+        return out
 
     # ── 写（先准备、再落盘、最后提交 —— 任何一步失败都不改内存） ──────────
     def prepare(
         self,
         devices: Mapping[str, Any] | None,
-        grippers: Mapping[str, Any] | None,
-    ) -> tuple[list[str], dict[str, ArmRecord]]:
-        """校验并算出"改动过的那几条臂"；不合规抛 `ManifestError`。"""
+        grippers: Mapping[str, Any] | None = None,
+        *,
+        effectors: Mapping[str, Any] | None = None,
+    ) -> tuple[list[str], PreparedArms]:
+        """校验并算出改动过的槽位；不合规抛 `ManifestError`。"""
         devices = {} if devices is None else devices
         grippers = {} if grippers is None else grippers
-        if not isinstance(devices, dict) or not isinstance(grippers, dict):
+        effectors = {} if effectors is None else effectors
+        if (
+            not isinstance(devices, dict)
+            or not isinstance(grippers, dict)
+            or not isinstance(effectors, dict)
+        ):
             raise ManifestError(
-                "arms.set 的参数是两张表：devices（{臂身份: 串口}）与 "
-                "grippers（{臂身份: CAN 口}）"
+                "arms.set 的参数是表：devices（{臂身份: 串口}）、"
+                "effectors（{槽位: {kind, device, endpoint}}）或兼容参数 grippers（{臂身份: CAN 口}）"
             )
-        if not devices and not grippers:
-            raise ManifestError("arms.set 需要 devices 参数：{臂身份: 串口}")
+        if not devices and not grippers and not effectors:
+            raise ManifestError("arms.set 需要 devices 或 effectors/grippers 参数")
 
         unknown = sorted(
-            str(key) for key in list(devices) + list(grippers)
+            str(key) for key in list(devices) + list(grippers) + list(effectors)
             if key not in self._records
         )
         if unknown:
@@ -216,64 +296,116 @@ class Manifest:
             if not isinstance(value, str) or not value.strip():
                 raise ManifestError(f"{arm_id} 的串口是个空值：每条臂都得指认一个口")
             updates[str(arm_id)] = value.strip()
-        grip_updates: dict[str, str] = {}
+
+        eff_updates: dict[str, EffectorRecord] = {}
         for arm_id, value in grippers.items():
             if not isinstance(value, str) or not value.strip():
                 raise ManifestError(
                     f"{arm_id} 的夹爪口是个空值：要么给它一个 CAN 口，要么这一次别动它"
                 )
-            grip_updates[str(arm_id)] = value.strip()
+            base = self._effectors.get(arm_id, EffectorRecord(slot=arm_id, kind="gripper"))
+            eff_updates[str(arm_id)] = replace(
+                base,
+                kind="gripper",
+                device=value.strip(),
+            )
+        for slot, raw in effectors.items():
+            if not isinstance(raw, dict):
+                raise ManifestError(f"{slot} 的末端配置须是对象 {{kind, device, endpoint}}")
+            base = self._effectors.get(slot, EffectorRecord(slot=slot, kind="gripper"))
+            kind = str(raw.get("kind") if raw.get("kind") is not None else base.kind).strip() or "gripper"
+            dev = raw.get("device")
+            if dev is not None:
+                if not isinstance(dev, str) or not dev.strip():
+                    raise ManifestError(f"{slot} 的末端设备口是个空值")
+                device = dev.strip()
+            else:
+                device = base.device
+            ep = raw.get("endpoint")
+            endpoint = str(ep).strip() if ep is not None else base.endpoint
+            eff_updates[str(slot)] = replace(
+                base,
+                kind=kind,
+                device=device,
+                endpoint=endpoint,
+            )
 
-        # **按更新后**的整套查重：只改一条也能把两条臂改成同一个口，而那正是
-        # "两条 follow 抢一个串口、谁也不报错"。
-        effective = {
+        effective_arms = {
             arm_id: updates.get(arm_id, record.device)
             for arm_id, record in self._records.items()
         }
-        clash = _first_duplicate(value for value in effective.values() if value)
+        clash = _first_duplicate(value for value in effective_arms.values() if value)
         if clash is not None:
             raise ManifestError(
                 f"同一个口被指给了两条臂（{clash}）：一个串口只能有一条 follow 开 —— "
                 "选错会静默地让两条臂对调"
             )
-        grip_effective = {
-            arm_id: grip_updates.get(arm_id, record.gripper)
-            for arm_id, record in self._records.items()
+
+        all_slots = set(self._effectors) | set(eff_updates)
+        effective_effs = {
+            slot: (eff_updates[slot] if slot in eff_updates else self._effectors[slot])
+            for slot in sorted(all_slots)
         }
-        grip_clash = _first_duplicate(value for value in grip_effective.values() if value)
+        grip_clash = _first_duplicate(
+            eff.device for eff in effective_effs.values() if eff.device
+        )
         if grip_clash is not None:
             raise ManifestError(
-                f"同一个 CAN 口被指给了两个夹爪（{grip_clash}）："
-                "一个口只能开一个夹爪 —— 选错会静默地让两个夹爪对调"
+                f"同一个 CAN 口被指给了两个末端执行器（{grip_clash}）："
+                "一个口只能开一个末端设备 —— 选错会静默地让两个设备对调"
             )
 
-        changed = sorted(
+        changed_arms = {
             arm_id for arm_id, record in self._records.items()
-            if effective[arm_id] != record.device
-            or grip_effective[arm_id] != record.gripper
-        )
-        next_records = dict(self._records)
+            if effective_arms[arm_id] != record.device
+        }
+        changed_effs = {
+            slot for slot, eff in effective_effs.items()
+            if (prev := self._effectors.get(slot)) is None
+            or eff.device != prev.device
+            or eff.kind != prev.kind
+            or eff.endpoint != prev.endpoint
+        }
+        changed = sorted(changed_arms | changed_effs)
+
         stamp = _now_iso()
-        for arm_id in changed:
-            # 确认过的口盖住装机默认（record 压 config）；口没变的那几条不动 ——
-            # 顺手重写等于替操作员又签了一次字。
-            next_records[arm_id] = replace(
+        next_arms = dict(self._records)
+        for arm_id in changed_arms:
+            next_arms[arm_id] = replace(
                 self._records[arm_id],
-                device=effective[arm_id],
-                gripper=grip_effective[arm_id],
+                device=effective_arms[arm_id],
                 source="record",
                 confirmed_at=stamp,
             )
-        return changed, next_records
+        next_effs = dict(effective_effs)
+        for slot in changed_effs:
+            next_effs[slot] = replace(
+                effective_effs[slot],
+                source="record",
+                confirmed_at=stamp,
+            )
+        return changed, PreparedArms(next_arms, next_effs)
 
-    def save(self, records: Mapping[str, ArmRecord] | None = None) -> None:
+    def save(
+        self,
+        records: Mapping[str, ArmRecord] | None = None,
+        *,
+        effectors: Mapping[str, EffectorRecord] | None = None,
+    ) -> None:
         """原子写记录文件。失败抛 OSError（调用方转成回执错误）。"""
         if self.path is None:
             raise ManifestError("这台桥没有可写的臂映射记录文件（BRIDGE_MANIFEST_FILE 未设置）")
         data = records if records is not None else self._records
-        payload = {
-            "version": 1,
+        if effectors is not None:
+            eff_data = effectors
+        elif isinstance(records, PreparedArms):
+            eff_data = records.effectors
+        else:
+            eff_data = self._effectors
+        payload: dict[str, Any] = {
+            "version": 2,
             "arms": {arm_id: record.to_dict() for arm_id, record in data.items()},
+            "effectors": {slot: eff.to_dict() for slot, eff in eff_data.items()},
         }
         text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -295,21 +427,27 @@ class Manifest:
                 except OSError:
                     pass
 
-    def commit(self, records: Mapping[str, ArmRecord]) -> None:
+    def commit(
+        self,
+        records: Mapping[str, ArmRecord],
+        *,
+        effectors: Mapping[str, EffectorRecord] | None = None,
+    ) -> None:
         self._records = dict(records)
+        if effectors is not None:
+            self._effectors = dict(effectors)
+        elif isinstance(records, PreparedArms):
+            self._effectors = dict(records.effectors)
 
     # ── 生效：重建受管进程的命令行 ──────────────────────────────────────────
     def apply_to_processes(self, cfg: Any) -> dict[str, Any]:
-        """把记录套进 `follow_server` / `status_aggregator` 的命令行。
-
-        自定义命令（`kind == custom`）**不动**：那是操作员自己写的，桥改它等于把
-        "界面上的口"和"真正开的口"拆成两件事。`arms.set` 在 Bridge 那边会先拒绝。
-        """
+        """把记录套进 `follow_server` / `status_aggregator` / `effector` 的命令行。"""
         specs = dict(cfg.processes)
         arm_id = cfg.zenoh_arm_id
         record = self.record_for(cfg)
         if record is None:
             return specs
+        eff = self._effectors.get(arm_id)
 
         follow = specs.get("follow_server")
         device = record.device
@@ -326,12 +464,28 @@ class Manifest:
                 "--arm",
                 _aggregator_arm(arm_id, device, cfg.follow_endpoint),
             )
+            grip_can = eff.device if (eff is not None and eff.kind == "gripper") else ""
+            grip_ep = (
+                eff.endpoint if (eff is not None and eff.endpoint) else cfg.gripper_endpoint
+            )
             argv = _replace_option(
                 argv,
                 "--gripper",
-                _aggregator_gripper(arm_id, record.gripper, cfg.gripper_endpoint),
+                _aggregator_gripper(arm_id, grip_can, grip_ep),
             )
             specs["status_aggregator"] = replace(aggregator, argv=argv)
+
+        eff_spec = specs.get("effector")
+        if (
+            eff_spec is not None
+            and eff_spec.kind == getattr(bridge_config, "KIND_EFFECTOR", "effector")
+            and eff is not None
+            and eff.endpoint
+            and eff.kind in ("gripper", "hand")
+        ):
+            specs["effector"] = replace(
+                eff_spec, argv=_replace_option(eff_spec.argv, "--effector-remote", eff.endpoint)
+            )
         return specs
 
     @staticmethod
@@ -344,32 +498,58 @@ class Manifest:
 
 
 # ── 文件 ────────────────────────────────────────────────────────────────────
-def _read_records(path: Path, *, known: set[str]) -> dict[str, ArmRecord]:
+def _read_file(
+    path: Path, *, known: set[str]
+) -> tuple[dict[str, ArmRecord], dict[str, EffectorRecord]]:
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {}
+        return {}, {}
     except OSError as exc:
         log.warning("臂映射记录读不出来（%s）：%s —— 按出厂默认处理", path, exc)
-        return {}
+        return {}, {}
     try:
         data = json.loads(raw) if raw.strip() else {}
     except ValueError as exc:
         log.warning("臂映射记录不是 JSON（%s）：%s —— 按出厂默认处理", path, exc)
-        return {}
+        return {}, {}
     if not isinstance(data, dict):
         log.warning("臂映射记录不是一个对象（%s），按出厂默认处理", path)
-        return {}
+        return {}, {}
+
+    arms_out: dict[str, ArmRecord] = {}
+    effs_out: dict[str, EffectorRecord] = {}
+
     arms = data.get("arms")
-    if not isinstance(arms, dict):
-        return {}
-    out: dict[str, ArmRecord] = {}
-    for arm_id, record_data in arms.items():
-        if arm_id not in known:
-            log.warning("臂映射记录里有本机不认识的臂 %r（%s），跳过", arm_id, path)
-            continue
-        out[str(arm_id)] = ArmRecord.from_dict(str(arm_id), record_data)
-    return out
+    if isinstance(arms, dict):
+        for arm_id, record_data in arms.items():
+            if arm_id not in known:
+                log.warning("臂映射记录里有本机不认识的臂 %r（%s），跳过", arm_id, path)
+                continue
+            arms_out[str(arm_id)] = ArmRecord.from_dict(str(arm_id), record_data)
+            # Legacy v1 migration: arms.<id>.gripper -> effectors.<id>
+            if isinstance(record_data, dict):
+                legacy_grip = str(record_data.get("gripper") or "").strip()
+                if legacy_grip:
+                    src = str(record_data.get("source") or "config")
+                    confirmed = record_data.get("confirmed_at")
+                    effs_out[str(arm_id)] = EffectorRecord(
+                        slot=str(arm_id),
+                        kind="gripper",
+                        device=legacy_grip,
+                        source=src if src in ("config", "record") else "config",
+                        confirmed_at=str(confirmed) if confirmed else None,
+                    )
+
+    effectors = data.get("effectors")
+    if isinstance(effectors, dict):
+        for slot, eff_data in effectors.items():
+            if slot not in known:
+                log.warning("末端映射记录里有本机不认识的槽位 %r（%s），跳过", slot, path)
+                continue
+            effs_out[str(slot)] = EffectorRecord.from_dict(str(slot), eff_data)
+
+    return arms_out, effs_out
 
 
 def _first_duplicate(values: Any) -> str | None:

@@ -84,8 +84,8 @@ their messages state the search order used.)
 
 The arm is powered, **the workspace is clear**, **the emergency stop is within
 reach**, and the gravity-compensation parameters are written.
-**The first grip press sends `movej` back to `q_home`** — the arm moves by itself,
-not under your control.
+Holding **grip** anchors to the current joint posture and drives the arm
+directly; pressing button **`A`** sends **`movej` back to `q_home`** by itself.
 
 ## 2. Four stages
 
@@ -158,14 +158,16 @@ here too; "the real arm is not connected yet" is not an excuse.
 
 ```bash
 ./scripts/up.sh --link        # asks you to confirm "workspace clear, emergency stop in hand" (use --yes when non-interactive)
+./scripts/up.sh --link --gripper   # optional: also launch independent effector node & gripper tcp_offset preset (or --hand / --no-effector)
 ```
 
 **The first time**: keep your hand on the emergency stop and start with **small
 amplitudes** — the fake headset's default radius is only 3 cm.
 
-**What passing looks like**: press grip -> the arm first sends `movej` back to
-`q_home`, then follows the controller in small movements; release grip -> pause;
-press grip again -> re-anchor from the current position (no jump).
+**What passing looks like**: hold grip -> the arm anchors to its current
+joint posture and follows the controller smoothly; release grip -> pause;
+press grip again -> re-anchor from the current position (no jump); press
+button `A` -> the arm sends `movej` back to `q_home`.
 
 ### Stage 4: fallback acceptance (the M2 acceptance item; do not skip)
 

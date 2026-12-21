@@ -36,6 +36,7 @@ from .config import (
     format_endpoint,
     option_value,
     parse_endpoint,
+    reconfigure_effector,
     replace_viewer,
     with_follow_telemetry,
     with_teleop_telemetry,
@@ -69,7 +70,6 @@ class Bridge:
     def __init__(self, cfg: Config, manifest: Manifest | None = None) -> None:
         self.cfg = cfg
         self.started_mono = time.monotonic()
-        self.started_wall_ms = int(time.time() * 1000)
 
         # 臂映射记录（哪条串口接在哪条臂）：启动时套进受管进程的命令行，
         # `arms.set` 之后重建。没有记录文件时是内存里的 config 默认值。
@@ -130,7 +130,6 @@ class Bridge:
         self._tasks: list[asyncio.Task[None]] = []
         self._fallback_hold_ok = False
         self._last_hold_try_mono = 0.0
-        self._forward_blocked_total = 0
 
         # 会话关节遥测自动录制状态（up.sh --record / teleop.start record=true）
         self._active_telemetry_endpoints: dict[str, str] = {}
@@ -222,7 +221,7 @@ class Bridge:
         await self.follow.close()
 
         if self.cfg.stop_processes_on_exit:
-            for name in PROCESS_NAMES:
+            for name in ("effector", *PROCESS_NAMES):
                 if self.supervisor.running(name):
                     try:
                         await self.supervisor.stop(name)
@@ -249,7 +248,6 @@ class Bridge:
             # 见 `_on_frame_sent` / `_on_frame_dropped`。
             self.forwarder.offer(raw)
         else:
-            self._forward_blocked_total += 1
             self.metrics.on_blocked()
 
         # 命令下发走旁路任务，不占转发路径
@@ -400,7 +398,74 @@ class Bridge:
                         f"viewer={viewer!r} 不认（只能是 {'/'.join(VIEWERS)}）",
                     )
 
+            req_effector = message.get("effector")
+            req_tcp_raw = message.get("tcp_offset")
+            req_tcp: tuple[float, float, float] | None = None
+            if req_tcp_raw is not None:
+                if not isinstance(req_tcp_raw, (list, tuple)) or len(req_tcp_raw) != 3:
+                    return _receipt_error("BadRequest", "tcp_offset 须为 3 个数值 [x, y, z]")
+                try:
+                    import math
+                    vals = tuple(float(v) for v in req_tcp_raw)
+                    if not all(math.isfinite(v) for v in vals):
+                        raise ValueError("non-finite")
+                    req_tcp = (vals[0], vals[1], vals[2])
+                except (TypeError, ValueError):
+                    return _receipt_error("BadRequest", "tcp_offset 须为 3 个有限数值 [x, y, z]")
+
+            if req_effector is None and self.cfg.effector_conflict:
+                return _receipt_error("BadRequest", self.cfg.effector_conflict)
+
             self.supervisor.refresh()
+            if req_effector is not None or req_tcp is not None:
+                next_kind = (
+                    str(req_effector).strip() or "none"
+                    if req_effector is not None else self.cfg.effector_kind
+                )
+                if next_kind.lower() == "none":
+                    next_kind = "none"
+                next_driver = (
+                    str(message.get("effector_driver") or "").strip()
+                    if "effector_driver" in message
+                    else ("" if req_effector is not None else self.cfg.effector_driver)
+                )
+                next_remote = (
+                    str(message.get("effector_remote") or "").strip()
+                    if "effector_remote" in message
+                    else ("" if req_effector is not None else self.cfg.effector_remote)
+                )
+                changed = (
+                    next_kind != self.cfg.effector_kind
+                    or next_driver != self.cfg.effector_driver
+                    or (next_remote != "" and next_remote != self.cfg.effector_remote)
+                    or (req_tcp is not None and req_tcp != self.cfg.teleop_tcp_offset)
+                )
+                if changed:
+                    for pname in ("effector", "teleop"):
+                        if self.supervisor.running(pname):
+                            await self._stop_process(pname)
+                    self.cfg = reconfigure_effector(
+                        self.cfg,
+                        kind=next_kind,
+                        driver=next_driver,
+                        remote=next_remote,
+                        tcp_offset=req_tcp,
+                    )
+                    self.supervisor.respec(self.cfg.processes)
+                    if "effector" not in self.cfg.processes and hasattr(self.supervisor, "_specs"):
+                        self.supervisor._specs.pop("effector", None)
+                    self._add_event(
+                        "info", "effector_reconfigured",
+                        f"已切换末端设备为 {self.cfg.effector_kind}",
+                        {
+                            "effector": self.cfg.effector_kind,
+                            "remote": self.cfg.effector_remote or None,
+                            "tcp_offset": (
+                                list(self.cfg.teleop_tcp_offset)
+                                if self.cfg.teleop_tcp_offset is not None else None
+                            ),
+                        },
+                    )
             if "record" in message:
                 record = bool(message.get("record"))
             else:
@@ -422,17 +487,9 @@ class Bridge:
                 resolved_record_dir = record_dir.expanduser().resolve()
 
             self._forward_enabled = True
-            # 先把进程拉起来，再让 governor 产生 start 命令 —— 顺序不能反：
-            # on_teleop_start 会把 start 排进命令队列，而看门狗（旁路，50ms 一轮）会在
-            # 下面还在 await 的时候就把命令抽走发出去。真机上 follow_server 要等 STM32
-            # 状态帧、几秒后才 listen，那条 start 会直接打在没监听的端口上丢掉
-            # （实测过：start_failed，跟随服务日志里从头到尾没有 start）。
             started, failures = await self._ensure_processes(
                 viewer=viewer, record=record
             )
-            # 关键进程起不来 = 这次遥操根本不会动。以前失败只进 journal / events，
-            # 回执照样 ok=true，上位机只能看到"点了没反应"（issue #27：用户级安装把
-            # PROCESS_LOG_DIR 指到不可写的 /var/log，follow_server 与 teleop 都没起来）。
             critical = [f for f in failures
                         if f["process"] in ("teleop", "follow_server")]
             if critical:
@@ -445,6 +502,13 @@ class Bridge:
                                 {"processes": critical})
                 return _receipt_error("ProcessStartFailed", err_text,
                                       {"processes": critical})
+            non_critical = [f for f in failures if f["process"] == "effector"]
+            if non_critical:
+                self._add_event(
+                    "warn", "effector_start_warning",
+                    f"独立末端节点未启动（七轴遥操继续运行）：{non_critical[0]['error']}",
+                    {"processes": non_critical},
+                )
 
             if record and resolved_record_dir is not None:
                 endpoints = self._collect_telemetry_endpoints()
@@ -648,17 +712,19 @@ class Bridge:
     def _action_arms_set(self, message: dict[str, Any]) -> dict[str, Any]:
         devices = message.get("devices")
         grippers = message.get("grippers")
+        effectors = message.get("effectors")
         devices = {} if devices is None else devices
         grippers = {} if grippers is None else grippers
-        if not isinstance(devices, dict) or not isinstance(grippers, dict):
+        effectors = {} if effectors is None else effectors
+        if not isinstance(devices, dict) or not isinstance(grippers, dict) or not isinstance(effectors, dict):
             return self._action_refused(
                 "BadRequest",
-                "arms.set 的参数是两张表：devices（{臂身份: 串口}）与 "
-                "grippers（{臂身份: CAN 口}）",
+                "arms.set 的参数是表：devices（{臂身份: 串口}）、"
+                "effectors（{槽位: {kind, device, endpoint}}）或兼容参数 grippers（{臂身份: CAN 口}）",
             )
-        if not devices and not grippers:
+        if not devices and not grippers and not effectors:
             return self._action_refused(
-                "BadRequest", "arms.set 需要 devices 参数：{臂身份: 串口}"
+                "BadRequest", "arms.set 需要 devices 或 effectors/grippers 参数"
             )
 
         follow = self.cfg.processes.get("follow_server")
@@ -687,7 +753,7 @@ class Bridge:
             )
 
         try:
-            changed, records = self.manifest.prepare(devices, grippers)
+            changed, records = self.manifest.prepare(devices, grippers, effectors=effectors)
         except ManifestError as exc:
             return self._action_refused("BadRequest", str(exc))
 
@@ -1015,11 +1081,11 @@ class Bridge:
             except ValueError:
                 pass
 
-        # 先跟随服务，再状态汇总，最后 teleop：teleop 首次按 grip 会 movej 回 q_home
-        # 再跟随真机，而它的真机客户端一启动就去连 9001 —— 所以要等 9001 真的在听了
+        # 先跟随服务，再状态汇总，最后 teleop：teleop 真机客户端启动即连 9001
+        # （按住 grip 以当前关节角锚定跟随、A 键回零）—— 所以要等 9001 真的在听了
         # 再拉 teleop。汇总服务只读轮询，晚一点/早一点都能自己重连，但它报的是
         # `vr_arm` / `vr_grip`（负载、温度、夹爪面板的数据），跟着一起起来最省事。
-        for name in ("follow_server", "status_aggregator", "teleop"):
+        for name in ("follow_server", "status_aggregator", "teleop", "effector"):
             if not self.supervisor.configured(name) or self.supervisor.running(name):
                 continue
             spec = self.cfg.processes.get(name)
@@ -1129,7 +1195,7 @@ class Bridge:
         if spec is not None and "--real" in effective_argv:
             self._add_event(
                 "warn", "teleop_real_warning",
-                "启动 teleop 已接真机桥接（--real）：首次按 grip 会 movej 回 q_home 并跟随真机，"
+                "启动 teleop 已接真机桥接（--real）：按住 grip 将以当前关节姿态锚定并驱动真机（A 键回零），"
                 "请确认机械臂已上电、工作区无人、急停在手",
                 {"process": name},
             )
@@ -1509,8 +1575,16 @@ class Bridge:
                 processes[name] = self.supervisor.statuses().get(name, "unknown")
             else:
                 processes[name] = "unknown"
+        if self.supervisor.configured("effector"):
+            processes["effector"] = self.supervisor.statuses().get("effector", "unknown")
 
         record = self.manifest.record_for(self.cfg)
+        eff_record = self.manifest.effector(self.cfg.zenoh_arm_id)
+        gripper_device = (
+            eff_record.device
+            if (eff_record is not None and eff_record.kind == "gripper")
+            else ""
+        )
         return {
             "ts": now_wall_ms,
             # 话题中段就是臂身份；上位机按它把一份快照分到对应那条臂（双臂时一条订阅
@@ -1562,7 +1636,7 @@ class Bridge:
                 # ── 身份与去处（上位机 VR 页的臂映射卡读这一段） ──────────────
                 "side": record.side if record is not None else "",
                 "device": record.device if record is not None else "",
-                "gripper": record.gripper if record is not None else "",
+                "gripper": gripper_device,
                 "device_source": record.source if record is not None else "",
                 "device_confirmed_at": (
                     record.confirmed_at if record is not None else None
@@ -1586,6 +1660,16 @@ class Bridge:
                 "connected": self.follow.connected,
                 "last_ok_age_ms": _round(self.follow.last_ok_age_ms(now_mono), ndigits=1),
                 "error": self.follow.last_error,
+            },
+            "effector": {
+                "kind": self.cfg.effector_kind,
+                "driver": (
+                    self.cfg.effector_driver
+                    or (self.cfg.effector_kind if self.cfg.effector_kind != "none" else None)
+                ),
+                "remote": self.cfg.effector_remote or None,
+                "managed": self.supervisor.configured("effector"),
+                "status": self.supervisor.statuses().get("effector", "disabled"),
             },
             "processes": processes,
             "processes_detail": self.supervisor.details(),
@@ -1662,7 +1746,7 @@ class Bridge:
         message: str,
         data: dict[str, Any] | None = None,
     ) -> None:
-        event = self.events.add(
+        self.events.add(
             level, code, message, data,
             now_wall_ms=int(time.time() * 1000),
             now_mono=time.monotonic(),

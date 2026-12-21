@@ -43,6 +43,10 @@ sys.path.insert(0, os.path.join(PROJECT_DIR, "src"))
 from litearm_teleop.config import DEFAULT_PATH as CONFIG_DEFAULT_PATH  # noqa: E402
 from litearm_teleop.config import get as cfg_get  # noqa: E402
 from litearm_teleop.config import load as cfg_load  # noqa: E402
+from litearm_teleop.effector_node import (  # noqa: E402
+    EffectorConfigError,
+    resolve_effector_selection,
+)
 from litearm_teleop.vr_source import (DEFAULT_ARM_ID as VR_DEFAULT_ARM_ID)  # noqa: E402
 from litearm_teleop.vr_source import (  # noqa: E402
     DEFAULT_SOURCE as VR_DEFAULT_SOURCE, DEFAULT_ZENOH_CONNECT as VR_DEFAULT_ZENOH_CONNECT,
@@ -54,15 +58,22 @@ from litearm_teleop.vr_source import parse_endpoints  # noqa: E402
 # 出厂末端偏移量（米，本体系）= [0, 0, 0]，直接控制法兰（沿 tip link 的 +z）；
 # 装夹爪/灵巧手时可传如 0 0 0.18 延伸到抓取点。
 # **权威定义在 `src/litearm_teleop/teleop_sim.py` 的 `DEFAULT_TCP_OFFSET`**；本脚本
-# 只用标准库、不能 import 它，所以这里刻意重复一份，由 tests/test_teleop_sim.py
-# 的检查 [6] 守着两边不漂移。配置文件里的 tuning.tcp_offset 优先于它。
+# 只用标准库、不能 import 它，所以这里刻意重复一份，由 tests/test_config.py
+# 的检查 [5] 守着两边不漂移。配置文件里的 tuning.tcp_offset 优先于它。
 DEFAULT_TCP_OFFSET = (0.0, 0.0, 0.0)
 
-# 清理与端口检查针对的进程命令行子串。用 pgrep -f 匹配，故写成能在本脚本
+# 清理与端口检查针对的进程命令行子串与等待秒数。用 pgrep -f 匹配，故写成能在本脚本
 # 源码里原样出现也不误伤自己的字面量（本脚本自身命令行不含这些串）。
-STALE_PATTERNS = ("litearm_teleop.teleop_sim", "ws_echo_server",
-                  "robot_state_publisher", "rviz2")
+# 注意：effector_node 仅在独立启动（未传 --no-spawn-effector）时才纳入清理，
+# 避免桥托管独立 effector 进程时被 launcher 误杀。
+STALE_CLEANUP = (
+    ("litearm_teleop.teleop_sim", 2.0),
+    ("ws_echo_server", 1.0),
+    ("robot_state_publisher", 1.0),
+    ("rviz2", 1.0),
+)
 TEARDOWN_PATTERNS = ("robot_state_publisher", "rviz2", "ws_echo_server")
+EFFECTOR_PROCESS_PATTERN = "scripts/effector_node.py"
 
 
 def _log(msg=""):
@@ -328,6 +339,9 @@ OPTION_PATHS = {
     "real": ("real.enabled", False),
     "real_left": ("real.left_addr", "127.0.0.1:9001"),
     "real_right": ("real.right_addr", "127.0.0.1:9002"),
+    "effector": ("effector.kind", None),
+    "effector_driver": ("effector.driver", None),
+    "effector_remote": ("effector.remote", None),
     "hand": ("effector.hand", False),
     "hand_remote": ("effector.hand_remote", None),
     "gripper": ("effector.gripper", False),
@@ -337,7 +351,7 @@ OPTION_PATHS = {
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(
-        description="LiteArm VR 遥操一键启动（pybullet 逆解 + 可选 RViz2 显示）",
+        description="LiteArm VR 遥操一键启动（pybullet 逆解 + 可选 RViz2 显示 + 独立末端节点）",
         epilog="各项的默认值写在 config/teleop.yaml 里（含单位与取值范围）；"
                "命令行只用来临时覆盖。配置文件解析器见 src/litearm_teleop/config.py。")
     ap.add_argument("--config", default=None, metavar="PATH",
@@ -386,23 +400,22 @@ def parse_args(argv=None):
     tune = ap.add_argument_group("求解与手感")
     tune.add_argument("--ik", choices=["pin", "pybullet", "exact"],
                       help="pybullet=calculateInverseKinematics（出厂）/ "
-                           "pin=pinocchio+pink（metavr 策略）/ "
-                           "exact=精确任务速度（无阻尼，增益 1 或 0）")
+                           "pin=pinocchio+pink（抗奇异）/ "
+                           "exact=精确任务速度（不可行时受限阻尼跟随）")
     tune.add_argument("--tcp-offset", type=float, nargs=3, metavar=("X", "Y", "Z"),
-                      help="末端偏移量(米，本体系)：控制的工具点相对 tip link 的偏移"
-                           "（沿工具轴 +z）；传 0 0 0 = 直接控法兰")
+                      help="末端偏移量(米，本体系)：显式覆盖设备标定与 tuning.tcp_offset；"
+                           "传 0 0 0 = 直接控法兰")
     tune.add_argument("--deadband-scale", type=float, metavar="S",
                       help="静止死区阈值乘数；0=关掉死区（会放行追踪噪声）。"
-                           "出厂值在 60Hz 下等于平移 1.8cm/s、旋转 0.18rad/s")
+                           "出厂值 t_out=0.3mm / r_out=3mrad（空间滞回）")
     tune.add_argument("--smooth-alpha", type=float, metavar="A",
-                      help="位姿低通在60Hz下的新样本权重，取值 (0, 1]；1.0=不平滑")
+                      help="自适应二阶低通在60Hz下的基础响应权重，取值 (0, 1]；1.0=不平滑")
     tune.add_argument("--resume-margin", type=float, metavar="M",
-                      help="--ik exact 的持位滞回，1.0=朴素规则")
+                      help="--ik exact 兼容参数（出厂 1.0，连续限幅不使用开关滞回）")
     tune.add_argument("--task-residual-tolerance", type=float, metavar="T",
-                      help="--ik exact 判定「任务被产生」的残差比例上限")
+                      help="--ik exact 判定精确求解可行的残差比例上限")
     tune.add_argument("--manip-weight", type=float, metavar="W",
-                      help="--ik pin 的操纵度任务权重（把冗余推向雅可比更良态的构型，"
-                           "预防奇异）；0=关闭（出厂）。调大会牺牲工具精度")
+                      help="--ik pin 的操纵度任务权重；0=关闭（出厂），调大会牺牲工具精度")
     tune.add_argument("--control-frame", choices=["tool", "base_link"],
                       help="旋转增量读在哪个系：tool=末端局部系（出厂，现状）/ "
                            "base_link=基座系（绕世界轴转，与平移同源）")
@@ -414,20 +427,76 @@ def parse_args(argv=None):
     real.add_argument("--real-left", help="左臂 arm_follow_server 地址")
     real.add_argument("--real-right", help="右臂 arm_follow_server 地址")
 
-    end = ap.add_argument_group("灵巧手与夹爪")
+    end = ap.add_argument_group("独立末端执行器（一次只能启用一种设备）")
+    end.add_argument("--effector", metavar="KIND",
+                     help="末端设备预设：none | gripper | hand | 自定义 profile 名")
+    end.add_argument("--no-effector", dest="effector", action="store_const", const="none",
+                     help="裸臂模式（不启动末端节点，恢复 tuning.tcp_offset）")
+    end.add_argument("--effector-driver", metavar="DRIVER",
+                     help="末端驱动名或插件：gripper | hand | command | module_or_path.py:ClassName")
+    end.add_argument("--effector-remote", metavar="TARGET",
+                     help="末端远端服务 host:port 或 command 驱动命令模板")
+    end.add_argument("--spawn-effector", action=argparse.BooleanOptionalAction,
+                     help="独立运行模式下同时拉起 scripts/effector_node.py（默认开启；桥托管时传 --no-spawn-effector）")
     end.add_argument("--hand", action=argparse.BooleanOptionalAction,
-                     help="灵巧手（trigger 边沿 → 握拳/张开，经 --hand-remote 走 TCP）")
+                     help="灵巧手（自动选择 effector.hand_tcp_offset，并经独立节点连 hand_server）")
     end.add_argument("--hand-remote", metavar="HOST:PORT",
-                     help="灵巧手服务 hand_server.py 地址（--hand 时必填）")
+                     help="灵巧手服务 hand_server.py 地址")
     end.add_argument("--gripper", action=argparse.BooleanOptionalAction,
-                     help="夹爪（trigger 边沿 → 闭合/张开，经 --gripper-remote 走 TCP）")
+                     help="夹爪（自动选择 effector.gripper_tcp_offset，并经独立节点连 gripper_server）")
     end.add_argument("--gripper-remote", metavar="HOST:PORT",
-                     help="夹爪服务 gripper_server.py 地址（--gripper 时必填）")
+                     help="夹爪服务 gripper_server.py 地址")
     args = ap.parse_args(argv)
+
+    # Record explicit CLI flags before resolve_options fills defaults from yaml.
+    args._explicit_tcp_offset = args.tcp_offset is not None
+    args._explicit_effector = args.effector is not None
+    args._explicit_effector_driver = args.effector_driver is not None
+    args._explicit_effector_remote = args.effector_remote is not None
+    args._explicit_gripper = args.gripper is not None
+    args._explicit_gripper_remote = args.gripper_remote is not None
+    args._explicit_hand = args.hand is not None
+    args._explicit_hand_remote = args.hand_remote is not None
+    cli_tcp_offset = args.tcp_offset
+    cli_effector = args.effector
+    cli_effector_driver = args.effector_driver
+    cli_effector_remote = args.effector_remote
+    cli_gripper = args.gripper
+    cli_gripper_remote = args.gripper_remote
+    cli_hand = args.hand
+    cli_hand_remote = args.hand_remote
 
     args.config = args.config or CONFIG_DEFAULT_PATH
     cfg = load_config(args.config)
     resolve_options(args, cfg)
+    try:
+        selection = resolve_effector_selection(
+            cfg,
+            cli_effector=cli_effector,
+            cli_gripper=cli_gripper,
+            cli_hand=cli_hand,
+            cli_driver=cli_effector_driver,
+            cli_remote=cli_effector_remote,
+            cli_gripper_remote=cli_gripper_remote,
+            cli_hand_remote=cli_hand_remote,
+            cli_tcp_offset=cli_tcp_offset,
+            default_tcp_offset=DEFAULT_TCP_OFFSET,
+        )
+    except EffectorConfigError as err:
+        _log("[错误] %s" % err)
+        sys.exit(2)
+
+    args.effector_selection = selection
+    args.effector = selection.kind
+    args.effector_driver = selection.driver
+    args.effector_remote = selection.remote
+    args.gripper = (selection.kind == "gripper")
+    args.hand = (selection.kind == "hand")
+    args.tcp_offset = list(selection.tcp_offset)
+    if selection.kind == "gripper" and selection.remote:
+        args.gripper_remote = selection.remote
+    if selection.kind == "hand" and selection.remote:
+        args.hand_remote = selection.remote
     return args, cfg
 
 
@@ -475,19 +544,33 @@ def _endpoint_note(name, value):
     return "" if not endpoints else "，%s=%s" % (name, ",".join(endpoints))
 
 
-def build_server_argv(args, hand_ready, gripper_ready):
-    """组装服务端命令行。
+def build_effector_argv(args, selection=None):
+    """组装独立末端控制节点 `scripts/effector_node.py` 的命令行。"""
+    sel = selection if selection is not None else args.effector_selection
+    argv = [
+        "--config", args.config,
+        "--source", "zenoh",
+        "--arm-id", args.arm_id,
+        "--zenoh-mode", args.zenoh_mode,
+    ]
+    for flag, value in (("--zenoh-connect", args.zenoh_connect),
+                        ("--zenoh-listen", args.zenoh_listen)):
+        endpoints = parse_endpoints(value)
+        if endpoints:
+            argv += [flag, ",".join(endpoints)]
+    argv.append("--dual" if args.dual else "--no-dual")
+    argv.append("--upright" if args.upright else "--no-upright")
+    argv.append("--side" if args.side else "--no-side")
+    argv += ["--effector", sel.kind]
+    if sel.driver:
+        argv += ["--effector-driver", sel.driver]
+    if sel.remote:
+        argv += ["--effector-remote", sel.remote]
+    return argv
 
-    `--config` 一定转发 —— 服务端要用它读**本脚本不认识**的那一层选项
-    （sim / mapping / pin_ik / exact_ik / controller）。本脚本认识的那些也照旧显式
-    转发一份（值已按「命令行 > 配置文件」解析过），这样服务端的优先级规则与这里一致，
-    不用去猜哪一边赢。
 
-    ⚠ 灵巧手/夹爪/真机的**开关**必须显式传 `--hand/--no-hand` 等：本脚本已经按配置
-    校验过「开关必须配地址」，若只传「开」而不传「关」，服务端会自己去读配置文件里那个
-    `effector.hand: true` —— 于是同一个开关有了两处判断，迟早会不一致。
-    `hand_ready` 是本脚本校验通过（开关与地址成对）后的结论。
-    """
+def build_server_argv(args, hand_ready=None, gripper_ready=None):
+    """组装遥操七轴服务端命令行（末端执行器控制已解耦，这里仅转发预设用于 tcp_offset）。"""
     argv = ["--config", args.config,
             "--source", args.source,
             "--arm-id", args.arm_id,
@@ -514,7 +597,7 @@ def build_server_argv(args, hand_ready, gripper_ready):
         argv += ["--control-frame", args.control_frame]
     if args.base_link_signs is not None:
         argv += ["--base-link-signs"] + [str(v) for v in args.base_link_signs]
-    if args.tcp_offset is not None:
+    if getattr(args, "_explicit_tcp_offset", True) and args.tcp_offset is not None:
         argv += ["--tcp-offset"] + [str(v) for v in args.tcp_offset]
     if args.probe:
         argv += ["--probe", args.probe]
@@ -526,15 +609,45 @@ def build_server_argv(args, hand_ready, gripper_ready):
                  "--real-right", args.real_right]
     else:
         argv.append("--no-real")
-    argv += (["--hand", "--hand-remote", args.hand_remote] if hand_ready
-             else ["--no-hand"])
-    argv += (["--gripper", "--gripper-remote", args.gripper_remote] if gripper_ready
-             else ["--no-gripper"])
+    if args.spawn_effector is False:
+        argv.append("--no-spawn-effector")
+
+    sel = getattr(args, "effector_selection", None)
+    eff_kind = sel.kind if sel is not None else (getattr(args, "effector", None) or "none")
+    eff_remote = sel.remote if sel is not None else getattr(args, "effector_remote", None)
+    eff_driver = sel.driver if sel is not None else getattr(args, "effector_driver", None)
+    if hand_ready is not None or gripper_ready is not None:
+        use_hand = bool(hand_ready)
+        use_gripper = bool(gripper_ready)
+    else:
+        use_hand = (eff_kind == "hand")
+        use_gripper = (eff_kind == "gripper")
+
+    if use_hand:
+        argv += ["--effector", "hand", "--hand"]
+        if args.hand_remote or eff_remote:
+            argv += ["--hand-remote", args.hand_remote or eff_remote]
+        argv += ["--no-gripper"]
+    elif use_gripper:
+        argv += ["--effector", "gripper", "--gripper"]
+        if args.gripper_remote or eff_remote:
+            argv += ["--gripper-remote", args.gripper_remote or eff_remote]
+        argv += ["--no-hand"]
+    elif eff_kind not in ("", "none"):
+        argv += ["--effector", eff_kind, "--no-hand", "--no-gripper"]
+        if eff_driver:
+            argv += ["--effector-driver", eff_driver]
+        if eff_remote:
+            argv += ["--effector-remote", eff_remote]
+    else:
+        argv += ["--no-effector", "--no-hand", "--no-gripper"]
     return argv
 
 
 def main(argv=None):
     args, cfg = parse_args(argv)
+    selection = args.effector_selection
+    manage_effector = (args.spawn_effector is not False)
     state = {"procs": [], "tmp": []}
 
     # SIGTERM 默认会直接终止进程，`finally` 就不跑了 ⇒ 临时文件残留、子进程成孤儿。
@@ -551,10 +664,6 @@ def main(argv=None):
     _log("[环境] 解释器: %s" % python)
 
     source_ros(env)
-    # 把**本检出**的 src 顶到 PYTHONPATH 最前，让 env 里任何 editable 安装都让位。
-    # setuptools 的 editable finder 是 append 到 sys.meta_path 末尾的（优先级低于
-    # PathFinder），所以 PYTHONPATH 里更靠前的 src 会被先找到 ⇒ 任意检出都能跑自己
-    # 这份代码，无需先 pip install -e，也不会串到隔壁检出。
     src_dir = os.path.join(PROJECT_DIR, "src")
     env["PYTHONPATH"] = src_dir + (
         os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -571,9 +680,14 @@ def main(argv=None):
     if not ip_address:
         _log("[警告] 未检测到局域网 IP，请确认已连接 Wi-Fi")
 
+    stale_cleanup = list(STALE_CLEANUP)
+    teardown_patterns = list(TEARDOWN_PATTERNS)
+    if manage_effector:
+        stale_cleanup.append((EFFECTOR_PROCESS_PATTERN, 1.0))
+        teardown_patterns.append(EFFECTOR_PROCESS_PATTERN)
+
     # ---------- 清残留 + 端口检查 + 全程 try ----------
     def cleanup():
-        # 先精确终止本次起的进程，再按模式清扫（与 .sh 的 pkill 兜底一致）
         for proc in state["procs"]:
             if proc.poll() is None:
                 proc.terminate()
@@ -582,7 +696,7 @@ def main(argv=None):
                 proc.wait(timeout=3)
             except Exception:
                 proc.kill()
-        kill_matching(TEARDOWN_PATTERNS, keep_pid=os.getpid())
+        kill_matching(teardown_patterns, keep_pid=os.getpid())
         for path in state["tmp"]:
             try:
                 os.remove(path)
@@ -591,11 +705,7 @@ def main(argv=None):
         _log("[已停止] 遥操服务已退出")
 
     try:
-        # 逐条清残留，每条给它自己的回收时间（端口要等它真正释放）
-        for pattern, pause in (("litearm_teleop.teleop_sim", 2.0),
-                               ("ws_echo_server", 1.0),
-                               ("robot_state_publisher", 1.0),
-                               ("rviz2", 1.0)):
+        for pattern, pause in stale_cleanup:
             if kill_matching([pattern], keep_pid=os.getpid()):
                 time.sleep(pause)
         if args.source == "ws" and port_in_use(args.port):
@@ -609,27 +719,6 @@ def main(argv=None):
                                                         args.upright, state)
             start_rviz(tmp_yaml, rviz_config, state, env)
 
-        # ---------- 灵巧手 ----------
-        # 实现已移出本仓：本机只当 TCP 客户端，CAN/SDK 在电机那台工控机上，所以这里
-        # 没有 CAN 要准备，只有「开关 + 地址」要校验成对 —— 只开开关不给地址的话，
-        # 服务端会静默什么都不做，操作者会把「按了没反应」当成硬件问题。
-        hand_ready = False
-        if args.hand:
-            if not args.hand_remote:
-                _log("[错误] --hand 需要 --hand-remote HOST:PORT"
-                     "（灵巧手服务 hand_server.py 跑在电机所在的工控机上）")
-                sys.exit(1)
-            hand_ready = True
-
-        # ---------- 夹爪 ----------
-        gripper_ready = False
-        if args.gripper:
-            if not args.gripper_remote:
-                _log("[错误] --gripper 需要 --gripper-remote HOST:PORT"
-                     "（夹爪服务 gripper_server.py 跑在电机所在的工控机上）")
-                sys.exit(1)
-            gripper_ready = True
-
         # ---------- 启动前提示 ----------
         _log()
         _log("[启动] 遥操服务 数据源=%s" % args.source)
@@ -642,16 +731,17 @@ def main(argv=None):
         else:
             _log("  WS 监听: ws://%s:%d（头显直连本机）" % (args.host, args.port))
         _log("  模式: %s" % mode)
-        _log("  IK: %s" % {"pin": "pinocchio + pink 微分 IK（抗奇异/防关节跳变）",
-                           "pybullet": "pybullet calculateInverseKinematics（回退）",
-                           "exact": "精确任务速度（无阻尼，增益恒为 1 或 0）"}[args.ik])
+        _log("  IK: %s" % {"pybullet": "pybullet calculateInverseKinematics（出厂）",
+                           "pin": "pinocchio + pink 微分 IK（抗奇异/防关节跳变）",
+                           "exact": "精确任务速度（不可行时受限阻尼跟随）"}[args.ik])
         _log("  显示: %s" % {"rviz": "RViz2（RobotModel + TF，/joint_states）",
                             "none": "无窗口（DIRECT；由调用方自己显示）",
                             }.get(args.viewer,
                                   "pybullet GUI 窗口（鼠标拖拽旋转/滚轮缩放）"))
-        if args.tcp_offset is not None:
-            _log("  末端偏移: %s m（本体系：控制该工具点而非法兰）"
-                 % " ".join(str(v) for v in args.tcp_offset))
+        _log("  末端偏移: %s m（来源: %s）"
+             % (" ".join(str(v) for v in selection.tcp_offset), selection.offset_source))
+        if selection.fallback_warning:
+            _log("  %s" % selection.fallback_warning)
         if args.deadband_scale != 1.0:
             _log("  静止死区: 阈值 ×%.2f%s"
                  % (args.deadband_scale,
@@ -661,26 +751,33 @@ def main(argv=None):
             _log("  真机桥接: 已启用（左臂 %s，右臂 %s）" % (args.real_left, args.real_right))
         else:
             _log("  真机桥接: 关闭（设 --real 启用）")
-        if hand_ready:
-            _log("  灵巧手: 已启用（远端 TCP=%s，trigger 按下=握拳，松开=张开）"
-                 % args.hand_remote)
+        if selection.kind != "none":
+            _log("  末端执行器: %s（驱动=%s，服务=%s，%s）"
+                 % (selection.kind, selection.driver or "-", selection.remote or "-",
+                    "由本启动脚本拉起独立节点" if (manage_effector and args.source == "zenoh")
+                    else ("由外部/桥独立托管" if not manage_effector
+                          else "ws 直连模式下需独立订阅 zenoh 启动 effector_node.py")))
         else:
-            _log("  灵巧手: 关闭（设 --hand 启用）")
-        if gripper_ready:
-            _log("  夹爪: 已启用（远端 TCP=%s，trigger 按下=闭合，松开=张开）"
-                 % args.gripper_remote)
-        else:
-            _log("  夹爪: 关闭（设 --gripper 启用）")
+            _log("  末端执行器: 关闭（裸臂模式；传 --gripper / --hand / --effector 启用）")
         _log("  Quest 客户端连接: ws://%s:%d" % (ip_address or "<本机IP>", args.port))
-        _log("  遥操语义: gripActive 按下=启动，松开=暂停；A 键=平滑回零；trigger 按下=握拳，松开=张开")
+        _log("  遥操语义: gripActive 按下=启动，松开=暂停；A 键=平滑回零；trigger 由独立末端节点处理")
         _log("  重定位: 双手松开 grip，长按左菜单键（或两个摇杆键）1.2 秒，再重新按 grip")
         _log()
 
+        # ---------- 可选独立末端节点（standalone + zenoh） ----------
+        if manage_effector and selection.kind != "none":
+            if args.source == "zenoh":
+                eff_script = "%s/scripts/effector_node.py" % PROJECT_DIR
+                eff_argv = [python, eff_script] + build_effector_argv(args, selection)
+                eff_proc = subprocess.Popen(eff_argv, cwd=PROJECT_DIR, env=env)
+                state["procs"].append(eff_proc)
+                _log("[启动] effector_node PID=%d（设备=%s）" % (eff_proc.pid, selection.kind))
+            else:
+                _log("[提示] --source ws 直连仅服务机械臂逆解；独立末端节点 effector_node.py 需使用 --source zenoh")
+
         # ---------- 前台跑服务 ----------
-        # 用 Popen 而不是 call：要把服务本身也纳入 state["procs"]，否则收到
-        # SIGTERM/SIGINT 时清理够不着它（它和本脚本同进程组，但信号只发给本脚本）。
         server = "%s/scripts/ws_echo_server.py" % PROJECT_DIR
-        argv = [python, server] + build_server_argv(args, hand_ready, gripper_ready)
+        argv = [python, server] + build_server_argv(args)
         server_proc = subprocess.Popen(argv, cwd=PROJECT_DIR, env=env)
         state["procs"].append(server_proc)
         code = server_proc.wait()
@@ -694,7 +791,7 @@ def main(argv=None):
         else:
             _log("  Quest 端操作:")
             _log("  1. 客户端连接 ws://%s:%d" % (ip_address or "<本机IP>", args.port))
-        _log("  手柄 gripActive 按下=启动  松开=暂停；A 键=平滑回零；trigger 按下=握拳  松开=张开")
+        _log("  手柄 gripActive 按下=启动  松开=暂停；A 键=平滑回零；trigger 由独立末端节点处理")
         _log("  重定位: 双手松开 grip，长按左菜单键（或两个摇杆键）1.2 秒，再重新按 grip")
         _log("==============================================")
         return code

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""固定频率插值重发（--stream-hz）与三级分级 slew 追赶的离线回归测试。
+"""Fixed-rate stream resend tests (--stream-hz) without hardware or litearm SDK.
 
-用假臂替换 Stm32Arm，不碰串口/CAN，也不依赖 litearm SDK：
-  1. 收到一帧 q 后，jf 帧按 stream_hz 连续重发，目标小步推进（不是 60Hz 阶跃），
-     且 follow_command 遥测同步记录插值帧；
-  2. 停止发命令超过 STREAM_IDLE_TIMEOUT 后停止重发（固件看门狗 fail-soft 语义）；
-  3. hold 由保活命令维持硬件重发，但不虚发活动状态 follow_command 遥测；
-  4. j 模式保持「收到一帧发一帧」，不起重发线程；
-  5. latch 后停止重发；
-  6. 三级轴惯量分级 max_speed / max_accel 在高速拉拽反向急停时大幅缩短残余追赶时间且零超调。
+Verifies:
+  1. After receiving a q command, jf frames are resent at stream_hz carrying the
+     full-speed clamped target (q7 == target, dq7 starts at 0 on first static
+     frame or carries bounded velocity feedforward that decays when stale) and
+     follow_command telemetry records both arrival and resampled frames;
+  2. Stopping input beyond STREAM_IDLE_TIMEOUT (0.25 s) stops resending so the
+     STM32 0.1 s watchdog fails soft;
+  3. hold keeps sending keepalive frames with zero dq without active telemetry;
+  4. j mode dispatches once per received frame without a resend thread;
+  5. latch stops streaming.
 """
 import ast
 import math
@@ -30,7 +32,7 @@ def _to7(v):
 
 
 class FakeArm:
-    """Stm32Arm 的最小替身，只记录下发的帧。"""
+    """Minimal Stm32Arm stub that records dispatched frames."""
 
     instances = []
 
@@ -117,23 +119,20 @@ class StreamRateTest(unittest.TestCase):
     def _sent(self, kind):
         return [s for s in self.srv._arm.sent if s[0] == kind]
 
-    def test_q_is_resampled_at_stream_rate_and_emits_telemetry(self):
+    def test_q_is_resent_full_speed_at_stream_rate_and_emits_telemetry(self):
         self.srv.handle({"cmd": "start"})
         self.srv.handle({"cmd": "q", "q": [0.2] * 7, "seq": 5})
         time.sleep(0.12)
         self.srv._stop_stream()
 
         sent = self._sent("jf")
-        # 200Hz × 0.12s ≈ 24 帧；留出 CI 调度余量。
+        # 200Hz × 0.12s ≈ 24 frames; leave CI scheduling margin.
         self.assertGreaterEqual(len(sent), 12)
         self.assertLessEqual(len(sent), 45)
 
-        qs = [s[2][0] for s in sent]
-        self.assertGreater(qs[-1], qs[0])          # 目标在推进
-        self.assertLessEqual(max(qs), 0.2 + 1e-9)  # 不越目标
-        steps = [b - a for a, b in zip(qs, qs[1:])]
-        self.assertLess(sorted(steps)[len(steps) // 2], 0.02)  # 中位步长远小于一帧跳到位
-        self.assertLess(max(steps), 0.06)
+        for _kind, _ts, q7, dq7 in sent:
+            self.assertEqual(q7, [0.2] * 7)
+            self.assertEqual(dq7, [0.0] * 7)
 
         fcmds = [
             r for r in self.collected
@@ -187,6 +186,7 @@ class StreamRateTest(unittest.TestCase):
 
         sent = [s for s in srv._arm.sent if s[0] == "j"]
         self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][2], [0.1] * 7)
 
     def test_latch_stops_streaming(self):
         self.srv.handle({"cmd": "start"})
@@ -199,53 +199,54 @@ class StreamRateTest(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(len(self.srv._arm.sent), n)
 
-    def test_graded_slew_eliminates_fast_reversal_catchup_tail_without_overshoot(self):
-        # Deterministic 200 Hz replay of a fast pull (+1.0 rad in 0.40s),
-        # full reversal (-1.8 rad to -0.8 rad in 0.55s), and abrupt stop:
-        # every motor tier must cut post-stop catch-up latency vs legacy
-        # [2.0]*7 / [6.0]*7 without overshooting -0.8 rad.
-        dt = 1.0 / 200.0
-        stop_t = 0.95
-        final_q = -0.8
+    def test_explicit_dq_feedforward_decays_when_stale_and_zeros_on_hold(self):
+        srv = self.cls(port=None, mode="jf", stream_hz=200.0)
+        self.addCleanup(srv.request_shutdown)
+        srv.handle({"cmd": "start"})
+        srv._stop_stream()
 
-        def run_profile(max_speed, max_accel):
-            planner = self.cls.__new__(self.cls)
-            planner._max_speed = list(max_speed)
-            planner._max_accel = list(max_accel)
-            planner._reset_slew([0.0] * 7)
-            settle_t = [9.9] * 7
-            settled = [False] * 7
-            min_after_stop = [1e9] * 7
-            for step in range(1, 500):
-                t = step * dt
-                if t <= 0.40:
-                    tgt_q = 1.0 * 0.5 * (1.0 - math.cos(math.pi * (t / 0.40)))
-                elif t <= stop_t:
-                    u = (t - 0.40) / (stop_t - 0.40)
-                    tgt_q = 1.0 - 1.8 * 0.5 * (1.0 - math.cos(math.pi * u))
-                else:
-                    tgt_q = final_q
-                q7 = planner._slew_target([tgt_q] * 7, dt)
-                if t > stop_t:
-                    for i in range(7):
-                        min_after_stop[i] = min(min_after_stop[i], q7[i])
-                        if not settled[i] and abs(q7[i] - final_q) < 0.01:
-                            settled[i] = True
-                            settle_t[i] = t - stop_t
-            return settle_t, min_after_stop
+        bad_nan = srv.handle({"cmd": "q", "q": [0.1] * 7, "dq": [float("nan")] * 7})
+        self.assertFalse(bad_nan["ok"])
+        bad_len = srv.handle({"cmd": "q", "q": [0.1] * 7, "dq": [0.5] * 6})
+        self.assertFalse(bad_len["ok"])
 
-        legacy_tail, _ = run_profile([2.0] * 7, [6.0] * 7)
-        graded_tail, graded_min = run_profile(
-            self.cls.DEFAULT_MAX_SPEED, self.cls.DEFAULT_MAX_ACCEL
-        )
-        # Shoulder (J1-J2) < 50%, Elbow (J3-J4) < 35%, Wrist (J5-J7) < 15% of legacy tail
-        self.assertLess(graded_tail[0], legacy_tail[0] * 0.50)
-        self.assertLess(graded_tail[2], legacy_tail[2] * 0.35)
-        self.assertLess(graded_tail[4], legacy_tail[4] * 0.15)
-        self.assertGreater(graded_tail[0], graded_tail[2])
-        self.assertGreater(graded_tail[2], graded_tail[4])
-        for i in range(7):
-            self.assertGreaterEqual(graded_min[i], final_q - 1e-6)
+        raw_dq = [10.0, -2.0, 0.0, 1.5, 30.0, 0.0, -0.5]
+        resp = srv.handle({"cmd": "q", "q": [0.2] * 7, "dq": raw_dq})
+        self.assertTrue(resp["ok"])
+        expected_dq = [
+            srv.FW_JF_VEL_MAX[0], -2.0, 0.0, 1.5,
+            srv.FW_JF_VEL_MAX[4], 0.0, -0.5,
+        ]
+        # Arrival frame (plus stop background resend thread right away for deterministic ticks).
+        srv._stop_stream()
+        srv._stream_stop.clear()
+        self.assertTrue(srv._arm.sent)
+        for got, exp in zip(srv._arm.sent[0][3], expected_dq):
+            self.assertAlmostEqual(got, exp, places=6)
+
+        t0 = srv._last_cmd_t
+        srv._arm.sent.clear()
+
+        did_fresh, err_fresh = srv._stream_tick(t0 + srv.DQ_STALE_AGE - 0.005)
+        self.assertTrue(did_fresh and err_fresh is None)
+        for got, exp in zip(srv._arm.sent[-1][3], expected_dq):
+            self.assertAlmostEqual(got, exp, places=6)
+
+        did_decay, err_decay = srv._stream_tick(t0 + srv.DQ_STALE_AGE + srv.DQ_DECAY_TAU)
+        self.assertTrue(did_decay and err_decay is None)
+        scale_1tau = math.exp(-1.0)
+        for got, exp in zip(srv._arm.sent[-1][3], expected_dq):
+            self.assertAlmostEqual(got, exp * scale_1tau, places=5)
+
+        did_zero, err_zero = srv._stream_tick(t0 + srv.DQ_STALE_AGE + 0.12)
+        self.assertTrue(did_zero and err_zero is None)
+        self.assertEqual(srv._arm.sent[-1][3], [0.0] * 7)
+
+        srv.handle({"cmd": "hold"})
+        srv._arm.sent.clear()
+        did_hold, err_hold = srv._stream_tick(srv._last_cmd_t + 0.005)
+        self.assertTrue(did_hold and err_hold is None)
+        self.assertEqual(srv._arm.sent[-1][3], [0.0] * 7)
 
 
 if __name__ == "__main__":

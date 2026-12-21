@@ -34,16 +34,13 @@ arm_stm32:
   port: /dev/ttyACM0      # STM32 USB CDC 串口（也可写 /dev/serial/by-id/... 稳定路径）
   mode: jf                # jf=固件内伺服环(推荐) | js | j=免调增益跟随 | mit
   host: 0.0.0.0           # TCP 监听地址
-  tcp_port: 9001          # ⚠ 单臂遥操 metavr 只往 "right" 发 ⇒ 用 9002（或给 metavr --real-right）
+  tcp_port: 9001          # TCP 监听端口（单臂默认侧装左臂 / 双臂左臂 9001；单臂正装 / 双臂右臂 9002）
   kp: ~                   # 位置增益 K，7 个（jf/mit 共用，0~500）；~ = 出厂分级值 [160, 180, 100, 90, 50, 50, 50]
   kd: ~                   # 阻尼 B，7 个（0~5）；~ = 出厂分级值 [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0]
   sp: 0.5                 # move_j 速度倍率 0~1
   q_min: ~                # 关节下限限幅，7 个
   q_max: ~                # 关节上限限幅，7 个
-  max_speed: [3.8, 3.8, 4.6, 5.2, 6.0, 6.0, 6.0]        # 速度限幅 rad/s，7 个（三级轴惯量分级：肩 3.8 / 肘 4.6~5.2 / 腕 6.0）
-  max_accel: [18.0, 18.0, 24.0, 28.0, 42.0, 42.0, 42.0] # 加速度限幅 rad/s²，7 个（三级轴惯量分级：肩 18 / 肘 24~28 / 腕 42）
-  no_slew_limit: false    # true = 放开 Follow 侧速度/加速度 slew 限幅，仅由固件运动保护限幅（对照测试用；保留关节限位/hold/看门狗）
-  stream_hz: 200.0        # jf/js/mit 目标插值重发频率 Hz（j 模式不生效）
+  stream_hz: 200.0        # jf/js/mit 目标周期重发频率 Hz（固件侧限幅；j 模式不生效）
   arm: ~                  # 臂侧标识 left | right；~ = 自动从遥操握手或端口推断
   arm_id: ~               # Zenoh 话题 arm_id（默认 armA；~ = 自动对齐遥操侧）
   telemetry_zenoh: tcp/127.0.0.1:7447  # 实时关节角 Zenoh 端点；写 none 关闭

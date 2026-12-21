@@ -85,27 +85,28 @@ mode=MOVE_JS(3) flags=['WD_TRIPPED'] | J1 q=... dq=... τ=... T=../..C e=01
   bit6–8 是 mode、bit9 是 `enabled`、bit10 是 `cart_busy`（这三位不进 `flags` 名字列表）。
 - `τ` 是实测力矩。fail-soft 时是 0；持位时能看到各关节的重力项。
 
-### ⚠ 第一次握持 grip 会把臂送到 home
+### 锚定机制与显式回零（`A` 键）
 
-`ws_echo_server.py` 在**首次** grip 上升沿会先发 `movej(home)` 再进跟随，`home` 就是
-`teleop_sim.py` 的 `SINGLE_Q_HOME`（单臂正装）/[`Q_HOME`]（双臂左臂）。
-⇒ **按下之前先比一下当前实测 q 和 home 的差**，差值大的关节会真的转那么多：
+第一次按下 grip **绝不会自动 `movej(home)`**。每次按下 `gripActive` 都会先采集新鲜实测
+关节角作为参考并建立固定握持锚点（`start`），松开时发出 `hold` 清除追赶、停止追踪。
+
+若需回到预设 `home`（侧装/左臂为 `Q_HOME`，单臂正装为 `SINGLE_Q_HOME`），请在手柄上按
+**`A` 键**（或启用键盘回零时按 `A`），按实测构型平滑余弦回零：
 
 ```bash
 cd /home/yudao/wkspace/vr && python3 - <<'EOF'
 from litearm import Arm
-from litearm_teleop.teleop_sim import SINGLE_Q_HOME   # 需 PYTHONPATH 指到 teleop/src
+from litearm_teleop.teleop_sim import Q_HOME   # 需 PYTHONPATH 指到 teleop/src
 a = Arm("/dev/ttyACM0").connect()
 q = a.get_state().value.q
-print("当前:", [round(v,3) for v in q])
-print("home:", [round(v,3) for v in SINGLE_Q_HOME])
-print("差  :", [round(h-c,3) for c,h in zip(q, SINGLE_Q_HOME)])
+print("当前:", [round(v, 3) for v in q])
+print("home:", [round(v, 3) for v in Q_HOME])
+print("差  :", [round(h - c, 3) for c, h in zip(q, Q_HOME)])
 a.close()
 EOF
 ```
 
-（2026-10-14 实测：本机 J5 差 **1.56 rad ≈ 89°**、J6 差 **0.87 rad ≈ 50°** —— 这是一次
-**大幅快动**，`sp=0.5` 下大约 1~2 秒走完。工作区务必清空、急停在手边。）
+当前构型与 `home` 偏差较大时，触发 `A` 键回零前请确保工作区清空。
 
 ### 定位「关节跳变 / 跟手感不一致」
 
@@ -113,10 +114,10 @@ EOF
 
 ```bash
 # ① metavr 侧带 --probe 起（写 sim 流；正常遥操别开）
-./teleop/launch/run_teleop_webxr.py --real --real-right 127.0.0.1:9002 \
+./teleop/launch/run_teleop_webxr.py --real --real-left 127.0.0.1:9001 \
     --probe /tmp/probe_sim.jsonl
 # ② 真机侧另开一个终端采样（follow server 就是第二段链路的真值）
-python3 teleop/scripts/probe.py sample --addr 127.0.0.1:9002 --out /tmp/probe_follow.jsonl
+python3 teleop/scripts/probe.py sample --addr 127.0.0.1:9001 --out /tmp/probe_follow.jsonl
 # ③ 复现完出归属报告
 python3 teleop/scripts/probe.py report --sim /tmp/probe_sim.jsonl --follow /tmp/probe_follow.jsonl
 ```
@@ -125,12 +126,11 @@ python3 teleop/scripts/probe.py report --sim /tmp/probe_sim.jsonl --follow /tmp/
 
 | 现象 | 数据特征 | 归谁 |
 |---|---|---|
-| 帧外断点（`q_before` ≠ 上一帧 `q_after`） | 关节被**命令**搬走 | `go_home`/双击归位/真机 `movej` —— **不是 IK** |
+| 帧外断点（`q_before` ≠ 上一帧 `q_after`） | 关节被外部流程同步或重置 | `sync_measured` / `A` 键平滑回零 / `reset` —— **不是 IK** |
 | 关节大跳而**末端几乎没动** | 工具没跑，关节跳了 | IK 冗余零空间换分支 |
-| 关节**不动** | `ik.achieved=False` / `failure=box,residual` | exact 的策略持位 |
-| 增益不足但无跳变 | `ik.at_limit=True`（`|v|max` 顶到 `v_limit`） | **速度上限在削答案**（`pin` 还会叠加阻尼衰减） |
-| 手在动而关节严格不动 | `zeroed=True` 连续多帧 | 静止死区（出厂 1.8cm/s / 0.18rad/s） |
-| 下发目标平滑但实测跟不上 | `wire cmd_q` 平滑、`真机 q` 落后 | 真机侧 slew / 限位 / 看门狗 |
+| 增益不足但无跳变 | `ik.at_limit=True` 或 `limited=True` | 关节速度 / 加速度上限在限制跟踪速度 |
+| 手在动而关节严格不动 | `resting=True` 或 `zeroed=True` | 空间滞回死区（出厂 `t_out=0.30mm / r_out=3.0mrad`） |
+| 下发目标平滑但实测跟不上 | `wire cmd_q` 平滑、`真机 q` 落后 | STM32 固件限幅 / 关节限位 / 看门狗 |
 
 报告开头那行汇总最有信息量，例如：
 
@@ -138,26 +138,25 @@ python3 teleop/scripts/probe.py report --sim /tmp/probe_sim.jsonl --follow /tmp/
 合计 8536 帧：死区置零 1.9%  策略持位 0.0%  速度≥90%上限 19.4%  σ_min<0.050 13.9%  帧外断点 3 次
 ```
 
-「速度≥90%上限」与「σ_min 小」同时高 = 跟手感不足的主因是**奇异区里任务的可及速度不够**
-（答案被盒削掉），而不是 IK 解错 —— 那种情况换求解器不会好，要么降死区/提速度上限，
-要么接受「近奇异处要么精确要么停」的 `--ik exact` 策略。
+「速度≥90%上限」与「σ_min 小」同时高 = 跟手感不足的主因是**奇异区里任务的可及速度不够**，
+而不是 IK 解错。
 
 ### 停下来 / 后退
 
 | 动作 | 命令 |
 |---|---|
-| 松手暂停（不切模式，固件帧流就地保持） | 松开 grip |
-| 双击 grip | 回 home 并停跟随 |
+| 松手暂停（不切模式，撤回目标并清保活） | 松开 gripActive |
+| 平滑回零 | 按手柄 **`A` 键**（S 曲线回零到 home） |
 | 急停（**失能、可能掉臂**） | 给 server 发 `{"cmd":"stop"}` |
-| 只停软件 | `pkill -f ws_echo_server`；server 收到 SIGINT/SIGTERM 会先 `movej(当前角)` 就地增刚持位再退出 |
+| 只停软件 | `pkill -f ws_echo_server`；断连清理时跟随后端自动进入保持或超时失能 |
 
 ⚠ `stop` 在两版 server 语义不同：串口版是 `CMD_EMERGENCY_STOP`（**失能**），
 CAN 版是「安全停止 + 高刚度持位」。别混用。
 
 ### 已知边界
 
-- **metavr 对真机是开环的**：它不读真机状态，也不知道真机被 slew 拖住。真机滞后在仿真里看不出来。
-- 真机侧还有第二层整形：`ArmFollowServer` 的限位钳制 + `_sticky_hold`（静止保持）+ 梯形 slew。
+- **metavr 对真机是开环的**：它不读真机状态，也不知道真机被固件限幅拖住。真机滞后在仿真里看不出来。
+- 真机侧保留 `ArmFollowServer` 的关节限位钳制、`_sticky_hold`（静止保持）、200 Hz 重发与 `0.25 s` 看门狗；运动速度限制由 STM32 固件统一负责（无 Follow 侧软件 slew 或主动阻尼）。
 
 ## 遥操运行时
 
