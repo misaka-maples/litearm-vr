@@ -381,12 +381,15 @@ immediately and are resent by a background thread at `--stream-hz` (default
 directly into the MIT damping term without differentiating `q`, `jf` and `js`
 forward lightweight velocity feedforward `dq` (explicit `"dq"` from teleop
 `arm._command_velocity`, or a causal finite-difference fallback when omitted,
-clamped to firmware `jf_vel_max` and zeroed on outward joint-limit clamps,
-sticky rest hold, `hold`, and stall keepalive). If no new `q` frame arrives for
-`25 ms`, `dq` decays exponentially (`τ = 15 ms`) back to `0` so packet gaps do
-not keep pushing. Arrival `follow_command` telemetry records
-`upstream_ts_mono_ns` when provided (and non-zero `dq`) so transport latency and
-feedforward can be inspected. `j` keeps one frame per command because `MOVE_J`
+clamped to firmware `jf_vel_max`, tapered linearly to `0` for outward motion
+within `0.25 rad` (`~14.3°`) of `[q_min, q_max]` so motor damping prevents
+inertial overshoot while leaving inward pullback `dq` untouched, and zeroed at
+or beyond joint limits, sticky rest hold, `hold`, and stall keepalive). If no
+new `q` frame arrives for `25 ms`, `dq` decays exponentially (`τ = 15 ms`) back
+to `0` so packet gaps do not keep pushing. Arrival `follow_command` telemetry
+records `upstream_ts_mono_ns` when provided (and non-zero `dq`) so transport
+latency and feedforward can be inspected. `j` keeps one frame per command
+because `MOVE_J`
 replans its S-curve. Re-sending stops after 0.25 s without a new `q`/`hold`,
 clearing pending targets and feedforward state and re-anchoring to measured
 angles on recovery so the firmware watchdog fails soft cleanly and stale

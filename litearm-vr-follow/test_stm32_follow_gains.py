@@ -487,6 +487,135 @@ class Stm32FollowGainsTests(unittest.TestCase):
             self.assertLess(lag_ff, 10.0)
             self.assertLess(settle_err_ff, 0.03)
 
+    def test_near_limit_dq_taper_prevents_overshoot_beyond_sync_measured_margin(self):
+        fake_arm = _make_fake_arm()
+        cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm)
+        srv = cls("/dev/fake0", mode="jf", stream_hz=200.0)
+        srv._ensure_stream_thread = lambda: None
+        self.addCleanup(srv.request_shutdown)
+        self.assertTrue(srv.handle({"cmd": "start"})["ok"])
+
+        taper = srv.DQ_LIMIT_TAPER_RAD
+        # Pre-clipped frame right at q_min[4] (clamped == []): outward dq must still be zeroed.
+        q_at_min = [0.0] * 7
+        q_at_min[4] = srv._q_min[4]
+        dq_outward = [0.0] * 7
+        dq_outward[4] = -5.3
+        self.assertTrue(srv.handle({"cmd": "q", "q": q_at_min, "dq": dq_outward})["ok"])
+        sent_dq = fake_arm.joint_follow_stream.call_args[0][1]
+        self.assertEqual(sent_dq[4], 0.0)
+
+        # Mid-taper outward dq is scaled linearly; J1 > FW_JF_VEL_MAX[0] is clamped before tapering.
+        q_mid = [0.0] * 7
+        q_mid[0] = srv._q_max[0] - 0.5 * taper
+        q_mid[4] = srv._q_min[4] + 0.5 * taper
+        dq_mid = [50.0, 0.0, 0.0, 0.0, -4.0, 0.0, 0.0]
+        self.assertTrue(srv.handle({"cmd": "q", "q": q_mid, "dq": dq_mid})["ok"])
+        sent_dq = fake_arm.joint_follow_stream.call_args[0][1]
+        self.assertAlmostEqual(sent_dq[0], 0.5 * srv.FW_JF_VEL_MAX[0], places=6)
+        self.assertAlmostEqual(sent_dq[4], -2.0, places=6)
+
+        # Inward pullback dq directly from q_min[4] stays at 100%.
+        dq_inward = [0.0] * 7
+        dq_inward[4] = 4.0
+        self.assertTrue(srv.handle({"cmd": "q", "q": q_at_min, "dq": dq_inward})["ok"])
+        sent_dq = fake_arm.joint_follow_stream.call_args[0][1]
+        self.assertAlmostEqual(sent_dq[4], 4.0, places=6)
+
+        class _FakeClock:
+            def __init__(self):
+                self.now = 50.0
+
+            def monotonic(self):
+                return self.now
+
+            def time(self):
+                return 1000.0 + self.now
+
+        def run_limit_slam(j_idx: int, kp: float, kd: float, tau_max: float, inertia: float,
+                           fric_v: float, wall_stiff: float, wall_damp: float, wall_tmax: float,
+                           q_max: float, use_server_taper: bool) -> float:
+            clock = _FakeClock()
+            arm = _make_fake_arm()
+            q_init = q_max - 1.2
+            arm.get_q.return_value = [q_init if i == j_idx else 0.0 for i in range(7)]
+            latest = {"q": q_init, "dq": 0.0}
+
+            def cap_jf(q7, dq7, kp7, kd7):
+                latest["q"] = q7[j_idx]
+                latest["dq"] = dq7[j_idx]
+
+            arm.joint_follow_stream.side_effect = cap_jf
+            s_cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: arm, time=clock)
+            s = s_cls("/dev/fake0", mode="jf", stream_hz=200.0)
+            s._ensure_stream_thread = lambda: None
+            s.handle({"cmd": "start"})
+
+            fw_vmax = s.FW_JF_VEL_MAX[j_idx]
+            q_cmd = q_init
+            v_cmd = 0.0
+            q_meas = q_init
+            dq_meas = 0.0
+            q_ref_fw = q_init
+            dt_teleop = 1.0 / 60.0
+            dt_fw = 1.0 / 300.0
+            accel = 60.0
+            max_q_meas = -1e9
+
+            for step in range(120):
+                clock.now = 50.0 + step * dt_teleop
+                candidate = q_max
+                step_fraction = min(1.0, (1.5 * dt_teleop) / max(abs((q_max + 0.8) - q_cmd) * 0.4, 1e-6))
+                delta = candidate - q_cmd
+                v_des = delta / dt_teleop
+                remaining = abs(delta) / max(step_fraction, 1e-12)
+                braking = math.sqrt((accel * dt_teleop) ** 2 + 2.0 * accel * remaining) - accel * dt_teleop
+                cap = min(braking, 6.0)
+                v_target = math.copysign(min(abs(v_des), cap), v_des) if abs(v_des) > 1e-12 else 0.0
+                dv = max(-accel * dt_teleop, min(accel * dt_teleop, v_target - v_cmd))
+                v_next = v_cmd + dv
+                q_new = min(q_max, q_cmd + v_next * dt_teleop)
+                v_cmd = (q_new - q_cmd) / dt_teleop
+                q_cmd = q_new
+
+                if use_server_taper:
+                    q_msg = [0.0] * 7
+                    dq_msg = [0.0] * 7
+                    q_msg[j_idx] = q_cmd
+                    dq_msg[j_idx] = v_cmd
+                    s.handle({"cmd": "q", "q": q_msg, "dq": dq_msg})
+                else:
+                    latest["q"] = q_cmd
+                    latest["dq"] = max(-fw_vmax, min(fw_vmax, v_cmd))
+
+                for _ in range(5):
+                    max_step = fw_vmax * dt_fw
+                    diff_fw = latest["q"] - q_ref_fw
+                    q_ref_fw = (q_ref_fw + math.copysign(max_step, diff_fw)) if abs(diff_fw) > max_step else latest["q"]
+                    pen = q_meas - (q_max - 0.02)
+                    wall = 0.0
+                    if pen > 0.0:
+                        wall = max(-wall_tmax, min(0.0, -wall_stiff * pen - (wall_damp * dq_meas if dq_meas > 0.0 else 0.0)))
+                    tau = kp * (q_ref_fw - q_meas) + kd * (latest["dq"] - dq_meas) + wall - fric_v * dq_meas
+                    tau = max(-tau_max, min(tau_max, tau))
+                    dq_meas += (tau / inertia) * dt_fw
+                    q_meas += dq_meas * dt_fw
+                    max_q_meas = max(max_q_meas, q_meas)
+
+            s.request_shutdown()
+            return max_q_meas - q_max
+
+        # Proximal high-inertia J3 and wrist J5 approaching q_max at 6.0 rad/s.
+        cases = (
+            (2, 100.0, 4.5, 40.0, 0.085, 0.20, 150.0, 2.0, 5.25, 2.80998),
+            (4, 50.0, 2.0, 12.5, 0.012, 0.03, 100.0, 2.0, 1.0, 2.80998),
+        )
+        for params in cases:
+            ov_untapered = run_limit_slam(*params, use_server_taper=False)
+            ov_tapered = run_limit_slam(*params, use_server_taper=True)
+            self.assertGreater(ov_untapered, 0.02)
+            self.assertLess(ov_tapered, 0.01)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -789,6 +789,58 @@ class AnchoredTrackingTests(unittest.TestCase):
         self.assertGreater(peak_accel, 20.0)
         self.assert_tracking(arm)
 
+    def test_fast_approach_to_joint_limit_brakes_smoothly_without_slam_velocity(self):
+        arm = self._make_upright_bench_arm(guard=True, escape=True)
+        lo = arm._lower.copy()
+        hi = arm._upper.copy()
+        limit_j1 = float(arm._command_q[0] + 0.35)
+        hi[0] = limit_j1
+        arm.set_hardware_limits(lo, hi)
+        arm.start([0., 0., 0.], IDENTITY_QUAT, 0.)
+
+        cfg = arm._tuning.tracking
+        prev_v = np.zeros(7)
+        peak_j1_speed = 0.0
+        v_at_limit = None
+        for step in range(1, 91):
+            t = step * DT
+            # Fast lateral sweep that drives J1 well past hi[0] while other joints also move.
+            frac = min(1.0, step / 15.0)
+            hand_d = arm._target.translation.T @ np.array([-0.45 * frac, 0.10 * frac, 0.0])
+            arm.update_pose(hand_d, IDENTITY_QUAT, t)
+            arm.tick(t)
+            v = arm._command_velocity.copy()
+            self.assertLessEqual(float(np.max(np.abs(v))), cfg["max_joint_velocity"] + 1e-9)
+            self.assertLessEqual(float(np.max(np.abs(v - prev_v))) / DT, cfg["max_joint_acceleration"] + 1e-6)
+            self.assertIsNone(arm._hold_reason)
+            peak_j1_speed = max(peak_j1_speed, float(v[0]))
+            if v_at_limit is None and (limit_j1 - float(arm._command_q[0])) < 1e-5:
+                v_at_limit = float(v[0])
+            prev_v = v
+
+        self.assertGreater(peak_j1_speed, 2.5)
+        self.assertIsNotNone(v_at_limit)
+        self.assertLess(abs(float(arm._command_q[0]) - limit_j1), 1e-3)
+        self.assertLess(abs(v_at_limit), 0.05)
+        self.assertLess(abs(float(arm._command_velocity[0])), 1e-3)
+
+        # Reverse sweep inward must pull J1 cleanly away from the limit.
+        q_before_reverse = float(arm._command_q[0])
+        for k in range(1, 61):
+            t = (90 + k) * DT
+            frac = max(0.0, 1.0 - k / 15.0)
+            hand_d = arm._target.translation.T @ np.array([-0.45 * frac, 0.10 * frac, 0.0])
+            arm.update_pose(hand_d, IDENTITY_QUAT, t)
+            arm.tick(t)
+            v = arm._command_velocity.copy()
+            self.assertLessEqual(float(np.max(np.abs(v))), cfg["max_joint_velocity"] + 1e-9)
+            self.assertLessEqual(float(np.max(np.abs(v - prev_v))) / DT, cfg["max_joint_acceleration"] + 1e-6)
+            self.assertIsNone(arm._hold_reason)
+            prev_v = v
+
+        self.assertLess(float(arm._command_q[0]), q_before_reverse - 0.15)
+        self.assert_tracking(arm)
+
 
 if __name__ == "__main__":
     unittest.main()

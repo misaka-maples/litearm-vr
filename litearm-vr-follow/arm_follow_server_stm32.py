@@ -295,6 +295,9 @@ class ArmFollowServer:
     DQ_DECAY_TAU = 0.015
     DQ_EST_MIN_DT = 1.0 / 120.0
     DQ_EST_MAX_DT = 0.10
+    # 接近软限位（固件软限位仅比 URDF 机械硬限位内缩 1°≈0.0175 rad）时对向外 dq 线性衰减至 0，
+    # 让电机 kHz 环粘性阻尼 (-kd * dq_meas) 平滑介入防惯性超调；离开限位方向与全速 q 透传不受影响。
+    DQ_LIMIT_TAPER_RAD = 0.25
 
     # 出厂关节跟随增益（jf / mit 共用，符合达妙 MIT 帧 kp∈[0,500]、kd∈[0,5] 量程）：
     # 按七轴三级电机与负载惯量分级（J1–J2: 97 Nm 肩部大轴，J3–J4: 27 Nm 大臂/肘轴，
@@ -500,18 +503,34 @@ class ArmFollowServer:
         else:
             dq_out = [0.0] * 7
 
-        # 触碰关节限位时清零向限位外继续推动的速度前馈
+        # 触碰关节限位时清零向限位外继续推动的速度前馈；接近软限位（DQ_LIMIT_TAPER_RAD）时
+        # 对向外速度前馈线性衰减至 0（内收离开限位方向不受影响），让电机 kHz 环粘性阻尼平滑介入防超调。
         for idx, orig, lim in clamped:
             if (orig > lim and dq_out[idx] > 0.0) or (orig < lim and dq_out[idx] < 0.0):
                 dq_out[idx] = 0.0
 
+        taper = self.DQ_LIMIT_TAPER_RAD
         vmax = self.FW_JF_VEL_MAX
         for i in range(7):
+            v = dq_out[i]
             lim_v = vmax[i]
-            if dq_out[i] > lim_v:
-                dq_out[i] = lim_v
-            elif dq_out[i] < -lim_v:
-                dq_out[i] = -lim_v
+            if v > lim_v:
+                v = lim_v
+            elif v < -lim_v:
+                v = -lim_v
+            if v > 0.0:
+                d_hi = self._q_max[i] - filtered_q[i]
+                if d_hi <= self.REST_EPS:
+                    v = 0.0
+                elif taper > 0.0 and d_hi < taper:
+                    v *= d_hi / taper
+            elif v < 0.0:
+                d_lo = filtered_q[i] - self._q_min[i]
+                if d_lo <= self.REST_EPS:
+                    v = 0.0
+                elif taper > 0.0 and d_lo < taper:
+                    v *= d_lo / taper
+            dq_out[i] = v
 
         self._prev_q_arr = list(filtered_q)
         self._prev_q_arr_t = now_mono

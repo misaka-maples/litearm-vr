@@ -1395,11 +1395,22 @@ class Arm:
             abs_v = np.abs(v_des)
             ratios = np.where(abs_v > 1e-12, cap / np.maximum(abs_v, 1e-12), 1.0)
             v_target = v_des * min(1.0, float(np.min(ratios)))
+            dv_lim = accel * dt
+            d_lo = np.maximum(0.0, self._command_q - self._lower)
+            d_hi = np.maximum(0.0, self._upper - self._command_q)
+            v_lo_max = np.sqrt(dv_lim ** 2 + 2.0 * accel * d_lo) - dv_lim
+            v_hi_max = np.sqrt(dv_lim ** 2 + 2.0 * accel * d_hi) - dv_lim
+            v_target = np.clip(v_target, -v_lo_max, v_hi_max)
             dv = v_target - self._command_velocity
             max_dv = float(np.max(np.abs(dv)))
-            if max_dv > accel * dt:
-                dv = dv * (accel * dt / max_dv)
+            if max_dv > dv_lim:
+                dv = dv * (dv_lim / max_dv)
             velocity = self._command_velocity + dv
+            speed_lo = np.maximum(v_lo_max, -self._command_velocity - dv_lim)
+            speed_hi = np.maximum(v_hi_max, self._command_velocity - dv_lim)
+            lo_v = np.clip(self._command_velocity - dv_lim, -speed_lo, speed_hi)
+            hi_v = np.clip(self._command_velocity + dv_lim, -speed_lo, speed_hi)
+            velocity = np.clip(velocity, lo_v, hi_v)
             q_new = np.clip(self._command_q + velocity * dt, self._lower, self._upper)
         else:
             q_new = candidate
