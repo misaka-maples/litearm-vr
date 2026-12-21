@@ -295,7 +295,7 @@ in `litearm-vr-teleop`, and `litearm-vr-bridge`) speak this contract.
 | Command | Effect | Reply |
 | --- | --- | --- |
 | `{"cmd":"start"}` | Start following: enable + read current angles + `following=True` | `{"ok":true,"cmd":"start","q":[7]}`; adds `"already":true` when already following; enable failure returns `{"ok":false,"error":...}` |
-| `{"cmd":"q","q":[7]}` | One frame of seven joint targets, followed per frame | `{"ok":true,"cmd":"q"}` |
+| `{"cmd":"q","q":[7],"dq":[7]}` | One frame of seven joint targets (`"dq"` optional finite velocity feedforward, rad/s), followed per frame | `{"ok":true,"cmd":"q"}` |
 | `{"cmd":"hold"}` | Hold in place without switching modes (grip release / invalid input) | `{"ok":true,"cmd":"hold","measured":bool}` |
 | `{"cmd":"state"}` | Read-only fresh measured joint feedback + effective limits + `cmd_q` | `{"ok":true,"cmd":"state","valid":bool,"q":[7],...}` |
 | `{"cmd":"latch"}` | Hold in place (`movej` to current measured angles) | `{"ok":true,"cmd":"latch"}` |
@@ -369,21 +369,28 @@ default to motor-tier graded gains `kp = [160, 180, 100, 90, 50, 50, 50]` and
 `kd = [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0]` (within Damiao MIT frame bounds
 `kp <= 500`, `kd <= 5`), matching the higher inertia and torque rating of the
 proximal joints (J1–J4) while keeping the wrist joints (J5–J7) overdamped.
-`arm_follow_server_stm32.py` does not apply Follow-side velocity/acceleration
-slew limiting or active damping: targets pass through directly at full speed
-under STM32 firmware limiting, while preserving joint-limit clamping, sticky
-rest hold (`_sticky_hold`), grip-release `hold` (zero `dq`), 200 Hz resend, and
-the `0.25 s` idle watchdog.
+`arm_follow_server_stm32.py` does not apply Follow-side position/velocity/acceleration
+slew limiting or active feedback damping: targets `q` pass through directly at
+full speed under STM32 firmware limiting, while preserving joint-limit clamping,
+sticky rest hold (`_sticky_hold`), grip-release `hold` (zero `dq`), 200 Hz resend,
+and the `0.25 s` idle watchdog.
 
 For `jf` / `js` / `mit`, incoming `q` frames update the active clamped target
 immediately and are resent by a background thread at `--stream-hz` (default
-200 Hz, `stream_hz` in `follow.yaml`) with `dq = [0.0] * 7`, keeping the stream
-alive without Follow-side velocity shaping (and arrival `follow_command`
-telemetry records `upstream_ts_mono_ns` when provided so TCP transport latency
-can be isolated). `j` keeps one frame per command because `MOVE_J` replans its
-S-curve. Re-sending stops after 0.25 s without a new `q`/`hold`, clearing
-pending targets and re-anchoring to measured angles on recovery so the firmware
-watchdog fails soft cleanly and stale pre-dropout targets are never replayed.
+200 Hz, `stream_hz` in `follow.yaml`). Because the firmware passes `dq_cmd`
+directly into the MIT damping term without differentiating `q`, `jf` and `js`
+forward lightweight velocity feedforward `dq` (explicit `"dq"` from teleop
+`arm._command_velocity`, or a causal finite-difference fallback when omitted,
+clamped to firmware `jf_vel_max` and zeroed on outward joint-limit clamps,
+sticky rest hold, `hold`, and stall keepalive). If no new `q` frame arrives for
+`25 ms`, `dq` decays exponentially (`τ = 15 ms`) back to `0` so packet gaps do
+not keep pushing. Arrival `follow_command` telemetry records
+`upstream_ts_mono_ns` when provided (and non-zero `dq`) so transport latency and
+feedforward can be inspected. `j` keeps one frame per command because `MOVE_J`
+replans its S-curve. Re-sending stops after 0.25 s without a new `q`/`hold`,
+clearing pending targets and feedforward state and re-anchoring to measured
+angles on recovery so the firmware watchdog fails soft cleanly and stale
+pre-dropout targets are never replayed.
 
 Note: **the serial port is exclusive**. Do not run `cat /dev/ttyACM0` or leave
 another serial tool holding the port while the service runs.

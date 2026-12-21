@@ -255,14 +255,23 @@ class Stm32FollowGainsTests(unittest.TestCase):
         try:
             self.assertTrue(srv.handle({"cmd": "start"})["ok"])
             self.assertTrue(
-                srv.handle({"cmd": "q", "q": [0.0, 1.5, 0.0, 0.95, 0.0, 0.0, 0.0],
-                            "seq": 42, "ts_mono_ns": 1234567890})["ok"]
+                srv.handle({
+                    "cmd": "q",
+                    "q": [0.0, 1.5, 0.0, 0.95, 0.0, 0.0, 0.0],
+                    "dq": [0.0, 2.0, 0.0, 1.5, 25.0, 0.0, 0.0],
+                    "seq": 42,
+                    "ts_mono_ns": 1234567890,
+                })["ok"]
             )
             sent_q, sent_dq, _, _ = fake_arm.joint_follow_stream.call_args[0]
             self.assertEqual(sent_q[1], 1.5)
             # J4 upper limit (0.593412) is still clamped in full-speed mode.
             self.assertAlmostEqual(sent_q[3], 0.593412, places=6)
-            self.assertEqual(sent_dq, [0.0] * 7)
+            self.assertEqual(sent_dq[1], 2.0)
+            # Outward velocity into the clamped J4 upper limit is zeroed.
+            self.assertEqual(sent_dq[3], 0.0)
+            # J5 velocity is clamped to firmware FW_JF_VEL_MAX[4] (20.944 rad/s).
+            self.assertEqual(sent_dq[4], srv.FW_JF_VEL_MAX[4])
 
             fake_arm.measured_state.return_value = {"valid": True, "q": [0.1] * 7}
             fake_arm.joint_follow_stream.reset_mock()
@@ -291,6 +300,9 @@ class Stm32FollowGainsTests(unittest.TestCase):
         self.assertGreaterEqual(len(arrivals), 1)
         self.assertEqual((arrivals[0].get("meta") or {}).get("upstream_ts_mono_ns"), 1234567890)
         self.assertTrue((arrivals[0].get("meta") or {}).get("clamped"))
+        self.assertEqual((arrivals[0].get("meta") or {}).get("dq")[1], 2.0)
+        self.assertEqual((arrivals[0].get("meta") or {}).get("dq")[3], 0.0)
+        self.assertEqual((arrivals[0].get("meta") or {}).get("dq")[4], 20.944)
 
     def test_true_mid_stroke_packet_drop_watchdog_and_recovery_without_stale_replay(self):
         class _FakeClock:
@@ -323,7 +335,9 @@ class Stm32FollowGainsTests(unittest.TestCase):
         v_sub = 2.5
         pre_drop_target = 0.0
         next_60 = 1.0 / 60.0
+        arrival_count = 0
         watchdog_tripped_t = None
+        dropout_dq_j2 = []
 
         for step in range(1, 140):
             clock.now = 100.0 + step * dt
@@ -332,16 +346,29 @@ class Stm32FollowGainsTests(unittest.TestCase):
                 if t_rel >= next_60 - 1e-9:
                     pre_drop_target = v_sub * next_60
                     next_60 += 1.0 / 60.0
+                    arrival_count += 1
                     self.assertTrue(
                         server.handle({"cmd": "q", "q": [0.0, pre_drop_target, 0.0, 0.0, 0.0, 0.0, 0.0]})["ok"]
                     )
+                    if arrival_count == 1:
+                        self.assertEqual(dispatched[-1][2], [0.0] * 7)
+                    else:
+                        self.assertAlmostEqual(dispatched[-1][2][1], v_sub, delta=0.45)
             else:
                 did_tick, _ = server._stream_tick(clock.now, resampled=True)
                 if did_tick:
                     self.assertEqual(dispatched[-1][1][1], pre_drop_target)
-                    self.assertEqual(dispatched[-1][2], [0.0] * 7)
+                    dq_j2 = dispatched[-1][2][1]
+                    self.assertGreaterEqual(dq_j2, 0.0)
+                    self.assertLessEqual(dq_j2, v_sub + 0.45)
+                    dropout_dq_j2.append(dq_j2)
                 elif watchdog_tripped_t is None:
                     watchdog_tripped_t = t_rel
+
+        self.assertGreater(len(dropout_dq_j2), 5)
+        for prev_v, cur_v in zip(dropout_dq_j2, dropout_dq_j2[1:]):
+            self.assertLessEqual(cur_v, prev_v + 1e-9)
+        self.assertEqual(dropout_dq_j2[-1], 0.0)
 
         self.assertIsNotNone(watchdog_tripped_t)
         self.assertGreaterEqual(watchdog_tripped_t, drop_t + server.STREAM_IDLE_TIMEOUT - 1e-6)
@@ -358,6 +385,7 @@ class Stm32FollowGainsTests(unittest.TestCase):
         self.assertEqual(server._q_cmd[1], 0.42)
         self.assertTrue(server.handle({"cmd": "q", "q": [0.0, 0.44, 0.0, 0.0, 0.0, 0.0, 0.0]})["ok"])
         self.assertEqual(dispatched[-1][1][1], 0.44)
+        self.assertEqual(dispatched[-1][2], [0.0] * 7)
 
         # Force a second blackout timeout, then recover directly via a new q command without start.
         clock.now += 0.35
@@ -369,6 +397,95 @@ class Stm32FollowGainsTests(unittest.TestCase):
         dispatched.clear()
         self.assertTrue(server.handle({"cmd": "q", "q": [0.0, 0.40, 0.0, 0.0, 0.0, 0.0, 0.0]})["ok"])
         self.assertEqual(dispatched[0][1][1], 0.40)
+        self.assertEqual(dispatched[0][2], [0.0] * 7)
+
+    def test_dq_feedforward_eliminates_steady_state_pd_velocity_lag(self):
+        class _FakeClock:
+            def __init__(self):
+                self.now = 10.0
+            def monotonic(self):
+                return self.now
+            def time(self):
+                return 1000.0 + self.now
+
+        def run_ramp(joint_idx: int, inertia: float, b_visc: float, tau_max: float,
+                     use_server_ff: bool) -> tuple[float, float]:
+            clock = _FakeClock()
+            fake_arm = _make_fake_arm()
+            q_init = -1.5 if joint_idx == 3 else 0.0
+            fake_arm.get_q.return_value = [q_init if i == joint_idx else 0.0 for i in range(7)]
+            latest_cmd = {"q": q_init, "dq": 0.0, "kp": 0.0, "kd": 0.0}
+
+            def cap_jf(q7, dq7, kp7, kd7):
+                latest_cmd["q"] = q7[joint_idx]
+                latest_cmd["dq"] = dq7[joint_idx] if use_server_ff else 0.0
+                latest_cmd["kp"] = kp7[joint_idx]
+                latest_cmd["kd"] = kd7[joint_idx]
+
+            fake_arm.joint_follow_stream.side_effect = cap_jf
+            cls = _load_stm32_server_class(Stm32Arm=lambda *a, **kw: fake_arm, time=clock)
+            srv = cls("/dev/fake0", mode="jf", stream_hz=200.0)
+            srv._ensure_stream_thread = lambda: None
+            srv.handle({"cmd": "start"})
+
+            fw_dt = 1.0 / 300.0
+            fw_vmax = srv.FW_JF_VEL_MAX[joint_idx]
+            q_meas = q_init
+            dq_meas = 0.0
+            fw_q_ref = q_init
+            v_cmd = 3.0
+            t_ramp_end = 0.55
+            next_up = 0.0
+            next_200 = 0.0
+            cruise_lags_ms = []
+            stop_target = q_init + v_cmd * t_ramp_end
+            post_stop = []
+
+            for k in range(1, 360):
+                t_rel = k * fw_dt
+                clock.now = 10.0 + t_rel
+                if t_rel >= next_up - 1e-9:
+                    if t_rel <= t_ramp_end:
+                        q_t = q_init + v_cmd * t_rel
+                        dq_t = v_cmd
+                    else:
+                        q_t = stop_target
+                        dq_t = 0.0
+                    q_msg = [0.0] * 7
+                    dq_msg = [0.0] * 7
+                    q_msg[joint_idx] = q_t
+                    dq_msg[joint_idx] = dq_t
+                    srv.handle({"cmd": "q", "q": q_msg, "dq": dq_msg})
+                    next_up += 1.0 / 60.0
+                elif t_rel >= next_200 - 1e-9:
+                    srv._stream_tick(clock.now, resampled=True)
+                    next_200 += 1.0 / 200.0
+
+                max_step = fw_vmax * fw_dt
+                fw_q_ref += max(-max_step, min(max_step, latest_cmd["q"] - fw_q_ref))
+                dq_s = max(-fw_vmax, min(fw_vmax, latest_cmd["dq"]))
+                for _ in range(4):
+                    sdt = fw_dt / 4.0
+                    tau = latest_cmd["kp"] * (fw_q_ref - q_meas) + latest_cmd["kd"] * (dq_s - dq_meas)
+                    tau = max(-tau_max, min(tau_max, tau))
+                    dq_meas += ((tau - b_visc * dq_meas) / inertia) * sdt
+                    q_meas += dq_meas * sdt
+
+                if 0.25 <= t_rel <= 0.50:
+                    cruise_lags_ms.append(((latest_cmd["q"] - q_meas) / v_cmd) * 1000.0)
+                if t_rel >= t_ramp_end + 0.35:
+                    post_stop.append(abs(q_meas - stop_target))
+
+            srv.request_shutdown()
+            return sum(cruise_lags_ms) / len(cruise_lags_ms), max(post_stop)
+
+        # J4 (kp=90, kd=4.0 -> kd/kp = 44.4 ms) and J5 (kp=50, kd=2.0 -> kd/kp = 40.0 ms).
+        for j_idx, inertia, b_visc, tau_max in ((3, 0.14, 0.10, 40.0), (4, 0.015, 0.02, 12.5)):
+            lag_zero, _ = run_ramp(j_idx, inertia, b_visc, tau_max, use_server_ff=False)
+            lag_ff, settle_err_ff = run_ramp(j_idx, inertia, b_visc, tau_max, use_server_ff=True)
+            self.assertGreater(lag_zero, 38.0)
+            self.assertLess(lag_ff, 10.0)
+            self.assertLess(settle_err_ff, 0.03)
 
 
 if __name__ == "__main__":

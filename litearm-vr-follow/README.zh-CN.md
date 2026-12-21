@@ -218,7 +218,7 @@ TCP，一行一条 JSON（`\n` 分隔）。上游（`litearm-vr-teleop` 的 `rea
 | 命令 | 作用 | 回包 |
 | --- | --- | --- |
 | `{"cmd":"start"}` | 开始跟随：使能 + 读当前角 + `following=True` | `{"ok":true,"cmd":"start","q":[7]}`；已在跟随则多一个 `"already":true`；使能失败 `{"ok":false,"error":…}` |
-| `{"cmd":"q","q":[7]}` | 一帧 7 关节角目标，逐帧跟随 | `{"ok":true,"cmd":"q"}` |
+| `{"cmd":"q","q":[7],"dq":[7]}` | 一帧 7 关节角目标（`"dq"` 可选，7 个有限速度前馈 rad/s），逐帧跟随 | `{"ok":true,"cmd":"q"}` |
 | `{"cmd":"hold"}` | 不切模式就地保持（松开 grip / 输入失效） | `{"ok":true,"cmd":"hold","measured":bool}` |
 | `{"cmd":"state"}` | 只读查询实测关节角、生效限位与当前 `cmd_q` | `{"ok":true,"cmd":"state","valid":bool,"q":[7],…}` |
 | `{"cmd":"latch"}` | 就地持位（`movej` 到当前实测角） | `{"ok":true,"cmd":"latch"}` |
@@ -281,9 +281,9 @@ sdk 版依赖 `pylitearm`（走 `can0`）。`run_sdk_server.sh` 里有一段对 
 ./run_sdk_server.sh  --dry-run                                # 无硬件验协议
 ```
 
-`--mode` 四选一，对应固件的四种跟随方式：`jf`（joint follow，**默认**）/ `js` / `j` / `mit`。STM32 版在 `jf` 与 `mit` 模式下默认按关节电机等级与惯量分级设置 `kp = [160, 180, 100, 90, 50, 50, 50]`、`kd = [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0]`（处于达妙 MIT 帧 `kp <= 500`、`kd <= 5` 量程内），提高前四轴高速急停收敛刚度与阻尼，同时保持腕部三轴过阻尼。`arm_follow_server_stm32.py` 已移除 Follow 侧速度/加速度 slew 限幅与主动阻尼：目标角始终全速透传、交由 STM32 固件统一限幅，同时始终保留关节限位 clamp、静止保持（`_sticky_hold`）、松手 `hold`（`dq = 0`）、200 Hz 重发与 `0.25 s` 断连超时保护。
+`--mode` 四选一，对应固件的四种跟随方式：`jf`（joint follow，**默认**）/ `js` / `j` / `mit`。STM32 版在 `jf` 与 `mit` 模式下默认按关节电机等级与惯量分级设置 `kp = [160, 180, 100, 90, 50, 50, 50]`、`kd = [5.0, 5.0, 4.5, 4.0, 2.0, 2.0, 2.0]`（处于达妙 MIT 帧 `kp <= 500`、`kd <= 5` 量程内），提高前四轴高速急停收敛刚度与阻尼，同时保持腕部三轴过阻尼。`arm_follow_server_stm32.py` 已移除 Follow 侧位置/速度/加速度 slew 限幅与主动反馈阻尼：目标角 `q` 始终全速透传、交由 STM32 固件统一限幅，同时始终保留关节限位 clamp、静止保持（`_sticky_hold`）、松手 `hold`（`dq = 0`）、200 Hz 重发与 `0.25 s` 断连超时保护。
 
-`jf` / `js` / `mit` 下，收到的 `q` 帧会立即更新经限位 clamp 后的目标角，并由后台线程按 `--stream-hz`（默认 200 Hz，对应 `follow.yaml` 的 `stream_hz`）以 `dq = [0.0] * 7` 持续重发（到达拍的 `follow_command` 遥测仍保留上游 `upstream_ts_mono_ns`，便于定位 TCP 传输延迟）。`j` 模式保持「收到一帧发一帧」（`MOVE_J` 每帧重规划 S 曲线）。超过 `0.25 s` 没有新的 `q`/`hold` 命令就停止重发并清空待追目标，让固件看门狗 fail-soft 持位，且恢复后从实测角重锚、不重放断流前的陈旧目标。
+`jf` / `js` / `mit` 下，收到的 `q` 帧会立即更新经限位 clamp 后的目标角，并由后台线程按 `--stream-hz`（默认 200 Hz，对应 `follow.yaml` 的 `stream_hz`）持续重发。由于固件直接将 `dq_cmd` 送入 MIT 阻尼项而不对 `q` 求导，`jf` / `js` 会透传轻量速度前馈 `dq`（优先取上游 teleop 下发的可选 `"dq"`，缺省时用有界因果差分兜底，按固件 `jf_vel_max` 限幅，并在关节限位外推、静止保持、`hold` 及停顿 keepalive 时置零）；超过 `25 ms` 未收到新 `q` 帧时，`dq` 按时间常数 `τ = 15 ms` 指数衰减至 `0`，避免丢包期间继续外推。到达拍的 `follow_command` 遥测仍保留上游 `upstream_ts_mono_ns`（以及非零 `dq`），便于定位 TCP 传输延迟与前馈效果。`j` 模式保持「收到一帧发一帧」（`MOVE_J` 每帧重规划 S 曲线）。超过 `0.25 s` 没有新的 `q`/`hold` 命令就停止重发并清空待追目标与前馈状态，让固件看门狗 fail-soft 持位，且恢复后从实测角重锚、不重放断流前的陈旧目标。
 
 ⚠️ **串口独占**：跑服务时别同时 `cat /dev/ttyACM0`，或用别的串口工具占着串口。
 

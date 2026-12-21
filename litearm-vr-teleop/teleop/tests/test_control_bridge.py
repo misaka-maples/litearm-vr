@@ -113,6 +113,7 @@ class FakeReal:
         self.starts = []
         self.holds = []
         self.commands = []
+        self.velocities = []
         self.requests = []
         self.ready = True
         self.error = None
@@ -136,8 +137,9 @@ class FakeReal:
     def hold(self, side):
         self.holds.append(side)
 
-    def send_q(self, side, q):
+    def send_q(self, side, q, dq=None):
         self.commands.append((side, list(q)))
+        self.velocities.append((side, None if dq is None else list(dq)))
 
     def movej(self, *args):
         raise AssertionError("input must never automatically movej")
@@ -491,6 +493,93 @@ class ControlBridgeTest(unittest.TestCase):
         self.assertEqual([item[0] for item in order], ["frame", "frame", "tick"])
         self.assertEqual([item[1] for item in order[:2]], [0.12, 0.18])
         self.assertGreaterEqual(order[2][2], order[1][2])
+
+    def test_forwards_command_velocity_and_keepalive_zeros_dq(self):
+        # Complete start handshake and set active command velocity on FakeArm.
+        self.feed()
+        self.assertTrue(self.bridge._engaged["right"])
+        expected_vel = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7]
+        self.sim.arm._command_velocity = np.array(expected_vel, dtype=float)
+        self.tick()
+        self.assertEqual(self.real.commands[-1], ("right", [0.1] * 7))
+        self.assertEqual(self.real.velocities[-1], ("right", expected_vel))
+
+        # Legacy 2-argument send_q stubs keep working without error.
+        legacy_calls = []
+
+        class _LegacyReal:
+            def send_q(self, side, q):
+                legacy_calls.append((side, list(q)))
+
+        orig_real = self.bridge._real
+        self.bridge._real = _LegacyReal()
+        try:
+            self.bridge._send_real([0.2] * 7)
+        finally:
+            self.bridge._real = orig_real
+        self.assertEqual(legacy_calls, [("right", [0.2] * 7)])
+
+        # Verify RealArmClient wire JSON includes finite dq, omits dq when None/invalid,
+        # and sends dq=[0.0]*7 on control-loop stall keepalive packets.
+        import json as _json
+        import threading as _threading
+        import time as _time
+
+        client_path = Path(__file__).resolve().parents[1] / "scripts" / "real_arm_client.py"
+        spec = importlib.util.spec_from_file_location("real_arm_client_dq_test", client_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        sent_msgs = []
+        client = mod.RealArmClient.__new__(mod.RealArmClient)
+        client._joint_pub = None
+        client._arm_id = "armA"
+        client._cmd_seq = {"left": 0, "right": 0}
+        client._lock = _threading.Lock()
+        client._send_hz = 100.0
+        client._last_send = {"left": 0.0, "right": 0.0}
+        client._last_q = {"left": None, "right": None}
+        client._last_q_time = {"left": 0.0, "right": 0.0}
+        client._holding = {"left": False, "right": False}
+        client._started = {"left": False, "right": True}
+        client._command_error = {"left": None, "right": None}
+        client._request_seq = 0
+        client._last_request = {"left": 0.0, "right": 0.0}
+        client._pending = {"left": {}, "right": {}}
+        client._stop = _threading.Event()
+        client._state_requests = {"left": _threading.Event(), "right": _threading.Event()}
+        client._connect = lambda _side: object()
+        client._drop = lambda _side, _sock: None
+        client._send = lambda _side, msg: (sent_msgs.append(_json.loads(_json.dumps(msg))), True)[1]
+
+        client.send_q("right", [0.1] * 7, expected_vel)
+        self.assertEqual(sent_msgs[-1]["dq"], expected_vel)
+
+        client._last_send["right"] = 0.0
+        client.send_q("right", [0.2] * 7, None)
+        self.assertNotIn("dq", sent_msgs[-1])
+
+        client._last_send["right"] = 0.0
+        client.send_q("right", [0.3] * 7, [float("nan")] * 7)
+        self.assertNotIn("dq", sent_msgs[-1])
+
+        # Trigger one stall-keepalive pass in _request_loop.
+        client._last_q["right"] = [0.3] * 7
+        client._last_q_time["right"] = _time.time() - 0.1
+        orig_send = client._send
+
+        def stop_after_keepalive(side, msg):
+            ok = orig_send(side, msg)
+            if msg.get("keepalive"):
+                client._stop.set()
+            return ok
+
+        client._send = stop_after_keepalive
+        client._state_requests["right"].set()
+        client._request_loop("right")
+        keepalives = [m for m in sent_msgs if m.get("keepalive")]
+        self.assertEqual(len(keepalives), 1)
+        self.assertEqual(keepalives[0]["dq"], [0.0] * 7)
 
 
 if __name__ == "__main__":

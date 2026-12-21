@@ -510,7 +510,16 @@ class TeleopBridge:
             arm = arms[side]
             is_homing = getattr(arm, "is_homing", lambda: False)()
             if (self._engaged[side] and arm._active) or is_homing:
-                self._real.send_q(side, positions[index*7:(index+1)*7])
+                q_slice = positions[index*7:(index+1)*7]
+                raw_vel = getattr(arm, "_command_velocity", None)
+                if raw_vel is not None:
+                    try:
+                        dq_list = [float(x) for x in raw_vel]
+                        self._real.send_q(side, q_slice, dq_list)
+                        continue
+                    except TypeError:
+                        pass
+                self._real.send_q(side, q_slice)
 
 
 async def _control_loop(bridge):

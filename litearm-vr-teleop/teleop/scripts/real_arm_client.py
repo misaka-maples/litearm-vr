@@ -8,7 +8,7 @@
 协议（与 arm_follow_server_stm32.py / arm_follow_server_sdk.py 完全一致）：
   {"cmd":"start"}       开始跟随
   {"cmd":"hold"}        撤回目标、停止追踪并清保活（不切模式）
-  {"cmd":"q","q":[7]}   一帧 7 关节角目标（逐帧跟随）
+  {"cmd":"q","q":[7],"dq":[7]}   一帧 7 关节角目标（dq 可选，单位 rad/s）
 
 真机服务对每条命令都会回一行 JSON 响应；本客户端在后台线程解析实测反馈并读空响应，
 避免响应堆积在 TCP 缓冲里最终堵住真机服务的 sendall（那会导致真机卡死）。
@@ -202,25 +202,36 @@ class RealArmClient:
         self._emit_sim_cmd(side, None, valid=False,
                            state="hold" if ok else "disconnected")
 
-    def send_q(self, side, q7):
+    def send_q(self, side, q7, dq7=None):
         now = time.time()
         if now - self._last_send[side] < 1.0 / self._send_hz:
             return  # 限流：关节角命令不超过 send_hz，避免串口拥塞
         self._last_send[side] = now
         ts_mono_ns = time.monotonic_ns()
         q = [round(float(x), 6) for x in q7]
+        dq = None
+        if dq7 is not None:
+            try:
+                parsed = [round(float(x), 6) for x in dq7]
+                if len(parsed) == 7 and all(math.isfinite(x) for x in parsed):
+                    dq = parsed
+            except (TypeError, ValueError):
+                dq = None
         seq = self._next_sim_cmd_seq(side)
         with self._lock:
             # 有目标在流 = 不再持位。否则 20 Hz 的 hold 保活与 q 流交替下发：
             # 服务端每帧 q 会清 _holding，随后的 hold 看到 _holding=False 就拿
-            # **实测角** 重置 slew 目标，把回零/任意非 start 触发的 q 流一路拉回
+            # **实测角** 重置目标，把回零/任意非 start 触发的 q 流一路拉回
             # 实测位（A 键时真机不动的根因）。只有显式 hold()/start() 才改这个状态。
             self._holding[side] = False
             self._last_q[side] = q
             self._last_q_time[side] = now
-        ok = self._send(side, {"cmd": "q", "q": q, "seq": seq,
-                               "ts_mono_ns": ts_mono_ns,
-                               "arm": side, "arm_id": self._arm_id})
+        msg = {"cmd": "q", "q": q, "seq": seq,
+               "ts_mono_ns": ts_mono_ns,
+               "arm": side, "arm_id": self._arm_id}
+        if dq is not None:
+            msg["dq"] = dq
+        ok = self._send(side, msg)
         self._emit_sim_cmd(
             side, q, valid=ok,
             state="ok" if ok else "send_failed",
@@ -275,11 +286,12 @@ class RealArmClient:
                 # 固件 joint_follow 的命令看门狗 100 ms，跳闸即切 fail-soft
                 # 持位（kp=mit_kp×0.6、τ=0），与跟随帧（kp=50、重力前馈）
                 # 来回切换会让臂剧烈抖动。控制环若偶发卡顿 >40 ms，就由本
-                # 线程用最后一帧目标补发保活 —— 目标不变，伺服原地保持，
+                # 线程用最后一帧目标补发保活（dq=0）—— 目标不变，伺服原地保持，
                 # 不产生任何额外运动。
                 ts_mono_ns = time.monotonic_ns()
                 seq = self._next_sim_cmd_seq(side)
-                ok = self._send(side, {"cmd": "q", "q": last_q, "seq": seq,
+                ok = self._send(side, {"cmd": "q", "q": last_q, "dq": [0.0] * 7,
+                                       "seq": seq,
                                        "ts_mono_ns": ts_mono_ns, "keepalive": True,
                                        "arm": side, "arm_id": self._arm_id})
                 self._last_q_time[side] = time.time()

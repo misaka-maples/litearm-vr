@@ -4,8 +4,9 @@
 
 Verifies:
   1. After receiving a q command, jf frames are resent at stream_hz carrying the
-     full-speed clamped target (q7 == target, dq7 == [0.0]*7) and follow_command
-     telemetry records both arrival and resampled frames;
+     full-speed clamped target (q7 == target, dq7 starts at 0 on first static
+     frame or carries bounded velocity feedforward that decays when stale) and
+     follow_command telemetry records both arrival and resampled frames;
   2. Stopping input beyond STREAM_IDLE_TIMEOUT (0.25 s) stops resending so the
      STM32 0.1 s watchdog fails soft;
   3. hold keeps sending keepalive frames with zero dq without active telemetry;
@@ -197,6 +198,55 @@ class StreamRateTest(unittest.TestCase):
         n = len(self.srv._arm.sent)
         time.sleep(0.1)
         self.assertEqual(len(self.srv._arm.sent), n)
+
+    def test_explicit_dq_feedforward_decays_when_stale_and_zeros_on_hold(self):
+        srv = self.cls(port=None, mode="jf", stream_hz=200.0)
+        self.addCleanup(srv.request_shutdown)
+        srv.handle({"cmd": "start"})
+        srv._stop_stream()
+
+        bad_nan = srv.handle({"cmd": "q", "q": [0.1] * 7, "dq": [float("nan")] * 7})
+        self.assertFalse(bad_nan["ok"])
+        bad_len = srv.handle({"cmd": "q", "q": [0.1] * 7, "dq": [0.5] * 6})
+        self.assertFalse(bad_len["ok"])
+
+        raw_dq = [10.0, -2.0, 0.0, 1.5, 30.0, 0.0, -0.5]
+        resp = srv.handle({"cmd": "q", "q": [0.2] * 7, "dq": raw_dq})
+        self.assertTrue(resp["ok"])
+        expected_dq = [
+            srv.FW_JF_VEL_MAX[0], -2.0, 0.0, 1.5,
+            srv.FW_JF_VEL_MAX[4], 0.0, -0.5,
+        ]
+        # Arrival frame (plus stop background resend thread right away for deterministic ticks).
+        srv._stop_stream()
+        srv._stream_stop.clear()
+        self.assertTrue(srv._arm.sent)
+        for got, exp in zip(srv._arm.sent[0][3], expected_dq):
+            self.assertAlmostEqual(got, exp, places=6)
+
+        t0 = srv._last_cmd_t
+        srv._arm.sent.clear()
+
+        did_fresh, err_fresh = srv._stream_tick(t0 + srv.DQ_STALE_AGE - 0.005)
+        self.assertTrue(did_fresh and err_fresh is None)
+        for got, exp in zip(srv._arm.sent[-1][3], expected_dq):
+            self.assertAlmostEqual(got, exp, places=6)
+
+        did_decay, err_decay = srv._stream_tick(t0 + srv.DQ_STALE_AGE + srv.DQ_DECAY_TAU)
+        self.assertTrue(did_decay and err_decay is None)
+        scale_1tau = math.exp(-1.0)
+        for got, exp in zip(srv._arm.sent[-1][3], expected_dq):
+            self.assertAlmostEqual(got, exp * scale_1tau, places=5)
+
+        did_zero, err_zero = srv._stream_tick(t0 + srv.DQ_STALE_AGE + 0.12)
+        self.assertTrue(did_zero and err_zero is None)
+        self.assertEqual(srv._arm.sent[-1][3], [0.0] * 7)
+
+        srv.handle({"cmd": "hold"})
+        srv._arm.sent.clear()
+        did_hold, err_hold = srv._stream_tick(srv._last_cmd_t + 0.005)
+        self.assertTrue(did_hold and err_hold is None)
+        self.assertEqual(srv._arm.sent[-1][3], [0.0] * 7)
 
 
 if __name__ == "__main__":
