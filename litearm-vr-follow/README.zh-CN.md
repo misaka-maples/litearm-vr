@@ -127,9 +127,14 @@ limp（不使能、不发帧），收到第一个目标才按需 re-enable。要
 **绝不静默停流**：母线静默 ~100ms 电机即自锁成 0xD 通信丢失故障（之后既读不到反馈也收不了命令）。
 所以掉线 / 过温 / 电机故障的出口都是**发零增益帧**（不是不发）—— 与 C++ 的 `safe_stop()` 同一条理由。
 
-依赖 `litegrip` SDK（脚本把 `~/sl/litegrip-python/src` 加进 `sys.path`，可用 `LITEGRIP_SDK`
-覆盖；装了包则无需设置）。SDK 需 JSON 标定文件描述行程，默认出厂标定；本机实测的标定要显式
-给出（`--calib PATH` / `--mount normal|reverse` / 环境变量 `LITEGRIP_CALIB`），**未标定会拒绝移动**。
+依赖 `litegrip` SDK：仓库随包携带 `vendor/litegrip`（litegrip-python
+`test/device-validation-20261125` @ `e206ea6`，来源与树哈希见其 `VENDORED.md`），默认就用它；
+`LITEGRIP_SDK` 可覆盖成别的源码树，两者都没有才回落到已安装的包。新版 SDK 删掉了 1.x 的
+`LiteGrip.send_mit_frame` / `LiteGrip.poll` / `litegrip.teleop.rad_to_openness`，由同目录的
+`litegrip_compat.py` 补回（**SDK 逐字节不改**，换版本只动这一层，见
+`docs/gripper-sdk-compat.md`）。SDK 需 JSON 标定文件描述
+行程，默认出厂标定；本机实测的标定要显式给出（`--calib PATH` / `--mount normal|reverse` /
+环境变量 `LITEGRIP_CALIB`），**未标定会拒绝移动**。
 
 ⚠️ 夹爪 CAN 需先 up（1Mbps classic）：`sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up`
 

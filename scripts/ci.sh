@@ -43,6 +43,7 @@ run_follow() {
     python test_measured_state.py
     python test_sticky_hold.py
     python test_follow_stream.py
+    python test_litegrip_compat.py
     python test_joint_telemetry_follow.py
     python test_stm32_follow_gains.py
   )

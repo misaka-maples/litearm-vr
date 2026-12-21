@@ -175,9 +175,15 @@ feedback nor accept commands). Therefore every exit path (disconnect,
 over-temperature, motor fault) sends **zero-gain frames** (not silence), for the
 same reason as the C++ `safe_stop()`.
 
-Depends on the `litegrip` SDK (the script adds `~/sl/litegrip-python/src` to
-`sys.path`; override with `LITEGRIP_SDK`; an installed package needs no
-setting). The SDK needs a JSON calibration file describing the travel; the
+Depends on the `litegrip` SDK. The repository ships `vendor/litegrip`
+(litegrip-python `test/device-validation-20261125` @ `e206ea6`; provenance and
+tree hash in its `VENDORED.md`) and uses it by default; `LITEGRIP_SDK` can point
+at another source tree, and only when neither exists does it fall back to an
+installed package. That SDK line removed the 1.x `LiteGrip.send_mit_frame` /
+`LiteGrip.poll` / `litegrip.teleop.rad_to_openness`; `litegrip_compat.py`
+restores them **without editing the SDK** — a new SDK version only touches that
+layer (see `docs/gripper-sdk-compat.md`). The SDK needs a JSON calibration file
+describing the travel; the
 factory calibration is the default. A calibration measured on this machine must
 be given explicitly (`--calib PATH` / `--mount normal|reverse` / environment
 variable `LITEGRIP_CALIB`); **it refuses to move when uncalibrated**.
