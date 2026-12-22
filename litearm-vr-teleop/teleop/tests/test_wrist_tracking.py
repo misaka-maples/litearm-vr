@@ -55,8 +55,8 @@ class WristTrackingTests(unittest.TestCase):
     def test_high_rotation_keeps_tcp_and_recovers(self):
         for backend in ("pybullet", "exact"):
             with self.subTest(backend=backend):
-                lowest_j7 = self.check_replay(backend, None, 0.001, 45.0)
-                self.assertLess(lowest_j7, HARDWARE_LOWER[6] + np.deg2rad(0.1))
+                highest_j7 = self.check_replay(backend, None, 0.001, 45.0)
+                self.assertGreater(highest_j7, HARDWARE_UPPER[6] - np.deg2rad(0.1))
 
     def test_high_rotation_keeps_offset_tcp(self):
         self.check_replay("pybullet", [0.0, 0.0, 0.18], 0.0015, 30.0)
@@ -85,7 +85,7 @@ class WristTrackingTests(unittest.TestCase):
         self.assertLessEqual(np.max(np.abs(velocities[pure_rotation])),
                              cfg["wrist_max_joint_velocity"] + 1e-8)
         self.assertLessEqual(np.max(np.abs(acceleration)), cfg["max_joint_acceleration"] + 1e-7)
-        return np.min(commands[:rotation_end + 1, 6])
+        return np.max(commands[:rotation_end + 1, 6])
 
 
 if __name__ == "__main__":

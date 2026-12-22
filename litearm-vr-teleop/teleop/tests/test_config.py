@@ -25,7 +25,7 @@ from litearm_teleop.teleop_sim import (BASE_LINK_ROTATION_SIGNS, CONTROL_FRAME,
                                        CTRL_AXIS_REMAP, CTRL_TRANSLATION_REMAP,
                                        DEFAULT_TCP_OFFSET, DELTA_DEADBAND_R_IN,
                                        DELTA_DEADBAND_R_OUT, DELTA_DEADBAND_T_IN,
-                                       DELTA_DEADBAND_T_OUT,
+                                       DELTA_DEADBAND_T_OUT, DUAL_AXIS_REMAP,
                                        DUAL_TRANSLATION_REMAP_LEFT,
                                        DUAL_TRANSLATION_REMAP_RIGHT, FREQ,
                                        IK_POS_TOL, IK_ROT_TOL, MAX_JOINT_VEL,
@@ -152,6 +152,8 @@ def test_yaml_matches_constants():
                                 ROTATION_AXIS_SIGNS),
                                ("mapping.base_link_rotation_signs",
                                 sim.base_link_rotation_signs, BASE_LINK_ROTATION_SIGNS),
+                               ("mapping.dual_axis_remap", sim.dual_axis_remap,
+                                DUAL_AXIS_REMAP),
                                ("mapping.dual_translation_remap_left",
                                 sim.dual_translation_remap_left,
                                 DUAL_TRANSLATION_REMAP_LEFT),
@@ -183,6 +185,9 @@ def test_yaml_matches_constants():
     default_sim = SimConfig()
     assert default_sim.freq == FREQ and default_sim.max_joint_vel == MAX_JOINT_VEL
     assert np.array_equal(default_sim.q_home, Q_HOME)
+    assert np.array_equal(default_sim.single_q_home, SINGLE_Q_HOME)
+    assert np.array_equal(default_sim.axis_remap, CTRL_AXIS_REMAP)
+    assert np.array_equal(default_sim.dual_axis_remap, DUAL_AXIS_REMAP)
     assert np.array_equal(default_sim.dual_rotation_signs_right,
                           SIDE_CONFIG["right"]["rotation_signs"])
     assert Tuning().deadband_t_in == DELTA_DEADBAND_T_IN

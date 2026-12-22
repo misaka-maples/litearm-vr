@@ -841,6 +841,74 @@ class AnchoredTrackingTests(unittest.TestCase):
         self.assertLess(float(arm._command_q[0]), q_before_reverse - 0.15)
         self.assert_tracking(arm)
 
+    def test_upright_j5_zero_and_side_mount_world_rotation_alignment(self):
+        legacy_signs = np.diag([1.0, -1.0, -1.0])
+        rz_neg_90 = R.from_euler("z", -90.0, degrees=True).as_matrix()
+        q_legacy_exact = np.array([0.0, -0.5, 0.0, -2.1, -np.pi / 2.0, 0.0, 0.0])
+        q_legacy_157 = np.array([0.0, -0.5, 0.0, -2.1, -1.57, 0.0, 0.0])
+        expected_world_axes = np.array([
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+        ])
+
+        for dual, arm_key in ((False, "right"), (True, "left")):
+            sim = LiteArmTeleopSim(viewer="rviz", dual=dual, side=False, upright=True)
+            self.sims.append(sim)
+            arm = sim.arms()[arm_key]
+            self.assertEqual(float(arm._home[4]), 0.0)
+            np.testing.assert_allclose(
+                arm._target.rotation_map, rz_neg_90 @ legacy_signs, atol=1e-15)
+            ee_R_new = R.from_quat(arm._eef_pose()[1]).as_matrix()
+            w_new = ee_R_new @ arm._target.rotation_map
+
+            arm._set_q(q_legacy_exact)
+            ee_R_old = R.from_quat(arm._eef_pose()[1]).as_matrix()
+            w_old = ee_R_old @ legacy_signs
+            # Wrist URDF rpy entries are rounded to 1.5708 (~1.1e-5 rad tilt across J6/J7/ee).
+            np.testing.assert_allclose(w_new, w_old, atol=1e-4)
+            np.testing.assert_allclose(w_new, expected_world_axes, atol=0.05)
+
+            arm._set_q(q_legacy_157)
+            ee_R_157 = R.from_quat(arm._eef_pose()[1]).as_matrix()
+            np.testing.assert_allclose(w_new, ee_R_157 @ legacy_signs, atol=2e-3)
+
+            arm._set_q(arm._home)
+            arm.start([0.0, 0.0, 0.0], IDENTITY_QUAT, 0.0)
+            for axis_idx in range(3):
+                rotvec = np.zeros(3)
+                rotvec[axis_idx] = 0.4
+                hand_R = R.from_rotvec(rotvec).as_matrix()
+                arm.update_pose([0.0, 0.0, 0.0], R.from_matrix(hand_R).as_quat(),
+                                (axis_idx + 1) * DT)
+                _, actual_raw_R = arm._target.raw_target()
+                actual_world_delta = actual_raw_R @ ee_R_new.T
+                expected_world_delta = w_old @ hand_R @ w_old.T
+                diff = R.from_matrix(expected_world_delta @ actual_world_delta.T).magnitude()
+                self.assertLess(diff, 1e-4)
+
+        side_cases = (
+            (False, ("left",)),
+            (True, ("left", "right")),
+        )
+        expected_side_signs = {
+            "left": np.array([1.0, -1.0, -1.0]),
+            "right": np.array([-1.0, 1.0, -1.0]),
+        }
+        for dual, keys in side_cases:
+            sim = LiteArmTeleopSim(viewer="rviz", dual=dual, side=(not dual), upright=False)
+            self.sims.append(sim)
+            for arm_key in keys:
+                arm = sim.arms()[arm_key]
+                signs = expected_side_signs[arm_key]
+                np.testing.assert_array_equal(arm._axis_remap, np.eye(3))
+                np.testing.assert_array_equal(arm._rot_signs, signs)
+                ee_R = R.from_quat(arm._eef_pose()[1]).as_matrix()
+                np.testing.assert_array_equal(
+                    ee_R @ arm._target.rotation_map,
+                    ee_R @ np.diag(signs),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

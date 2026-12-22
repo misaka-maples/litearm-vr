@@ -105,17 +105,18 @@ make test         # 全部
 |---|---|
 | `robot.dual` / `robot.upright` | 双臂侧装立柱 / 双臂正装（无立柱）；都不给且 `robot.side=false` = 单臂正装 |
 | `robot.side` | 单臂侧装 = 单左臂（YAML 出厂 `true`：home/映射取双臂侧装左臂，真机走 `:9001`） |
-| `mapping.axis_remap` | 手柄→机器人旋转映射（pinv(H_R)·R·H_R 约定） |
+| `mapping.axis_remap` | 单臂/双臂正装手柄→机器人旋转映射（`Rz(-90°) @ diag(1,-1,-1)`，与 `sim.single_q_home` 的 `J5=0.0` 成对标定） |
+| `mapping.dual_axis_remap` | 水平侧装（`robot.side=true` 及 `dual=true, upright=false`）旋转映射（出厂恒等矩阵，不受正装 `J5=0.0` 补偿影响） |
 | `mapping.translation_remap` | 手柄→机器人平移映射（单臂正装基准） |
 | `mapping.dual_translation_remap_left` / `_right` | 双臂侧装平移映射（镜像协作，左右臂各自独立） |
 | `mapping.upright_translation_remap_left` / `_right` | 双臂正装平移映射（出厂＝单臂正装基准；右臂**尚未上真机标定**） |
-| `mapping.rotation_signs` | 逐轴旋转符号（俯仰 Y 与摆腕 Z 翻转，滚转 X 保持） |
+| `mapping.rotation_signs` | 正装逐轴旋转符号（出厂 `[1,1,1]`，原 `[1,-1,-1]` 已并入 `mapping.axis_remap`；侧装用 `mapping.dual_rotation_signs_left` / `_right`） |
 | `mapping.base_link_rotation_signs` | `control_frame=base_link` 专用的那组符号（**换坐标系必须换符号**） |
 | `tuning.smooth_alpha` | 自适应二阶临界阻尼低通在 60Hz 下的基础响应权重，取值 (0,1]（1.0=不平滑，出厂 0.35） |
 | `sim.max_step_rad` | 每帧单步候选增量兜底（rad，出厂 0.2，防 IK 跳变；实际物理速度/加速度由 `tracking` 约束） |
 | `exact_ik.max_joint_vel` | `--ik exact` 速度盒上限（rad/s，出厂 10.0；超出时退化为 `bounded_task_velocity` 受限阻尼跟随） |
 | `pin_ik.velocity_limit` | `--ik pin` 自己的速度上限（rad/s，出厂 1.0 = URDF 值） |
-| `sim.q_home` / `sim.single_q_home` | 双臂侧装 / 单臂正装 的初始构型（双臂正装复用后者） |
+| `sim.q_home` / `sim.single_q_home` | 双臂侧装 / 单臂正装（`J5=0.0`，与 `mapping.axis_remap` 成对标定）初始构型；双臂正装复用后者 |
 | `sim.mirror_signs` | 双臂右臂 home = 左臂 × 镜像符号 |
 | `sim.ik_pos_tol` / `sim.ik_rot_tol` | IK 收敛判定残差（m / rad） |
 | `tuning.deadband.*` | 空间滞回死区的四个阈值 m/rad（乘 `tuning.deadband_scale`） |
