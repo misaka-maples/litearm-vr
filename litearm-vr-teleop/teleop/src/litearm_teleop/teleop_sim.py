@@ -67,8 +67,8 @@ UPRIGHT_URDF_PATH = os.path.join(DUAL_URDF_DIR, "urdf", "dual_litearm_upright.ur
 #   base 侧装（绕 X 轴 −90°）后，J1 偏 −90°，使末端世界位姿保持不变
 #   （仍为 [0.487, 0.209, 0]，前方 49cm、侧 21cm、高 0），sigma_min≈0.13，限位内
 Q_HOME = np.array([-1.5708, 0.6, 0.0, -1.7, 0.0, 0.0, 0.0])
-# 单臂正装初始构型（用户指定）：二轴 -0.5、四轴 -2.1、五轴 -1.57，其余 0
-SINGLE_Q_HOME = np.array([0.0, -0.5, 0.0, -2.1, -1.57, 0.0, 0.0])
+# 单臂正装初始构型（用户指定）：二轴 -0.5、四轴 -2.1，其余 0；J5=0.0 与 CTRL_AXIS_REMAP 成对标定
+SINGLE_Q_HOME = np.array([0.0, -0.5, 0.0, -2.1, 0.0, 0.0, 0.0])
 # 双臂镜像符号：右臂 home = 左臂 home × MIRROR_SIGNS（新几何实测，镜像误差 0mm）
 # 双臂背靠背侧装（右臂 = 左臂绕立柱 Z 轴转 180°），第 2/4/6 关节符号不变，
 # 第 1/3/5/7 关节取反。
@@ -118,17 +118,18 @@ J4_ESCAPE_SPEED_SPAN = 0.07         # m/s，内收速度满门控跨度
 
 
 # ---- 遥操语义常数（实测调定，单臂正装基准 = 左臂） ----
-# 手柄→机器人旋转映射：恒等（不做轴对应）。
-# ⚠ 它**不等于**「末端绕世界轴转」。恒等 + `tgt_R = cur_R @ exp(rel_rotvec)`（右乘）
+# 手柄→机器人旋转映射（单臂/双臂正装基准，SO(3)，det=+1）。
+# ⚠ 它**不等于**「末端绕世界轴转」。`tgt_R = tcp_R0 @ M @ rel_R @ M.T`（tool 语义）
 #    的结果是末端绕**自身局部轴**转（等价 teleop-vr 的 control_frame: tool）。
 #    要绕世界轴转需要左乘 —— 见 `Tuning.control_frame`。
-# ⚠ 另：`diag(1,-1,-1)` 共轭 **完全等价** 于逐轴符号 `[1,-1,-1]`（数值验证 0.0 差），
-#    所以「翻转一根轴」与「绕某轴转 180°」在 det=+1 的那几个符号上是同一件事。
-#    若将来把 `axis_remap` 设成非恒等，`rotation_signs` 必须回到 [1,1,1]，否则修正两次。
+# ⚠ 与 `SINGLE_Q_HOME[4] = 0.0` 成对标定：旧标定 `J5 = -1.57` 时 `axis_remap = I_3`、
+#    `rotation_signs = [1,-1,-1]`（等价 `diag(1,-1,-1)` 共轭）。J5 从 `-π/2` 改为 `0.0`
+#    使工具系绕自身 Z 轴转了 `+90°`，故这里取 `Rz(-90°) @ diag(1,-1,-1)` 补偿并吸收
+#    原 `[1,-1,-1]` 符号；此时 `ROTATION_AXIS_SIGNS` 必须保持 `[1,1,1]`，否则修正两次。
 CTRL_AXIS_REMAP = np.array(
-    [[1.0, 0.0, 0.0],
-     [0.0, 1.0, 0.0],
-     [0.0, 0.0, 1.0]]
+    [[0.0, -1.0, 0.0],
+     [-1.0, 0.0, 0.0],
+     [0.0, 0.0, -1.0]]
 )
 # 平移映射（2026-08-27 实测标定，三轴一次定位）：
 # ⚠ **WebXR 参考系是右手系，前方是 −z。** W3C WebXR Device API §6.2 逐字：
@@ -146,14 +147,13 @@ CTRL_TRANSLATION_REMAP = np.array(
      [0.0, 0.0, 1.0],
      [0.0, -1.0, 0.0]]
 )
-# 逐轴旋转符号（作用在 rel_rotvec 上）。**作用在哪个系取决于 control_frame**：
+# 正装逐轴旋转符号（作用在 rel_rotvec 上）。**作用在哪个系取决于 control_frame**：
 #   control_frame="tool"（出厂）→ 分量 0/1/2 = 末端**局部** X/Y/Z 轴
 #   control_frame="base_link"  → 分量 0/1/2 = 机器人**基座** X/Y/Z 轴
 # 两个系读的是同样三个数但表达在不同系里，**一边对的镜像在另一边就是错的** ⇒
 # 换模式必须换一组符号（见 BASE_LINK_ROTATION_SIGNS）。
-# 出厂值：滚转(X)保持；俯仰(Y)与偏航(Z)方向取反（实测调定，与 teleop-vr 的
-# `tool_rotation_signs = [1,-1,-1]` 逐值相同 —— 这也独立印证了本文件是 tool 语义）。
-ROTATION_AXIS_SIGNS = np.array([1.0, -1.0, -1.0])
+# 原正装符号 `[1,-1,-1]` 已并入非恒等的 `CTRL_AXIS_REMAP`，此处必须保持 `[1,1,1]`。
+ROTATION_AXIS_SIGNS = np.array([1.0, 1.0, 1.0])
 # control_frame="base_link" 用的符号组。**初值借自 teleop-vr 的实测
 # `base_link_rotation_signs = [-1,-1,1]`，本台架尚未重测** —— 而且那边是在它自己的
 # translation_remap 对应下测的，本文件的对应不同，故它只是起点、不是结论。
@@ -178,12 +178,21 @@ SMOOTH_ALPHA = 0.35
 # 双臂侧装（水平伸出）与单臂正装（竖直）末端朝向差 90°，故平移映射需独立标定，
 # 不复用单臂的 CTRL_TRANSLATION_REMAP（那是单臂正装基准）。
 #
+# 水平侧装（单臂侧装 side=True 与双臂侧装）的 q_home 中 J5 本来就是 0.0 且在恒等
+# 矩阵下完成真机标定，因此旋转映射独立使用恒等矩阵 DUAL_AXIS_REMAP，不受正装
+# `CTRL_AXIS_REMAP` 的 J5=0 旋转补偿影响。
+#
 # 双臂侧装几何（实测 home）：两臂末端均朝世界 +x 水平伸出、+z 朝上。
 # 平移语义 rel_t = translation_remap.T @ 手柄delta，即「列=机器人轴、行=手柄轴」。
 # ⚠ 同样按**右手系**读（前方 = −z，见上面 CTRL_TRANSLATION_REMAP 的 W3C 原文）。
 #   手柄右移(+x) → 世界 ∓y；手柄上移(+y) → 世界 +z；手柄后移(+z) → 世界 −x
 #   （等价地 **手柄前推 −z → 世界 +x**，与"两臂朝 +x 水平伸出"的几何一致）。
 # 镜像协作：左右臂仅在「左右」分量镜像（右臂 y 符号与左臂相反），前后/上下相同。
+DUAL_AXIS_REMAP = np.array(
+    [[1.0, 0.0, 0.0],
+     [0.0, 1.0, 0.0],
+     [0.0, 0.0, 1.0]]
+)
 DUAL_TRANSLATION_REMAP_LEFT = np.array(
     [[0.0, -1.0, 0.0],
      [0.0, 0.0, 1.0],
@@ -197,12 +206,12 @@ DUAL_TRANSLATION_REMAP_RIGHT = np.array(
 
 SIDE_CONFIG = {
     "left": {
-        "axis_remap": CTRL_AXIS_REMAP.copy(),
+        "axis_remap": DUAL_AXIS_REMAP.copy(),
         "translation_remap": DUAL_TRANSLATION_REMAP_LEFT.copy(),
-        "rotation_signs": ROTATION_AXIS_SIGNS.copy(),
+        "rotation_signs": np.array([1.0, -1.0, -1.0]),
     },
     "right": {
-        "axis_remap": CTRL_AXIS_REMAP.copy(),
+        "axis_remap": DUAL_AXIS_REMAP.copy(),
         "translation_remap": DUAL_TRANSLATION_REMAP_RIGHT.copy(),
         # 实测：滚转(X)/摆腕(Z) 分量取反；俯仰(Y)保持
         "rotation_signs": np.array([-1.0, 1.0, -1.0]),
@@ -355,8 +364,9 @@ class SimConfig:
     `SimConfig` 管**仿真与运动学**（频率、限幅、home、轴映射、收敛容差、两个 IK
     后端的求解器参数）。配置文件 `config/teleop.yaml` 的两段就按这个划分。
 
-    轴映射逐臂取：单臂用 `axis_remap` / `translation_remap` / `rotation_signs`；
-    双臂用 `dual_*` 那四条，**不复用单臂的**（两者末端朝向差 90°，映射不同）。
+    轴映射逐臂取：正装（单臂正装与双臂正装）用 `axis_remap`；水平侧装（单臂侧装
+    与双臂侧装）用 `dual_axis_remap` + `dual_*`，**不复用正装的**（两者末端朝向
+    差 90° 且正装 `J5=0.0` 含旋转补偿）。
     这些都只在标定时才动 —— 它们是「对着真机量出来的方向对应关系」，改错不会
     报错，只会让手和臂的对应错掉。
     """
@@ -366,6 +376,7 @@ class SimConfig:
                  "q_home", "single_q_home", "mirror_signs",
                  "axis_remap", "translation_remap", "rotation_signs",
                  "base_link_rotation_signs",
+                 "dual_axis_remap",
                  "dual_translation_remap_left", "dual_translation_remap_right",
                  "dual_rotation_signs_left", "dual_rotation_signs_right",
                  "upright_translation_remap_left", "upright_translation_remap_right",
@@ -382,6 +393,7 @@ class SimConfig:
                  q_home=None, single_q_home=None, mirror_signs=None,
                  axis_remap=None, translation_remap=None, rotation_signs=None,
                  base_link_rotation_signs=None,
+                 dual_axis_remap=None,
                  dual_translation_remap_left=None, dual_translation_remap_right=None,
                  dual_rotation_signs_left=None, dual_rotation_signs_right=None,
                  upright_translation_remap_left=None,
@@ -423,6 +435,9 @@ class SimConfig:
         self.base_link_rotation_signs = _vector3(
             BASE_LINK_ROTATION_SIGNS if base_link_rotation_signs is None
             else base_link_rotation_signs, "base_link_rotation_signs")
+        self.dual_axis_remap = _matrix3(
+            DUAL_AXIS_REMAP if dual_axis_remap is None else dual_axis_remap,
+            "dual_axis_remap")
         self.dual_translation_remap_left = _matrix3(
             DUAL_TRANSLATION_REMAP_LEFT if dual_translation_remap_left is None
             else dual_translation_remap_left, "dual_translation_remap_left")
@@ -482,10 +497,10 @@ class SimConfig:
         """
         if dual and not upright:
             if name == "left":
-                return {"axis_remap": self.axis_remap.copy(),
+                return {"axis_remap": self.dual_axis_remap.copy(),
                         "translation_remap": self.dual_translation_remap_left.copy(),
                         "rotation_signs": self.dual_rotation_signs_left.copy()}
-            return {"axis_remap": self.axis_remap.copy(),
+            return {"axis_remap": self.dual_axis_remap.copy(),
                     "translation_remap": self.dual_translation_remap_right.copy(),
                     "rotation_signs": self.dual_rotation_signs_right.copy()}
         if dual and upright:
@@ -498,7 +513,7 @@ class SimConfig:
                     "rotation_signs": self.upright_rotation_signs_right.copy()}
         if side:
             # 单臂侧装 = 双臂侧装里的那只左臂（键盘/手柄槽位也是 left）
-            return {"axis_remap": self.axis_remap.copy(),
+            return {"axis_remap": self.dual_axis_remap.copy(),
                     "translation_remap": self.dual_translation_remap_left.copy(),
                     "rotation_signs": self.dual_rotation_signs_left.copy()}
         return {"axis_remap": self.axis_remap.copy(),
@@ -578,6 +593,7 @@ def sim_config_from_config(data):
         translation_remap=get(data, "mapping.translation_remap", None),
         rotation_signs=get(data, "mapping.rotation_signs", None),
         base_link_rotation_signs=get(data, "mapping.base_link_rotation_signs", None),
+        dual_axis_remap=get(data, "mapping.dual_axis_remap", None),
         dual_translation_remap_left=get(
             data, "mapping.dual_translation_remap_left", None),
         dual_translation_remap_right=get(

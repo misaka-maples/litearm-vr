@@ -158,11 +158,15 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
   `meshes/`），root 是一个无 visual 的轻量共同 link `world`，两臂以 `rpy=0 0 0`
   **正装**挂在其下、沿 ±y 分开 0.25m。
 - **镜像**：右臂 mount `rpy="0 0 3.1416"`（绕竖直轴转 180°，与侧装的 Rz(180) 同源），
-  home = `SINGLE_Q_HOME * MIRROR_SIGNS`，与左臂构成精确镜像。
-- **home/映射**：复用**单臂正装基准**——两臂均用 `CTRL_AXIS_REMAP` +
-  `CTRL_TRANSLATION_REMAP` + `ROTATION_AXIS_SIGNS`（见 `UPRIGHT_CONFIG`），
-  不复用 `SIDE_CONFIG`（那是水平侧装基准，末端朝向差 90°）。
-  ⚠ 右臂镜像映射尚未上真机标定；若手感不对，照 `SIDE_CONFIG["right"]` 的方式补符号。
+  home = `SINGLE_Q_HOME * MIRROR_SIGNS`（其中 `J5=0.0`），与左臂构成精确镜像。
+- **home/映射**：复用**单臂正装基准**——两臂均用 `CTRL_AXIS_REMAP`
+  （`Rz(-90°) @ diag(1,-1,-1)`，补偿 `SINGLE_Q_HOME` 中 `J5` 由 `-1.57` 改为 `0.0` 的
+  工具系 `+90°` 偏转并吸收原 `[1,-1,-1]` 符号）+ `CTRL_TRANSLATION_REMAP` +
+  `ROTATION_AXIS_SIGNS = [1,1,1]`（见 `UPRIGHT_CONFIG`），不复用 `SIDE_CONFIG`（那是水平侧装基准，
+  末端朝向差 90°）。
+  ⚠ 右臂镜像映射（`home_right = SINGLE_Q_HOME * MIRROR_SIGNS`，`J5=0.0`，基座
+  `rpy="0 0 3.1416"`）尚未上真机标定；若手感不对，可单独调整 `upright_rotation_signs_right`
+  而不影响单臂正装。
 - **代码路径**：与 `dual` 完全同构（单 body、14 关节、`left_`/`right_` 前缀、
   `ik_index` 0..6 / 7..13）——`LiteArmTeleopSim.__init__` 里按 `upright` 只换
   URDF 路径、映射配置与 home 三项。
@@ -171,14 +175,18 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
 
 - **WebXR 空间**：右手系，X 右 Y 上 Z 后（-Z 前）
 - **机械臂基座系**：右手系，Z 上；初始位姿下臂在 xz 平面内，末端 Z 轴≈-x
-- **VR↔基座对应**（实测调定，模块常数见 `teleop_sim.py` 的 `SIDE_CONFIG`）：
-  - `axis_remap`：旋转映射（算子约定 pinv(H_R)·R·H_R）
+- **VR↔基座对应**（实测调定，正装见 `CTRL_*` / `UPRIGHT_CONFIG`，侧装见 `SIDE_CONFIG`）：
+  - `axis_remap`（正装） / `dual_axis_remap`（侧装）：旋转映射（`tool` 语义
+    `tgt_R = tcp_R0 @ M @ rel_R @ M.T`，`M = diag(rotation_signs) @ axis_remap.T`）。
+    正装取 `[[0,-1,0],[-1,0,0],[0,0,-1]]` + `[1,1,1]` 补偿 `J5=0.0`；侧装 `q_home` 原先即
+    `J5=0.0`，独立保持 `DUAL_AXIS_REMAP = I_3` 与原符号不变。
   - `translation_remap`：平移映射（实测反解定标：手柄右移→画面右 +x、
     前推→画面深处 +y、上移→上 +z）
   - `rotation_signs`：逐轴旋转符号（rel_rotvec 分量 0/1/2 = 末端局部 X/Y/Z）：
-    俯仰(Y)与摆腕(Z)翻转，滚转(X)保持（手柄俯仰经轴映射后落在末端 Y 分量）
-  - **左右差异**：右臂 `translation_remap` 的「左右」分量与 `rotation_signs` 的
-    「俯仰/摆腕」分量符号相反（对称协作）；联调若方向不对，只调 `SIDE_CONFIG`。
+    正装已将 `[1,-1,-1]` 并入 `CTRL_AXIS_REMAP`，此处为 `[1,1,1]`；侧装左/右臂保持
+    `[1,-1,-1]` / `[-1,1,-1]`（俯仰 Y 与摆腕 Z 翻转或滚转 X/摆腕 Z 取反）。
+  - **左右差异**：侧装右臂 `rotation_signs` 的「滚转/摆腕」取反、「俯仰」保持（对称协作）；
+    联调若方向不对，侧装调 `SIDE_CONFIG`，正装双臂调 `upright_rotation_signs_right`。
 
 ## pybullet 实现要点
 
