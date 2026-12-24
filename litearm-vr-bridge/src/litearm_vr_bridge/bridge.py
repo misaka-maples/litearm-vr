@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import json
 import logging
 import os
 from pathlib import Path
@@ -28,6 +29,8 @@ from . import ports
 from . import settings
 from .config import (
     Config,
+    DEFAULT_GRIPPER_PORT,
+    GRIPPER_SERVER_PROCESS,
     KIND_CUSTOM,
     KIND_RECORDER,
     RECORDER_PROCESS,
@@ -139,6 +142,11 @@ class Bridge:
         self._recording_error: str | None = None
         self._recording_upstreams: set[str] = set()
 
+        # 夹爪服务启动校验与使能超时（测试里可覆写）
+        self._gripper_ready_timeout_s = 5.0
+        self._gripper_settle_s = 0.4
+        self._gripper_enable_timeout_s = 3.0
+
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def start(self) -> None:
         self._log_startup()
@@ -221,7 +229,7 @@ class Bridge:
         await self.follow.close()
 
         if self.cfg.stop_processes_on_exit:
-            for name in ("effector", *PROCESS_NAMES):
+            for name in ("effector", "teleop", GRIPPER_SERVER_PROCESS, "follow_server", "status_aggregator"):
                 if self.supervisor.running(name):
                     try:
                         await self.supervisor.stop(name)
@@ -441,7 +449,7 @@ class Bridge:
                     or (req_tcp is not None and req_tcp != self.cfg.teleop_tcp_offset)
                 )
                 if changed:
-                    for pname in ("effector", "teleop"):
+                    for pname in ("effector", GRIPPER_SERVER_PROCESS, "teleop"):
                         if self.supervisor.running(pname):
                             await self._stop_process(pname)
                     self.cfg = reconfigure_effector(
@@ -452,8 +460,9 @@ class Bridge:
                         tcp_offset=req_tcp,
                     )
                     self.supervisor.respec(self.cfg.processes)
-                    if "effector" not in self.cfg.processes and hasattr(self.supervisor, "_specs"):
-                        self.supervisor._specs.pop("effector", None)
+                    for pname in ("effector", GRIPPER_SERVER_PROCESS):
+                        if pname not in self.cfg.processes:
+                            self.supervisor.unconfigure(pname)
                     self._add_event(
                         "info", "effector_reconfigured",
                         f"已切换末端设备为 {self.cfg.effector_kind}",
@@ -502,13 +511,22 @@ class Bridge:
                                 {"processes": critical})
                 return _receipt_error("ProcessStartFailed", err_text,
                                       {"processes": critical})
-            non_critical = [f for f in failures if f["process"] == "effector"]
-            if non_critical:
-                self._add_event(
-                    "warn", "effector_start_warning",
-                    f"独立末端节点未启动（七轴遥操继续运行）：{non_critical[0]['error']}",
-                    {"processes": non_critical},
-                )
+            non_critical = [
+                f for f in failures if f["process"] in ("effector", GRIPPER_SERVER_PROCESS)
+            ]
+            for item in non_critical:
+                if item["process"] == GRIPPER_SERVER_PROCESS:
+                    self._add_event(
+                        "warn", "gripper_start_warning",
+                        f"夹爪服务未就绪（七轴遥操继续运行）：{item['error']}",
+                        {"processes": [item]},
+                    )
+                else:
+                    self._add_event(
+                        "warn", "effector_start_warning",
+                        f"独立末端节点未启动（七轴遥操继续运行）：{item['error']}",
+                        {"processes": [item]},
+                    )
 
             if record and resolved_record_dir is not None:
                 endpoints = self._collect_telemetry_endpoints()
@@ -650,8 +668,16 @@ class Bridge:
             ok = all(r.get("ok") for r in results)
             code = "process_started" if action == "process.start" else "process_stopped"
             if not ok:
-                return _receipt_error("ProcessFailed", f"{'启动' if action == 'process.start' else '停止'}失败",
-                                      {"processes": results}, code=f"{code}_failed")
+                failed = [r for r in results if not r.get("ok")]
+                detail_err = "；".join(
+                    f"{r.get('name')}: {r.get('error') or '失败'}"
+                    if r.get("name")
+                    else str(r.get("error") or "失败")
+                    for r in failed
+                )
+                verb = "启动" if action == "process.start" else "停止"
+                msg = f"{verb}失败：{detail_err}" if detail_err else f"{verb}失败"
+                return _receipt_error("ProcessFailed", msg, {"processes": results})
             return _receipt(code, [], {"processes": results})
 
         if action in ("event.ack", "event.clear"):
@@ -1036,15 +1062,15 @@ class Bridge:
         logging.getLogger().setLevel(level)
 
     def _link_busy(self) -> str | None:
-        """改臂映射前的忙判据：跟随中，或**占着串口 / 命令行走真机**的进程还在跑。
+        """改臂映射前的忙判据：跟随中，或**占着串口 / CAN 口、命令行走真机**的进程还在跑。
 
-        只问 `teleop` 与 `follow_server`：它们的命令行里有串口（启动那一刻冻下来的）。
-        汇总服务只读轮询、不碰硬件，它那把 `--arm` 里的接口名只用于对拍；让它继续跑，
-        下一次拉起时用新映射即可，不该因为它把整张卡锁成不可改。
+        问 `teleop`、`follow_server` 与 `gripper_server`：它们的命令行里有串口 / CAN 口
+        （启动那一刻冻下来的）。汇总服务只读轮询、不碰硬件，它那把 `--arm` 里的接口名
+        只用于对拍；让它继续跑，下一次拉起时用新映射即可，不该因为它把整张卡锁成不可改。
         """
         if self.governor.following:
             return "遥操"
-        for name in ("teleop", "follow_server"):
+        for name in ("teleop", "follow_server", GRIPPER_SERVER_PROCESS):
             if self.supervisor.running(name):
                 return f"受管进程 {name}"
         return None
@@ -1081,12 +1107,21 @@ class Bridge:
             except ValueError:
                 pass
 
-        # 先跟随服务，再状态汇总，最后 teleop：teleop 真机客户端启动即连 9001
-        # （按住 grip 以当前关节角锚定跟随、A 键回零）—— 所以要等 9001 真的在听了
-        # 再拉 teleop。汇总服务只读轮询，晚一点/早一点都能自己重连，但它报的是
-        # `vr_arm` / `vr_grip`（负载、温度、夹爪面板的数据），跟着一起起来最省事。
-        for name in ("follow_server", "status_aggregator", "teleop", "effector"):
-            if not self.supervisor.configured(name) or self.supervisor.running(name):
+        # 先跟随服务，再夹爪服务，再状态汇总，最后 teleop 和独立末端节点：
+        # * teleop 真机客户端启动即连 9001，所以等 9001 真的在听了再拉 teleop；
+        # * gripper_server 先于 status_aggregator 与 effector 拉起，避免 9003 拒连刷屏，
+        #   且已在跑时仍再检查一次使能态（松弛则发一次 open）。
+        for name in (
+            "follow_server",
+            GRIPPER_SERVER_PROCESS,
+            "status_aggregator",
+            "teleop",
+            "effector",
+        ):
+            if not self.supervisor.configured(name):
+                continue
+            was_running = self.supervisor.running(name)
+            if was_running and name != GRIPPER_SERVER_PROCESS:
                 continue
             spec = self.cfg.processes.get(name)
             argv: tuple[str, ...] | None = None
@@ -1135,7 +1170,8 @@ class Bridge:
                 failures.append({"process": name,
                                  "error": str(reply.get("error") or "启动失败")})
                 continue
-            started.append(name)
+            if not was_running and self.supervisor.running(name):
+                started.append(name)
             if name == "follow_server":
                 await self._wait_for_port(
                     self.cfg.follow_host,
@@ -1182,6 +1218,169 @@ class Bridge:
                     host, port, timeout_s)
         return False
 
+    def _gripper_endpoint(self) -> tuple[str, int]:
+        spec = self.cfg.processes.get(GRIPPER_SERVER_PROCESS)
+        host = ""
+        port = 0
+        if spec is not None:
+            host = option_value(spec.argv, "--host") or ""
+            raw_port = option_value(spec.argv, "--port")
+            if raw_port:
+                try:
+                    parsed_port = int(raw_port)
+                    if 0 < parsed_port <= 65535:
+                        port = parsed_port
+                except ValueError:
+                    pass
+        if not port or not host:
+            fallback = self.cfg.gripper_endpoint or self.cfg.effector_remote or ""
+            fb_host, fb_port = parse_endpoint(fallback, DEFAULT_GRIPPER_PORT)
+            if not host:
+                host = fb_host
+            if not port:
+                port = fb_port
+        return _norm_loopback(host), port
+
+    async def _gripper_request(
+        self,
+        host: str,
+        port: int,
+        cmd: dict[str, Any],
+        *,
+        timeout_s: float = 1.0,
+    ) -> dict[str, Any]:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout_s
+        )
+        try:
+            writer.write((json.dumps(cmd) + "\n").encode("utf-8"))
+            await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+            raw = await asyncio.wait_for(reader.readline(), timeout=timeout_s)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+        if not raw:
+            raise ConnectionError("夹爪服务无响应")
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            raise ValueError(f"夹爪服务返回非法 JSON：{data!r}")
+        return data
+
+    def _gripper_exit_error(self) -> str:
+        detail = self.supervisor.details().get(GRIPPER_SERVER_PROCESS, {})
+        return str(
+            detail.get("last_error")
+            or f"进程已退出（code={detail.get('exit_code')}）"
+        )
+
+    async def _ensure_gripper_ready(self) -> tuple[bool, str | None]:
+        """等 gripper_server 端口就绪并确认 enabled=True；若松弛则发一次 open。"""
+        host, port = self._gripper_endpoint()
+        deadline = time.monotonic() + self._gripper_ready_timeout_s
+        last_resp: dict[str, Any] | None = None
+
+        while time.monotonic() < deadline:
+            self.supervisor.refresh()
+            if not self.supervisor.running(GRIPPER_SERVER_PROCESS):
+                return False, self._gripper_exit_error()
+            try:
+                last_resp = await self._gripper_request(
+                    host, port, {"cmd": "status"}, timeout_s=0.5
+                )
+                break
+            except (OSError, asyncio.TimeoutError, ValueError, json.JSONDecodeError):
+                await asyncio.sleep(0.1)
+
+        if last_resp is None:
+            self.supervisor.refresh()
+            if not self.supervisor.running(GRIPPER_SERVER_PROCESS):
+                return False, self._gripper_exit_error()
+            err = f"夹爪服务 {host}:{port} 在 {self._gripper_ready_timeout_s:.1f}s 内未就绪"
+            self.supervisor.set_error(GRIPPER_SERVER_PROCESS, err)
+            return False, err
+
+        if last_resp.get("enabled") is True:
+            self.supervisor.set_error(GRIPPER_SERVER_PROCESS, None)
+            return True, None
+
+        settle_deadline = time.monotonic() + self._gripper_settle_s
+        while time.monotonic() < settle_deadline:
+            await asyncio.sleep(0.1)
+            self.supervisor.refresh()
+            if not self.supervisor.running(GRIPPER_SERVER_PROCESS):
+                return False, self._gripper_exit_error()
+            try:
+                last_resp = await self._gripper_request(
+                    host, port, {"cmd": "status"}, timeout_s=0.5
+                )
+            except (OSError, asyncio.TimeoutError, ValueError, json.JSONDecodeError):
+                continue
+            if last_resp.get("enabled") is True:
+                self.supervisor.set_error(GRIPPER_SERVER_PROCESS, None)
+                return True, None
+
+        open_err = ""
+        try:
+            open_resp = await self._gripper_request(
+                host, port, {"cmd": "open"}, timeout_s=1.0
+            )
+            last_resp = open_resp
+            if open_resp.get("enabled") is True:
+                self.supervisor.set_error(GRIPPER_SERVER_PROCESS, None)
+                return True, None
+        except (OSError, asyncio.TimeoutError, ValueError, json.JSONDecodeError) as exc:
+            open_err = str(exc)
+            self.supervisor.refresh()
+            if not self.supervisor.running(GRIPPER_SERVER_PROCESS):
+                return False, self._gripper_exit_error()
+
+        pinged = False
+        enable_deadline = time.monotonic() + self._gripper_enable_timeout_s
+        while time.monotonic() < enable_deadline:
+            await asyncio.sleep(0.15)
+            self.supervisor.refresh()
+            if not self.supervisor.running(GRIPPER_SERVER_PROCESS):
+                return False, self._gripper_exit_error()
+            try:
+                last_resp = await self._gripper_request(
+                    host, port, {"cmd": "status"}, timeout_s=0.5
+                )
+            except (OSError, asyncio.TimeoutError, ValueError, json.JSONDecodeError):
+                continue
+            if last_resp.get("enabled") is True:
+                self.supervisor.set_error(GRIPPER_SERVER_PROCESS, None)
+                return True, None
+            if not pinged and last_resp.get("fresh") is False:
+                pinged = True
+                try:
+                    ping_resp = await self._gripper_request(
+                        host, port, {"cmd": "ping"}, timeout_s=0.5
+                    )
+                    last_resp = ping_resp
+                    if ping_resp.get("enabled") is True:
+                        self.supervisor.set_error(GRIPPER_SERVER_PROCESS, None)
+                        return True, None
+                except (OSError, asyncio.TimeoutError, ValueError, json.JSONDecodeError):
+                    pass
+
+        parts: list[str] = []
+        if last_resp:
+            for key in ("error", "fault_code", "error_code"):
+                val = last_resp.get(key)
+                if val not in (None, "", 0):
+                    parts.append(f"{key}={val}")
+            if last_resp.get("fresh") is False:
+                parts.append("fresh=False")
+        elif open_err:
+            parts.append(open_err)
+        suffix = f"（{', '.join(parts)}）" if parts else ""
+        err = f"夹爪未使能{suffix}"
+        self.supervisor.set_error(GRIPPER_SERVER_PROCESS, err)
+        return False, err
+
     async def _start_process(
         self,
         name: str,
@@ -1203,6 +1402,27 @@ class Bridge:
             name, argv=argv, env_overrides=env_overrides
         )
         ok = bool(reply.get("ok"))
+        if ok and name == GRIPPER_SERVER_PROCESS:
+            ready, err = await self._ensure_gripper_ready()
+            if not ready:
+                alive = self.supervisor.running(name)
+                failed = {
+                    **reply,
+                    "ok": False,
+                    "name": name,
+                    "error": err or "夹爪服务未就绪",
+                }
+                self._add_event(
+                    "warn" if alive else "danger",
+                    "gripper_not_enabled" if alive else "process_start_failed",
+                    (
+                        f"进程 {name} 已运行但未就绪：{failed['error']}"
+                        if alive
+                        else f"进程 {name} 启动失败：{failed['error']}"
+                    ),
+                    {"process": name, **{k: v for k, v in failed.items() if k not in ("ok", "name")}},
+                )
+                return failed
         if ok and not reply.get("already_running"):
             detected_ep = telemetry_endpoint
             if not detected_ep:
@@ -1214,26 +1434,28 @@ class Bridge:
                 self._active_telemetry_endpoints[name] = detected_ep
             else:
                 self._active_telemetry_endpoints.pop(name, None)
+        result = {"name": name, **reply}
         self._add_event(
             "info" if ok else "danger",
             "process_started" if ok else "process_start_failed",
             (f"进程 {name} 已启动" if ok else f"进程 {name} 启动失败：{reply.get('error')}"),
             {"process": name, **{k: v for k, v in reply.items() if k != "ok"}},
         )
-        return reply
+        return result
 
     async def _stop_process(self, name: str) -> dict[str, Any]:
         reply = await self.supervisor.stop(name)
         ok = bool(reply.get("ok"))
         if ok:
             self._active_telemetry_endpoints.pop(name, None)
+        result = {"name": name, **reply}
         self._add_event(
             "info" if ok else "danger",
             "process_stopped" if ok else "process_stop_failed",
             (f"进程 {name} 已停止" if ok else f"进程 {name} 停止失败：{reply.get('error')}"),
             {"process": name, **{k: v for k, v in reply.items() if k != "ok"}},
         )
-        return reply
+        return result
 
     async def _wait_for_teleop(self, timeout_s: float) -> bool:
         """等 teleop 订上帧话题。
@@ -1274,10 +1496,21 @@ class Bridge:
         if expected:
             self._add_event("info", "process_exited", f"进程 {name} 已退出（code={code}）")
         else:
+            extra = ""
+            payload: dict[str, Any] = {"process": name, "exit_code": code}
+            if name == GRIPPER_SERVER_PROCESS:
+                tail = _tail_log(
+                    self.cfg.process_log_dir / f"{GRIPPER_SERVER_PROCESS}.log",
+                    max_lines=2,
+                )
+                if tail:
+                    self.supervisor.set_error(name, f"退出码 {code}：{tail}")
+                    extra = f"（{tail}）"
+                    payload["log_tail"] = tail
             self._add_event(
                 "danger", "process_crashed",
-                f"进程 {name} 意外退出（code={code}）；本服务不会自动重启它",
-                {"process": name, "exit_code": code},
+                f"进程 {name} 意外退出（code={code}）{extra}；本服务不会自动重启它",
+                payload,
             )
 
     # ── 会话关节遥测自动录制 ────────────────────────────────────────────────
@@ -1577,6 +1810,10 @@ class Bridge:
                 processes[name] = "unknown"
         if self.supervisor.configured("effector"):
             processes["effector"] = self.supervisor.statuses().get("effector", "unknown")
+        if self.supervisor.configured(GRIPPER_SERVER_PROCESS):
+            processes[GRIPPER_SERVER_PROCESS] = self.supervisor.statuses().get(
+                GRIPPER_SERVER_PROCESS, "unknown"
+            )
 
         record = self.manifest.record_for(self.cfg)
         eff_record = self.manifest.effector(self.cfg.zenoh_arm_id)
@@ -1669,6 +1906,7 @@ class Bridge:
                 ),
                 "remote": self.cfg.effector_remote or None,
                 "managed": self.supervisor.configured("effector"),
+                "gripper_managed": self.supervisor.configured(GRIPPER_SERVER_PROCESS),
                 "status": self.supervisor.statuses().get("effector", "disabled"),
             },
             "processes": processes,

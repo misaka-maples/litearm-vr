@@ -142,7 +142,7 @@ SETTINGS: tuple[Setting, ...] = (
     Setting(
         "machine.gripper", "bool", "teleop_gripper", ("TELEOP_GRIPPER",),
         APPLY_RESTART,
-        doc="夹爪开关（经远端 gripper_server；CAN 口在臂映射卡里改）",
+        doc="夹爪开关（本机端点由桥托管 gripper_server，远端端点外部运行；CAN 口在臂映射卡里改）",
     ),
     # ── 跟随服务怎么跑 ──────────────────────────────────────────────────────
     Setting(

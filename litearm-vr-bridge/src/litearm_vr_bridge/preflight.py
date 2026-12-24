@@ -342,6 +342,12 @@ def _check_effector_config(cfg: Config, world: Probes) -> Check:
             return Check("effector", WARN, f"{kind} 远端地址格式异常：{remote}")
         if world.connect_ok(host, port):
             return Check("effector", OK, f"{kind} 服务 {host}:{port} 在监听（独立节点解耦运行）")
+        if kind == "gripper" and "gripper_server" in cfg.processes:
+            return Check(
+                "effector",
+                INFO,
+                f"gripper 服务 {host}:{port} 暂未监听（桥已托管 gripper_server，将在 teleop.start 时自动拉起）",
+            )
         script = "run_gripper_server.sh" if kind == "gripper" else "run_hand_server.sh"
         return Check(
             "effector", INFO, f"{kind} 服务 {host}:{port} 暂未监听（不拦启动，独立节点将后台重连）",

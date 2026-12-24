@@ -153,8 +153,8 @@ async def ctl_down(cfg: Config, timeout_s: float) -> Result:
             )
 
             snap_procs = (baseline or {}).get("processes") or {}
-            # 停的顺序：先独立末端节点与 teleop，再跟随服务，最后汇总
-            for name in ("effector", "teleop", "follow_server", "status_aggregator"):
+            # 停的顺序：先独立末端节点与 teleop，再夹爪服务与跟随服务，最后汇总
+            for name in ("effector", "teleop", "gripper_server", "follow_server", "status_aggregator"):
                 if name not in cfg.processes and snap_procs.get(name) in (None, "unknown", "stopped"):
                     continue
                 await ws.send(
@@ -325,6 +325,7 @@ _UP_CODES = {
     "recording_started", "recording_start_failed", "recording_stopped", "recording_crashed",
     "process_started", "process_start_failed", "process_stopped",
     "process_stop_failed", "process_crashed",
+    "gripper_start_warning", "gripper_not_enabled",
 }
 
 

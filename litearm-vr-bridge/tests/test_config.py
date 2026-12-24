@@ -507,6 +507,89 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertNotIn("--hand", teleop)
         self.assertNotIn("--gripper", teleop)
         self.assertNotIn("effector", cfg.processes)
+        self.assertNotIn("gripper_server", cfg.processes)
+
+    def test_gripper_server_local_remote_custom_and_reconfigure(self) -> None:
+        from litearm_vr_bridge.config import (
+            GRIPPER_SERVER_PROCESS,
+            KIND_GRIPPER,
+            reconfigure_effector,
+        )
+
+        # Without run_gripper_server.sh present, gripper_server is skipped (minimal mock layout).
+        no_launcher = Config.from_env(self.env(EFFECTOR_KIND="gripper"))
+        self.assertNotIn(GRIPPER_SERVER_PROCESS, no_launcher.processes)
+
+        # Add run_gripper_server.sh -> local gripper endpoint adds managed gripper_server.
+        launcher = self.root / "submodules/litearm-vr-follow/run_gripper_server.sh"
+        launcher.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        local_cfg = Config.from_env(
+            self.env(
+                TELEOP_GRIPPER="1",
+                GRIPPER_CAN="can2",
+                GRIPPER_CAN_ID="0x09",
+                GRIPPER_MOUNT="reverse",
+                GRIPPER_CALIB="/tmp/calib.json",
+                LITEGRIP_SDK="/opt/litegrip/src",
+                LITEGRIP_CALIB="/tmp/env_calib.json",
+            )
+        )
+        srv = local_cfg.processes[GRIPPER_SERVER_PROCESS]
+        self.assertEqual(srv.kind, KIND_GRIPPER)
+        self.assertEqual(option_value(srv.argv, "--can"), "can2")
+        self.assertEqual(option_value(srv.argv, "--host"), "127.0.0.1")
+        self.assertEqual(option_value(srv.argv, "--port"), "9003")
+        self.assertEqual(option_value(srv.argv, "--can-id"), "0x09")
+        self.assertEqual(option_value(srv.argv, "--mount"), "reverse")
+        self.assertEqual(option_value(srv.argv, "--calib"), "/tmp/calib.json")
+        self.assertEqual(srv.env["LITEGRIP_SDK"], "/opt/litegrip/src")
+        self.assertEqual(srv.env["LITEGRIP_CALIB"], "/tmp/env_calib.json")
+        self.assertEqual(
+            srv.probe_script,
+            str(self.root / "submodules/litearm-vr-follow/gripper_server.py"),
+        )
+
+        # Remote endpoint is unmanaged.
+        remote_cfg = Config.from_env(
+            self.env(TELEOP_GRIPPER="1", TELEOP_GRIPPER_REMOTE="192.168.31.9:9005")
+        )
+        self.assertNotIn(GRIPPER_SERVER_PROCESS, remote_cfg.processes)
+
+        # Blank GRIPPER_SERVER_CMD opts out; custom GRIPPER_SERVER_CMD overrides as KIND_CUSTOM.
+        opted_out = Config.from_env(
+            self.env(TELEOP_GRIPPER="1", GRIPPER_SERVER_CMD="")
+        )
+        self.assertNotIn(GRIPPER_SERVER_PROCESS, opted_out.processes)
+        custom_cfg = Config.from_env(
+            self.env(TELEOP_GRIPPER="1", GRIPPER_SERVER_CMD="python3 /opt/my_grip.py --port 9003")
+        )
+        self.assertEqual(custom_cfg.processes[GRIPPER_SERVER_PROCESS].kind, KIND_CUSTOM)
+
+        # Non-gripper modes do not include gripper_server.
+        self.assertNotIn(
+            GRIPPER_SERVER_PROCESS, Config.from_env(self.env(EFFECTOR_KIND="hand")).processes
+        )
+        self.assertNotIn(
+            GRIPPER_SERVER_PROCESS, Config.from_env(self.env(EFFECTOR_KIND="none")).processes
+        )
+
+        # Runtime reconfigure_effector adds/removes gripper_server cleanly.
+        bare = Config.from_env(self.env(EFFECTOR_KIND="none"))
+        self.assertNotIn(GRIPPER_SERVER_PROCESS, bare.processes)
+        to_local_grip = reconfigure_effector(bare, kind="gripper", remote="127.0.0.1:9013")
+        self.assertIn(GRIPPER_SERVER_PROCESS, to_local_grip.processes)
+        self.assertEqual(
+            option_value(to_local_grip.processes[GRIPPER_SERVER_PROCESS].argv, "--port"),
+            "9013",
+        )
+        to_remote_grip = reconfigure_effector(
+            to_local_grip, kind="gripper", remote="192.168.31.9:9013"
+        )
+        self.assertNotIn(GRIPPER_SERVER_PROCESS, to_remote_grip.processes)
+        to_hand = reconfigure_effector(to_local_grip, kind="hand")
+        self.assertNotIn(GRIPPER_SERVER_PROCESS, to_hand.processes)
+        to_none = reconfigure_effector(to_local_grip, kind="none")
+        self.assertNotIn(GRIPPER_SERVER_PROCESS, to_none.processes)
 
     # ── 旧的 METAVR_* 变量名（metavr → teleop 改名留下） ────────────────────
 
