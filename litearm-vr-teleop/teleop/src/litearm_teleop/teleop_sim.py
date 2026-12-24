@@ -250,6 +250,8 @@ def as_tcp_offset(value):
     """
     if value is None:
         value = DEFAULT_TCP_OFFSET
+    if isinstance(value, (list, tuple)) and any(isinstance(x, bool) for x in value):
+        raise ValueError("tcp_offset 必须是 3 个有限数(米): %r" % (value,))
     offset = np.asarray(value, float)
     if offset.shape != (3,) or not np.all(np.isfinite(offset)):
         raise ValueError("tcp_offset 必须是 3 个有限数(米): %r" % (value,))
@@ -536,6 +538,8 @@ def _vector3(value, name):
 
 
 def _vector7(value, name):
+    if isinstance(value, (list, tuple)) and any(isinstance(x, bool) for x in value):
+        raise ValueError("%s 必须是 7 个有限数: %r" % (name, value))
     vector = np.asarray(value, float)
     if vector.shape != (7,) or not np.all(np.isfinite(vector)):
         raise ValueError("%s 必须是 7 个有限数: %r" % (name, value))
@@ -856,6 +860,7 @@ class Arm:
         self._active = False
         self._homing = False
         self._homing_start_q = None
+        self._homing_target_q = None
         self._homing_start_t = 0.0
         self._homing_duration = 0.0
         self._last_singular_warn = 0.0
@@ -951,6 +956,7 @@ class Arm:
         self._active = False
         self._homing = False
         self._homing_start_q = None
+        self._homing_target_q = None
         self._last_step_t = None
         self._resting = True
         self._hold_reason = None
@@ -967,6 +973,21 @@ class Arm:
         self._best_error = float("inf")
         self._reset_j4_state()
         self.update_marker()
+
+    def set_home(self, q_home):
+        """更新本臂下次 A 键回零目标（不影响正在进行的回零或跟随）。"""
+        vec = _vector7(q_home, "q_home")
+        self._home = vec.copy()
+        return self._home.copy()
+
+    def set_tcp_offset(self, tcp_offset):
+        """在非跟随态热更新本臂 TCP 偏置（米，法兰系）。"""
+        if self._active:
+            raise RuntimeError("正在遥操跟随中，请松开 grip 后再修改 tcp_offset")
+        self._tcp_offset = as_tcp_offset(tcp_offset)
+        self._marker_idle_drawn = False
+        self.update_marker()
+        return self._tcp_offset.copy()
 
     def update_marker(self):
         if getattr(self, "_marker", None) is None:
@@ -1127,6 +1148,7 @@ class Arm:
     def hold(self, reason):
         self.pause()
         self._homing = False
+        self._homing_target_q = None
         self._hold_reason = reason
         self._ik_state = "hold"
         print("[保持][%s] %s；松开 grip 后重新握持" % (self.name, reason))
@@ -1144,6 +1166,7 @@ class Arm:
             self._command_q = home
             self._command_velocity = np.zeros(7)
             self._homing = False
+            self._homing_target_q = None
             return False
 
         self._active = False
@@ -1159,6 +1182,7 @@ class Arm:
 
         self._homing = True
         self._homing_start_q = q_cur.copy()
+        self._homing_target_q = home.copy()
         self._homing_start_t = now
         self._homing_duration = duration
         print(f"[遥操][{self.name}] 启动平滑回零：最大关节偏差 {np.degrees(max_diff):.1f}°，预计耗时 {duration:.2f}s", flush=True)
@@ -1170,12 +1194,14 @@ class Arm:
     def _step_homing(self, now):
         now = time.monotonic() if now is None else now
         elapsed = now - self._homing_start_t
-        home = np.clip(self._home, self._lower, self._upper)
+        target = self._homing_target_q
+        home = target if target is not None else np.clip(self._home, self._lower, self._upper)
         if elapsed >= self._homing_duration:
             self._set_q(home)
             self._command_q = home
             self._command_velocity = np.zeros(7)
             self._homing = False
+            self._homing_target_q = None
             self._ik_q = None
             self._ik_valid = False
             self._ik_state = "idle"
@@ -1910,6 +1936,9 @@ class LiteArmTeleopSim:
         self._probe = probe
         # 单臂模式下 upright=True 显式选择单臂正装（覆盖 side=True）
         effective_side = bool(side) and not bool(upright)
+        self._dual = bool(dual)
+        self._upright = bool(upright)
+        self._effective_side = effective_side
         is_side_mount = (dual and not upright) or (not dual and effective_side)
         if viewer != "gui":
             # rviz：显示交给 RViz2；none：调用方自己画（如 Studio 的 3D 预览）。
@@ -2072,6 +2101,51 @@ class LiteArmTeleopSim:
         for arm in self._arms.values():
             started = arm.start_homing(now) or started
         return started
+
+    def home_key(self):
+        """返回当前构型对应的配置键名（single_q_home 或 q_home）。"""
+        return (
+            "single_q_home"
+            if (self._upright or (not self._dual and not self._effective_side))
+            else "q_home"
+        )
+
+    def active_home(self):
+        """返回当前主臂（双臂取左臂）的 7 关节 home 位姿（弧度）。"""
+        key = self.home_key()
+        vec = self._cfg.single_q_home if key == "single_q_home" else self._cfg.q_home
+        return [float(v) for v in vec]
+
+    def set_home(self, q_home):
+        """热更新 home 位姿（弧度），仅影响下次 A 键回零；双臂右臂按 mirror_signs 镜像。"""
+        vec = _vector7(q_home, "q_home")
+        if self.home_key() == "single_q_home":
+            self._cfg.single_q_home = vec.copy()
+        else:
+            self._cfg.q_home = vec.copy()
+        if self._dual:
+            if "left" in self._arms:
+                self._arms["left"].set_home(vec)
+            if "right" in self._arms:
+                self._arms["right"].set_home(vec * self._cfg.mirror_signs)
+        else:
+            for arm in self._arms.values():
+                arm.set_home(vec)
+        return [float(v) for v in vec]
+
+    def tcp_offset(self):
+        """返回当前生效的法兰系 TCP 偏置 [x, y, z]（米）。"""
+        return [float(v) for v in self._tcp_offset]
+
+    def set_tcp_offset(self, tcp_offset):
+        """在所有臂均未处于跟随态时热更新 TCP 偏置（米，法兰系）。"""
+        if any(getattr(arm, "_active", False) for arm in self._arms.values()):
+            raise RuntimeError("正在遥操跟随中，请松开 grip 后再修改 tcp_offset")
+        offset = as_tcp_offset(tcp_offset)
+        self._tcp_offset = offset.copy()
+        for arm in self._arms.values():
+            arm.set_tcp_offset(offset)
+        return [float(v) for v in offset]
 
     def is_homing(self, side=None):
         if side is not None:

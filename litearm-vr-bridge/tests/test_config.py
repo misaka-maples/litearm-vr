@@ -727,6 +727,125 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertEqual(f_env, {"LITEARM_TELEMETRY_TCP": "127.0.0.1:9102"})
         self.assertEqual(f_ep, "127.0.0.1:9102")
 
+    def test_home_pose_tcp_offset_precedence_and_yaml_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "submodules/litearm-vr-teleop/teleop/config"
+            cfg_dir.mkdir(parents=True)
+            (root / "submodules/litearm-vr-teleop/teleop/launch").mkdir(parents=True)
+            (root / "submodules/litearm-vr-teleop/teleop/scripts").mkdir(parents=True)
+            (cfg_dir / "teleop.yaml").write_text(
+                "\n".join(
+                    [
+                        "sim:",
+                        "  q_home: [-1.1, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0]",
+                        "  single_q_home: [0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0]",
+                        "tuning:",
+                        "  tcp_offset: [0.0, 0.0, 0.01]",
+                        "effector:",
+                        "  gripper_tcp_offset: [0.0, 0.0, 0.15] # cad",
+                        "  hand_tcp_offset: [0.0, 0.0, 0.1182]",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            base_env = {"BRIDGE_ROOT": str(root)}
+
+            # Default reads teleop.yaml for both side and upright mounts.
+            side_yaml = Config.from_env(base_env)
+            self.assertTrue(side_yaml.teleop_yaml_loaded)
+            self.assertEqual(side_yaml.home_key(), "q_home")
+            self.assertEqual(
+                side_yaml.effective_home_pose(),
+                ((-1.1, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0), "yaml"),
+            )
+            self.assertEqual(
+                side_yaml.effective_tcp_offset(), ((0.0, 0.0, 0.01), "yaml")
+            )
+            self.assertEqual(
+                side_yaml.effective_gripper_tcp_offset(), (0.0, 0.0, 0.15)
+            )
+            self.assertNotIn("--q-home", side_yaml.processes["teleop"].argv)
+            self.assertNotIn("--single-q-home", side_yaml.processes["teleop"].argv)
+
+            upright_yaml = Config.from_env(
+                base_env, overrides={"machine.mount": "single_upright"}
+            )
+            self.assertEqual(upright_yaml.home_key(), "single_q_home")
+            self.assertEqual(
+                upright_yaml.effective_home_pose(),
+                ((0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0), "yaml"),
+            )
+
+            # TELEOP_HOME_POSE routes to --q-home (side) / --single-q-home (upright).
+            pose = "[-1.57, 0.6, 0, -1.7, 0, 0, 0]"
+            side_env = Config.from_env({**base_env, "TELEOP_HOME_POSE": pose})
+            argv = side_env.processes["teleop"].argv
+            idx = argv.index("--q-home")
+            self.assertEqual(
+                list(argv[idx + 1:idx + 8]),
+                ["-1.57", "0.6", "0", "-1.7", "0", "0", "0"],
+            )
+            self.assertNotIn("--single-q-home", argv)
+            self.assertEqual(side_env.effective_home_pose()[1], "env")
+
+            upright_ov = Config.from_env(
+                base_env,
+                overrides={"machine.mount": "single_upright", "teleop.home_pose": pose},
+            )
+            argv = upright_ov.processes["teleop"].argv
+            idx = argv.index("--single-q-home")
+            self.assertEqual(
+                list(argv[idx + 1:idx + 8]),
+                ["-1.57", "0.6", "0", "-1.7", "0", "0", "0"],
+            )
+            self.assertNotIn("--q-home", argv)
+            self.assertEqual(upright_ov.effective_home_pose()[1], "override")
+
+            # Invalid TELEOP_HOME_POSE / TELEOP_GRIPPER_TCP_OFFSET fall back safely.
+            bad_cfg = Config.from_env(
+                {**base_env, "TELEOP_HOME_POSE": "1,2,3", "TELEOP_GRIPPER_TCP_OFFSET": "nan,0,0"}
+            )
+            self.assertEqual(bad_cfg.teleop_home_pose, "")
+            self.assertEqual(bad_cfg.gripper_tcp_offset, "")
+            self.assertNotIn("--q-home", bad_cfg.processes["teleop"].argv)
+
+            # Gripper TCP offset overrides TELEOP_TCP_OFFSET & yaml ONLY when effector_kind == gripper.
+            grip_cfg = Config.from_env(
+                {
+                    **base_env,
+                    "EFFECTOR_KIND": "gripper",
+                    "TELEOP_TCP_OFFSET": "0 0 0.05",
+                },
+                overrides={"effector.gripper_tcp_offset": "[0, 0, 0.1627]"},
+            )
+            argv = grip_cfg.processes["teleop"].argv
+            idx = argv.index("--tcp-offset")
+            self.assertEqual(list(argv[idx + 1:idx + 4]), ["0", "0", "0.1627"])
+            self.assertEqual(
+                grip_cfg.effective_tcp_offset(), ((0.0, 0.0, 0.1627), "override")
+            )
+
+            # Does not leak into bare-arm or hand modes.
+            bare_cfg = Config.from_env(
+                {**base_env, "EFFECTOR_KIND": "none"},
+                overrides={"effector.gripper_tcp_offset": "[0, 0, 0.1627]"},
+            )
+            self.assertNotIn("--tcp-offset", bare_cfg.processes["teleop"].argv)
+            self.assertEqual(bare_cfg.effective_tcp_offset(), ((0.0, 0.0, 0.01), "yaml"))
+
+            hand_cfg = Config.from_env(
+                {**base_env, "EFFECTOR_KIND": "hand"},
+                overrides={"effector.gripper_tcp_offset": "[0, 0, 0.1627]"},
+            )
+            self.assertNotIn("--tcp-offset", hand_cfg.processes["teleop"].argv)
+            self.assertEqual(hand_cfg.effective_tcp_offset(), ((0.0, 0.0, 0.1182), "yaml"))
+
+            # JSON array form accepted in TELEOP_TCP_OFFSET as well.
+            json_env = Config.from_env({**base_env, "TELEOP_TCP_OFFSET": "[0, 0, 0.09]"})
+            self.assertEqual(json_env.teleop_tcp_offset, (0.0, 0.0, 0.09))
+
 
 if __name__ == "__main__":
     unittest.main()

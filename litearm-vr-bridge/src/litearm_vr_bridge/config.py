@@ -17,14 +17,19 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import shlex
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any, Mapping
 
 from . import settings
 from .protocol import DEFAULT_ARM_ID, PREFIX
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "Config",
@@ -37,6 +42,9 @@ __all__ = [
     "RECORDER_PROCESS",
     "GRIPPER_SERVER_PROCESS",
     "DEFAULT_GRIPPER_PORT",
+    "DEFAULT_Q_HOME",
+    "DEFAULT_SINGLE_Q_HOME",
+    "DEFAULT_TCP_OFFSET",
     "DEFAULT_TELEOP_TELEMETRY_TCP",
     "DEFAULT_FOLLOW_TELEMETRY_TCP",
     "KIND_TELEOP",
@@ -59,6 +67,7 @@ __all__ = [
     "with_follow_telemetry",
     "build_recorder_spec",
     "reconfigure_effector",
+    "rebuild_teleop_spec",
 ]
 
 # ── 环境变量的旧名字（metavr → teleop 改名留下的） ──────────────────────────
@@ -82,6 +91,9 @@ DEFAULT_BRIDGE_PORT = 8765
 DEFAULT_TELEOP_PORT = 8766
 DEFAULT_FOLLOW_SERVER_PORT = 9001
 DEFAULT_GRIPPER_PORT = 9003
+DEFAULT_Q_HOME: tuple[float, ...] = (-1.5708, 0.6, 0.0, -1.7, 0.0, 0.0, 0.0)
+DEFAULT_SINGLE_Q_HOME: tuple[float, ...] = (0.0, -0.5, 0.0, -2.1, 0.0, 0.0, 0.0)
+DEFAULT_TCP_OFFSET: tuple[float, float, float] = (0.0, 0.0, 0.0)
 DEFAULT_TELEOP_TELEMETRY_TCP = "127.0.0.1:9101"
 DEFAULT_FOLLOW_TELEMETRY_TCP = "127.0.0.1:9102"
 RECORDER_PROCESS = "telemetry_recorder"
@@ -275,6 +287,8 @@ class Config:
     teleop_side: bool = True          # 默认单臂水平侧装（origin/main 起的构型）
     #: 整机构型：single_side / single_upright / dual_side / dual_upright
     teleop_mount: str = "single_side"
+    #: 七关节 home 位姿覆盖（JSON 数组字符串）；空 = 用 teleop.yaml 默认
+    teleop_home_pose: str = ""
     teleop_viewer: str = "gui"
     teleop_hand: bool = False
     teleop_gripper: bool = False
@@ -284,6 +298,16 @@ class Config:
     effector_remote: str = ""
     effector_conflict: str = ""
     teleop_tcp_offset: tuple[float, float, float] | None = None
+    #: 夹爪 TCP 偏置覆盖（JSON 数组字符串）；空 = 回退 TELEOP_TCP_OFFSET / teleop.yaml
+    gripper_tcp_offset: str = ""
+    #: 是否由 teleop.start 按次显式指定了 tcp_offset（优先级高于配置项）
+    teleop_tcp_offset_runtime: bool = False
+    teleop_yaml_loaded: bool = False
+    teleop_yaml_q_home: tuple[float, ...] = DEFAULT_Q_HOME
+    teleop_yaml_single_q_home: tuple[float, ...] = DEFAULT_SINGLE_Q_HOME
+    teleop_yaml_tcp_offset: tuple[float, float, float] = DEFAULT_TCP_OFFSET
+    teleop_yaml_gripper_tcp_offset: tuple[float, float, float] | None = None
+    teleop_yaml_hand_tcp_offset: tuple[float, float, float] | None = None
     follow_mode: str = "stm32"
     follow_ctrl_mode: str = DEFAULT_FOLLOW_CTRL_MODE
     follow_serial: str = "/dev/ttyACM0"
@@ -369,6 +393,84 @@ class Config:
             return False
         return spec.env.get("REAL") == "1" or "--real" in spec.argv
 
+    def home_key(self) -> str:
+        """当前构型对应的 teleop.yaml home 键名。"""
+        return (
+            "single_q_home"
+            if self.teleop_mount in ("single_upright", "dual_upright")
+            else "q_home"
+        )
+
+    def default_home_pose(self) -> tuple[float, ...]:
+        """不设覆盖时当前构型生效的 home 位姿（优先 teleop.yaml，否则出厂常量）。"""
+        return (
+            self.teleop_yaml_single_q_home
+            if self.home_key() == "single_q_home"
+            else self.teleop_yaml_q_home
+        )
+
+    def effective_home_pose(
+        self, effective_overrides: Mapping[str, Any] | None = None
+    ) -> tuple[tuple[float, ...], str]:
+        """返回 `(7 关节弧度 tuple, source)`，source 为 override/env/yaml/default。"""
+        overrides = self.overrides if effective_overrides is None else effective_overrides
+        if self.teleop_home_pose:
+            try:
+                parsed = settings.parse_home_pose(self.teleop_home_pose)
+            except settings.SettingsError:
+                parsed = []
+            if len(parsed) == 7:
+                src = "override" if "teleop.home_pose" in overrides else "env"
+                return tuple(parsed), src
+        return self.default_home_pose(), ("yaml" if self.teleop_yaml_loaded else "default")
+
+    def effective_gripper_tcp_offset(self) -> tuple[float, float, float] | None:
+        """返回夹爪 TCP 偏置（覆盖优先，其次 teleop.yaml 的 effector.gripper_tcp_offset）。"""
+        if self.gripper_tcp_offset:
+            try:
+                parsed = settings.parse_tcp_offset(self.gripper_tcp_offset)
+            except settings.SettingsError:
+                parsed = []
+            if len(parsed) == 3:
+                return (parsed[0], parsed[1], parsed[2])
+        return self.teleop_yaml_gripper_tcp_offset
+
+    def cli_tcp_offset(self) -> tuple[float, float, float] | None:
+        """传给 teleop `--tcp-offset` 的显式覆盖；None 表示交由 teleop.yaml 决定。"""
+        if self.teleop_tcp_offset_runtime and self.teleop_tcp_offset is not None:
+            return self.teleop_tcp_offset
+        if self.effector_kind == "gripper" and self.gripper_tcp_offset:
+            try:
+                parsed = settings.parse_tcp_offset(self.gripper_tcp_offset)
+            except settings.SettingsError:
+                parsed = []
+            if len(parsed) == 3:
+                return (parsed[0], parsed[1], parsed[2])
+        return self.teleop_tcp_offset
+
+    def effective_tcp_offset(
+        self, effective_overrides: Mapping[str, Any] | None = None
+    ) -> tuple[tuple[float, float, float], str]:
+        """返回当前生效的 `(tcp_offset[3], source)`。"""
+        overrides = self.overrides if effective_overrides is None else effective_overrides
+        if self.teleop_tcp_offset_runtime and self.teleop_tcp_offset is not None:
+            return self.teleop_tcp_offset, "runtime"
+        if self.effector_kind == "gripper" and self.gripper_tcp_offset:
+            try:
+                parsed = settings.parse_tcp_offset(self.gripper_tcp_offset)
+            except settings.SettingsError:
+                parsed = []
+            if len(parsed) == 3:
+                src = "override" if "effector.gripper_tcp_offset" in overrides else "env"
+                return (parsed[0], parsed[1], parsed[2]), src
+        if self.teleop_tcp_offset is not None:
+            return self.teleop_tcp_offset, "env"
+        if self.effector_kind == "gripper" and self.teleop_yaml_gripper_tcp_offset is not None:
+            return self.teleop_yaml_gripper_tcp_offset, "yaml"
+        if self.effector_kind == "hand" and self.teleop_yaml_hand_tcp_offset is not None:
+            return self.teleop_yaml_hand_tcp_offset, "yaml"
+        return self.teleop_yaml_tcp_offset, ("yaml" if self.teleop_yaml_loaded else "default")
+
     def with_overrides(self, **kwargs: object) -> "Config":
         clean = {k: v for k, v in kwargs.items() if v is not None}
         return replace(self, **clean)  # type: ignore[arg-type]
@@ -435,6 +537,23 @@ class Config:
             else "single_upright" if single_upright
             else "single_side"
         )
+        teleop_home_pose = _str(e, "TELEOP_HOME_POSE", "")
+        if teleop_home_pose:
+            try:
+                parsed_home = settings.parse_home_pose(teleop_home_pose)
+                teleop_home_pose = "" if not parsed_home else json.dumps(parsed_home)
+            except settings.SettingsError as exc:
+                log.warning("TELEOP_HOME_POSE 不合规，回退到 teleop.yaml：%s", exc)
+                teleop_home_pose = ""
+        gripper_tcp_offset = _str(e, "TELEOP_GRIPPER_TCP_OFFSET", "")
+        if gripper_tcp_offset:
+            try:
+                parsed_grip_tcp = settings.parse_tcp_offset(gripper_tcp_offset)
+                gripper_tcp_offset = "" if not parsed_grip_tcp else json.dumps(parsed_grip_tcp)
+            except settings.SettingsError as exc:
+                log.warning("TELEOP_GRIPPER_TCP_OFFSET 不合规，回退到默认：%s", exc)
+                gripper_tcp_offset = ""
+        yaml_defaults = _read_teleop_yaml_defaults(_repo_dir(e, "TELEOP_REPO", TELEOP_DIR))
         eff_kind, eff_explicit, eff_driver, eff_remote, eff_conflict = _resolve_effector_env(
             e, follow_host
         )
@@ -464,6 +583,7 @@ class Config:
             teleop_real=bool(_arm_host(e, follow_endpoint)),
             teleop_side=(_bool(e, "TELEOP_SIDE", True) if dual else not single_upright),
             teleop_mount=teleop_mount,
+            teleop_home_pose=teleop_home_pose,
             teleop_viewer=_viewer(e),
             teleop_hand=teleop_hand,
             teleop_gripper=teleop_gripper,
@@ -473,6 +593,14 @@ class Config:
             effector_remote=eff_remote,
             effector_conflict=eff_conflict,
             teleop_tcp_offset=_parse_tcp_offset(e.get("TELEOP_TCP_OFFSET")),
+            gripper_tcp_offset=gripper_tcp_offset,
+            teleop_tcp_offset_runtime=False,
+            teleop_yaml_loaded=bool(yaml_defaults["loaded"]),
+            teleop_yaml_q_home=yaml_defaults["q_home"],
+            teleop_yaml_single_q_home=yaml_defaults["single_q_home"],
+            teleop_yaml_tcp_offset=yaml_defaults["tcp_offset"],
+            teleop_yaml_gripper_tcp_offset=yaml_defaults["gripper_tcp_offset"],
+            teleop_yaml_hand_tcp_offset=yaml_defaults["hand_tcp_offset"],
             follow_mode=_follow_mode(e),
             follow_ctrl_mode=_str(
                 e, "FOLLOW_SERVER_CTRL_MODE", DEFAULT_FOLLOW_CTRL_MODE
@@ -701,14 +829,32 @@ def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[s
     else:
         argv.append("--side")
 
+    if cfg.teleop_home_pose:
+        try:
+            home_pose = settings.parse_home_pose(cfg.teleop_home_pose)
+        except settings.SettingsError as exc:
+            log.warning("teleop.home_pose 不合规，忽略：%s", exc)
+            home_pose = []
+        if home_pose:
+            upright = (
+                dual and (
+                    _bool(env, "TELEOP_UPRIGHT", False)
+                    or _bool(env, "TELEOP_DUAL_UPRIGHT", False)
+                )
+            ) or (not dual and single_upright)
+            argv += ["--single-q-home" if upright else "--q-home"] + [
+                f"{v:g}" for v in home_pose
+            ]
+
     argv += ["--viewer", _viewer(env)]
 
     ik = (env.get("TELEOP_IK") or "").strip()
     if ik:
         argv += ["--ik", ik]
 
-    if cfg.teleop_tcp_offset is not None:
-        argv += ["--tcp-offset", *(f"{v:g}" for v in cfg.teleop_tcp_offset)]
+    cli_tcp = cfg.cli_tcp_offset()
+    if cli_tcp is not None:
+        argv += ["--tcp-offset", *(f"{v:g}" for v in cli_tcp)]
 
     arm_host = _arm_host(env, cfg.follow_endpoint)
     real_left = (env.get("TELEOP_REAL_LEFT") or "").strip()
@@ -830,8 +976,10 @@ def reconfigure_effector(
     if tcp_offset is not None:
         env["TELEOP_TCP_OFFSET"] = " ".join(f"{v:g}" for v in tcp_offset)
         next_tcp = tuple(float(v) for v in tcp_offset)
+        next_tcp_runtime = True
     else:
         next_tcp = cfg.teleop_tcp_offset
+        next_tcp_runtime = cfg.teleop_tcp_offset_runtime
 
     next_gripper_can = (env.get("GRIPPER_CAN") or "").strip()
     if norm_kind == "gripper":
@@ -855,6 +1003,7 @@ def reconfigure_effector(
         gripper_can=next_gripper_can,
         gripper_endpoint=next_gripper_endpoint,
         teleop_tcp_offset=next_tcp,  # type: ignore[arg-type]
+        teleop_tcp_offset_runtime=next_tcp_runtime,
         base_env=env,
     )
     teleop_dir = _repo_dir(env, "TELEOP_REPO", TELEOP_DIR)
@@ -873,19 +1022,126 @@ def reconfigure_effector(
     return replace(updated, processes=specs)
 
 
+def rebuild_teleop_spec(
+    cfg: Config,
+    *,
+    base_env: Mapping[str, str],
+    effective_overrides: Mapping[str, Any],
+) -> ProcessSpec | None:
+    """按最新运行态配置重建受管 `teleop` 命令行（保留运行时末端与 tcp_offset 状态）。"""
+    existing = cfg.processes.get("teleop")
+    if existing is None or existing.kind != KIND_TELEOP:
+        return None
+    merged = settings.apply_overrides_to_env(dict(base_env), effective_overrides)
+    e, _ = _absorb_legacy_env(merged)
+    if cfg.effector_explicit:
+        e["EFFECTOR_KIND"] = cfg.effector_kind
+        e["TELEOP_GRIPPER"] = "1" if cfg.effector_kind == "gripper" else "0"
+        e["TELEOP_HAND"] = "1" if cfg.effector_kind == "hand" else "0"
+        if cfg.effector_driver:
+            e["EFFECTOR_DRIVER"] = cfg.effector_driver
+        else:
+            e.pop("EFFECTOR_DRIVER", None)
+        if cfg.effector_remote:
+            e["EFFECTOR_REMOTE"] = cfg.effector_remote
+            if cfg.effector_kind == "gripper":
+                e["TELEOP_GRIPPER_REMOTE"] = cfg.effector_remote
+            elif cfg.effector_kind == "hand":
+                e["TELEOP_HAND_REMOTE"] = cfg.effector_remote
+    if cfg.teleop_home_pose:
+        e["TELEOP_HOME_POSE"] = cfg.teleop_home_pose
+    else:
+        e.pop("TELEOP_HOME_POSE", None)
+    if cfg.gripper_tcp_offset:
+        e["TELEOP_GRIPPER_TCP_OFFSET"] = cfg.gripper_tcp_offset
+    else:
+        e.pop("TELEOP_GRIPPER_TCP_OFFSET", None)
+    teleop_dir = _repo_dir(e, "TELEOP_REPO", TELEOP_DIR)
+    return _teleop_spec(e, cfg, teleop_dir)
+
+
+def _strip_yaml_comment(line: str) -> str:
+    quote: str | None = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
+def _read_teleop_yaml_defaults(teleop_dir: Path | None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "loaded": False,
+        "q_home": DEFAULT_Q_HOME,
+        "single_q_home": DEFAULT_SINGLE_Q_HOME,
+        "tcp_offset": DEFAULT_TCP_OFFSET,
+        "gripper_tcp_offset": None,
+        "hand_tcp_offset": None,
+    }
+    if teleop_dir is None:
+        return out
+    yaml_path = teleop_dir / TELEOP_SUBDIR / "config" / "teleop.yaml"
+    try:
+        text = yaml_path.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    out["loaded"] = True
+    section = ""
+    for raw in text.splitlines():
+        line = _strip_yaml_comment(raw)
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indent == 0:
+            key, sep, rest = stripped.partition(":")
+            if sep and not rest.strip():
+                section = key.strip()
+            else:
+                section = ""
+            continue
+        if indent != 2 or section not in ("sim", "tuning", "effector"):
+            continue
+        key, sep, rest = stripped.partition(":")
+        if not sep:
+            continue
+        key = key.strip()
+        val = rest.strip()
+        if not val or val.lower() in ("~", "null"):
+            continue
+        try:
+            if section == "sim" and key in ("q_home", "single_q_home"):
+                nums = settings.parse_home_pose(val)
+                if len(nums) == 7:
+                    out[key] = tuple(nums)
+            elif section == "tuning" and key == "tcp_offset":
+                nums = settings.parse_tcp_offset(val)
+                if len(nums) == 3:
+                    out["tcp_offset"] = (nums[0], nums[1], nums[2])
+            elif section == "effector" and key in ("gripper_tcp_offset", "hand_tcp_offset"):
+                nums = settings.parse_tcp_offset(val)
+                if len(nums) == 3:
+                    out[key] = (nums[0], nums[1], nums[2])
+        except settings.SettingsError:
+            continue
+    return out
+
+
 def _parse_tcp_offset(raw: str | None) -> tuple[float, float, float] | None:
     text = (raw or "").strip()
     if not text:
         return None
-    parts = [p for p in text.replace(",", " ").split() if p]
-    if len(parts) != 3:
-        return None
     try:
-        vals = tuple(float(p) for p in parts)
-    except ValueError:
+        vals = settings.parse_tcp_offset(text)
+    except settings.SettingsError:
         return None
-    import math
-    if not all(math.isfinite(v) for v in vals):
+    if len(vals) != 3:
         return None
     return (vals[0], vals[1], vals[2])
 

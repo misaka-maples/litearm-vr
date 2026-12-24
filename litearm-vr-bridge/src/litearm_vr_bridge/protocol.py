@@ -14,8 +14,9 @@
 | --- | --- | --- | --- |
 | `vr_frame`  | pub/sub   | 桥 → teleop       | 头显原始帧，原样透传，~90Hz |
 | `vr_status` | pub/sub   | 桥 → 上位机       | 桥的状态快照，JSON，10Hz |
-| `vr_rpc`    | queryable | 上位机 → 桥       | 动作请求/回执，JSON |
-| `vr_joints` | pub/sub   | teleop/follow → * | 多路实时关节角遥测流，JSON |
+| `vr_rpc`        | queryable | 上位机 → 桥       | 动作请求/回执，JSON |
+| `vr_teleop_rpc` | queryable | 桥 → teleop       | 运行态热更新（home_pose / tcp_offset），JSON |
+| `vr_joints`     | pub/sub   | teleop/follow → * | 多路实时关节角遥测流，JSON |
 
 为什么不复用既有的两个：
 
@@ -38,6 +39,7 @@ __all__ = [
     "frame_topic",
     "status_topic",
     "rpc_topic",
+    "teleop_rpc_topic",
     "joints_topic",
 ]
 
@@ -68,6 +70,11 @@ def rpc_topic(arm_id: str = DEFAULT_ARM_ID) -> str:
     —— 桥挂住没死时 pub 下去没人处理，界面只能等状态超时；query 超时就能给出结论。
     """
     return f"{PREFIX}/{arm_id}/vr_rpc"
+
+
+def teleop_rpc_topic(arm_id: str = DEFAULT_ARM_ID) -> str:
+    """遥操运行态 RPC：teleop 声明 queryable，桥 query（热更新 home / tcp_offset）。"""
+    return f"{PREFIX}/{arm_id}/vr_teleop_rpc"
 
 
 def joints_topic(arm_id: str = DEFAULT_ARM_ID) -> str:

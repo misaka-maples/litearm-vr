@@ -386,6 +386,12 @@ def parse_args(argv=None):
     shape.add_argument("--side", action=argparse.BooleanOptionalAction,
                        help="单臂侧装 = 单左臂（默认开启；左手柄驱动、home/映射取双臂侧装左臂，"
                             "真机走 :9001；传 --no-side 或 --upright 切单臂正装；--dual 时忽略）")
+    shape.add_argument("--q-home", type=float, nargs=7, metavar="Q",
+                       help="侧装（单/双臂）的 home 七关节角（弧度）；覆盖 "
+                            "teleop.yaml 的 sim.q_home")
+    shape.add_argument("--single-q-home", type=float, nargs=7, metavar="Q",
+                       help="正装（单/双臂）的 home 七关节角（弧度）；覆盖 "
+                            "teleop.yaml 的 sim.single_q_home")
     shape.add_argument("--viewer", choices=["gui", "rviz", "none"],
                        help="gui=pybullet 窗口 / rviz=RViz2（需 ROS2）/ "
                             "none=无窗口（DIRECT，也不起 RViz2）")
@@ -586,6 +592,10 @@ def build_server_argv(args, hand_ready=None, gripper_ready=None):
     argv.append("--dual" if args.dual else "--no-dual")
     argv.append("--upright" if args.upright else "--no-upright")
     argv.append("--side" if args.side else "--no-side")
+    if getattr(args, "q_home", None) is not None:
+        argv += ["--q-home"] + [str(v) for v in args.q_home]
+    if getattr(args, "single_q_home", None) is not None:
+        argv += ["--single-q-home"] + [str(v) for v in args.single_q_home]
     argv += ["--ik", args.ik,
              "--deadband-scale", str(args.deadband_scale),
              "--smooth-alpha", str(args.smooth_alpha),

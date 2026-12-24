@@ -48,6 +48,11 @@ def frame_topic(arm_id=DEFAULT_ARM_ID):
     return "%s/%s/vr_frame" % (PREFIX, arm_id)
 
 
+def teleop_rpc_topic(arm_id=DEFAULT_ARM_ID):
+    """遥操运行态 RPC 话题：桥 query，teleop queryable（热更新 home / tcp_offset）。"""
+    return "%s/%s/vr_teleop_rpc" % (PREFIX, arm_id)
+
+
 def parse_endpoints(value):
     """配置/命令行里的端点 → tuple。
 

@@ -315,6 +315,9 @@ def test_launcher_argv_accepted_by_server(launcher):
         (["--source", "ws", "--arm-id", "armB", "--zenoh-mode", "peer",
           "--zenoh-connect", "tcp/10.0.0.9:7447,tcp/10.0.0.9:7448",
           "--zenoh-listen", "tcp/0.0.0.0:7448"], False, False),
+        # home pose 覆盖：两种构型各自七个关节角，必须原样到达服务端
+        (["--q-home", *[str(v) for v in range(7)],
+          "--single-q-home", *[str(v + 1) for v in range(7)]], False, False),
     ]
     for argv, expect_hand, expect_gripper in cases:
         args, _cfg = launcher.parse_args(argv)
@@ -340,10 +343,23 @@ def test_launcher_argv_accepted_by_server(launcher):
         assert bool(getattr(parsed, "hand", False)) == expect_hand
         assert bool(getattr(parsed, "gripper", False)) == expect_gripper
         assert bool(getattr(parsed, "real", False)) == args.real
+        assert tuple(getattr(parsed, "q_home", [])) == tuple(getattr(args, "q_home", None) or [])
+        assert tuple(getattr(parsed, "single_q_home", [])) \
+            == tuple(getattr(args, "single_q_home", None) or [])
         if expect_hand:
             assert parsed.hand_remote == args.hand_remote
         if expect_gripper:
             assert parsed.gripper_remote == args.gripper_remote
+
+    # 命令行给出的 home pose 必须真的覆盖进 SimConfig（不是只被 argparse 接住），
+    # 没给的那一个不能被命令行默认值覆盖
+    home = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+    args, _ = launcher.parse_args(["--q-home", *[str(v) for v in home]])
+    forwarded = launcher.build_server_argv(args)
+    parsed = server._build_parser().parse_args(forwarded)
+    merged = server._merge_args({}, parsed)
+    assert get(merged, "sim.q_home") == home
+    assert not hasattr(parsed, "single_q_home")
     for bad_argv in (["--gripper", "--hand"], ["--gripper", "--effector", "hand"],
                      ["--gripper", "--no-effector"]):
         try:
@@ -351,7 +367,7 @@ def test_launcher_argv_accepted_by_server(launcher):
             raise AssertionError("互斥末端参数应被拒绝: %r" % (bad_argv,))
         except SystemExit as exc:
             assert exc.code == 2
-    print("[10] 启动脚本拼的 argv 全部被服务端解析器接住（含互斥末端与 --no-spawn-effector）")
+    print("[10] 启动脚本拼的 argv 全部被服务端解析器接住（含互斥末端、--no-spawn-effector 与 home pose）")
 
 
 def test_package_preflight(launcher):
@@ -378,6 +394,8 @@ def test_vr_source_config():
     [9] 只保证「键在配置文件里存在」，这里保证「值对得上」—— 两者漂了不会报错，
     只会表现为「桥在发、这儿一条也订不到」。
     """
+    from litearm_teleop.vr_source import teleop_rpc_topic
+
     cfg = load()
     assert get(cfg, "vr.source") == DEFAULT_SOURCE
     assert get(cfg, "vr.arm_id") == DEFAULT_ARM_ID
@@ -389,6 +407,7 @@ def test_vr_source_config():
 
     # 话题：必须是桥约定里的那条（arm_id 段跟着配置走）
     assert frame_topic(get(cfg, "vr.arm_id")) == "litearm/v4/armA/vr_frame"
+    assert teleop_rpc_topic(get(cfg, "vr.arm_id")) == "litearm/v4/armA/vr_teleop_rpc"
     print("[12] vr.*：source/arm_id/zenoh_mode/zenoh_connect 出厂值 == 代码常量，"
           "listen 出厂为空；话题 = %s" % frame_topic(get(cfg, "vr.arm_id")))
 

@@ -1372,5 +1372,242 @@ class GripperServerSupervisionTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("gripper_server", snap["processes"])
 
 
+class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
+    async def test_config_set_reset_updates_snapshot_overrides_and_teleop_argv(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "submodules/litearm-vr-teleop/teleop/config"
+            cfg_dir.mkdir(parents=True)
+            (root / "submodules/litearm-vr-teleop/teleop/launch").mkdir(parents=True)
+            (root / "submodules/litearm-vr-teleop/teleop/scripts").mkdir(parents=True)
+            (cfg_dir / "teleop.yaml").write_text(
+                "\n".join(
+                    [
+                        "sim:",
+                        "  q_home: [-1.1, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0]",
+                        "  single_q_home: [0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0]",
+                        "tuning:",
+                        "  tcp_offset: [0.0, 0.0, 0.0]",
+                        "effector:",
+                        "  gripper_tcp_offset: [0.0, 0.0, 0.15]",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            overrides = root / "overrides.json"
+            base_env = {
+                "BRIDGE_ROOT": str(root),
+                "EFFECTOR_KIND": "gripper",
+                "FOLLOW_SERVER_CMD": "",
+                "STATUS_AGGREGATOR_CMD": "",
+                "GRIPPER_SERVER_CMD": "",
+                "EFFECTOR_CMD": "",
+            }
+            cfg = Config.from_env(base_env, overrides_path=overrides)
+            bridge = Bridge(cfg)
+
+            snap0 = bridge.snapshot()
+            self.assertEqual(snap0["effector"]["tcp_offset"], [0.0, 0.0, 0.15])
+            self.assertEqual(snap0["effector"]["tcp_offset_source"], "yaml")
+            self.assertEqual(snap0["effector"]["gripper_tcp_offset"], [0.0, 0.0, 0.15])
+            self.assertEqual(snap0["teleop"]["home_key"], "q_home")
+            self.assertEqual(
+                snap0["teleop"]["home_pose"], [-1.1, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0]
+            )
+            self.assertEqual(snap0["teleop"]["home_pose_source"], "yaml")
+
+            new_home = [-1.2, 0.3, 0.0, -1.4, 0.0, 0.1, 0.0]
+            rep = await bridge.handle_action(
+                {
+                    "action": "config.set",
+                    "config": {
+                        "effector": {"gripper_tcp_offset": [0.0, 0.0, 0.1627]},
+                        "teleop": {"home_pose": new_home},
+                    },
+                }
+            )
+            self.assertTrue(rep["ok"], rep)
+            self.assertEqual(
+                sorted(rep["result"]["applied"]),
+                ["effector.gripper_tcp_offset", "teleop.home_pose"],
+            )
+            self.assertEqual(rep["result"]["pending_restart"], [])
+
+            snap1 = bridge.snapshot()
+            self.assertEqual(snap1["effector"]["tcp_offset"], [0.0, 0.0, 0.1627])
+            self.assertEqual(snap1["effector"]["tcp_offset_source"], "override")
+            self.assertEqual(snap1["teleop"]["home_pose"], new_home)
+            self.assertEqual(snap1["teleop"]["home_pose_source"], "override")
+
+            argv = bridge.cfg.processes["teleop"].argv
+            tcp_idx = argv.index("--tcp-offset")
+            self.assertEqual(list(argv[tcp_idx + 1:tcp_idx + 4]), ["0", "0", "0.1627"])
+            home_idx = argv.index("--q-home")
+            self.assertEqual(
+                list(argv[home_idx + 1:home_idx + 8]),
+                ["-1.2", "0.3", "0", "-1.4", "0", "0.1", "0"],
+            )
+
+            # Persistence across Config reload.
+            reloaded = Config.from_env(base_env, overrides_path=overrides)
+            self.assertEqual(
+                reloaded.effective_tcp_offset(), ((0.0, 0.0, 0.1627), "override")
+            )
+            self.assertEqual(reloaded.effective_home_pose(), (tuple(new_home), "override"))
+
+            # Reset restores teleop.yaml defaults and drops CLI overrides.
+            reset_rep = await bridge.handle_action(
+                {
+                    "action": "config.reset",
+                    "paths": ["effector.gripper_tcp_offset", "teleop.home_pose"],
+                }
+            )
+            self.assertTrue(reset_rep["ok"], reset_rep)
+            snap2 = bridge.snapshot()
+            self.assertEqual(snap2["effector"]["tcp_offset"], [0.0, 0.0, 0.15])
+            self.assertEqual(snap2["effector"]["tcp_offset_source"], "yaml")
+            self.assertEqual(
+                snap2["teleop"]["home_pose"], [-1.1, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0]
+            )
+            self.assertEqual(snap2["teleop"]["home_pose_source"], "yaml")
+            self.assertNotIn("--tcp-offset", bridge.cfg.processes["teleop"].argv)
+            self.assertNotIn("--q-home", bridge.cfg.processes["teleop"].argv)
+
+    async def test_teleop_set_home_and_live_zenoh_rpc_hot_update(self) -> None:
+        from litearm_vr_bridge.protocol import teleop_rpc_topic
+
+        with tempfile.TemporaryDirectory() as td:
+            overrides = Path(td) / "overrides.json"
+            async with running_bridge(
+                wait_teleop=True,
+                overrides_path=overrides,
+                effector_kind="gripper",
+                effector_explicit=True,
+            ) as stack:
+                bridge = stack.bridge
+                bridge._teleop_rpc_timeout_s = 1.0
+                # Legacy/no-queryable teleop: persists override and warns via TeleopUpdateFailed.
+                warn_home = [-1.0, 0.1, 0.0, -1.2, 0.0, 0.0, 0.0]
+                no_rpc = await bridge.handle_action(
+                    {"action": "teleop.set_home", "home_pose": warn_home}
+                )
+                self.assertFalse(no_rpc["ok"])
+                self.assertEqual(no_rpc["code"], "TeleopUpdateFailed")
+                self.assertTrue(overrides.is_file())
+                self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], warn_home)
+
+                # Attach real Zenoh queryable on vr_teleop_rpc simulating teleop.
+                live_state: dict[str, Any] = {
+                    "home": list(warn_home),
+                    "tcp": [0.0, 0.0, 0.0],
+                    "busy": False,
+                    "calls": [],
+                }
+
+                def _on_query(query: Any) -> None:
+                    req = json.loads(bytes(query.payload).decode("utf-8"))
+                    live_state["calls"].append(req)
+                    act = req.get("action")
+                    if act == "set_home":
+                        live_state["home"] = list(req["home_pose"])
+                        resp = {"ok": True, "home_pose": live_state["home"]}
+                    elif act == "set_tcp_offset":
+                        if live_state["busy"]:
+                            resp = {"ok": False, "code": "Busy", "error": "gripping"}
+                        else:
+                            live_state["tcp"] = list(req["tcp_offset"])
+                            resp = {"ok": True, "tcp_offset": live_state["tcp"]}
+                    else:
+                        resp = {"ok": False, "code": "UnknownAction", "error": str(act)}
+                    query.reply(
+                        query.key_expr,
+                        json.dumps(resp, ensure_ascii=False).encode("utf-8"),
+                    )
+
+                queryable = stack.teleop._session.declare_queryable(
+                    teleop_rpc_topic("armA"), _on_query
+                )
+                try:
+                    # teleop.set_home hot-updates live teleop and persists.
+                    home1 = [-0.9, 0.25, 0.0, -1.35, 0.0, 0.05, 0.0]
+                    rep1 = await bridge.handle_action(
+                        {"action": "teleop.set_home", "home_pose": home1}
+                    )
+                    self.assertTrue(rep1["ok"], rep1)
+                    self.assertTrue(rep1["result"]["teleop_updated"])
+                    self.assertTrue(rep1["result"]["persisted"])
+                    self.assertEqual(live_state["home"], home1)
+                    self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], home1)
+
+                    # home.set alias with persist=False updates live without touching disk.
+                    disk_before = overrides.read_text(encoding="utf-8")
+                    home2 = [-0.8, 0.3, 0.1, -1.2, 0.0, 0.1, 0.0]
+                    rep2 = await bridge.handle_action(
+                        {"action": "home.set", "home_pose": home2, "persist": False}
+                    )
+                    self.assertTrue(rep2["ok"], rep2)
+                    self.assertFalse(rep2["result"]["persisted"])
+                    self.assertTrue(rep2["result"]["teleop_updated"])
+                    self.assertEqual(live_state["home"], home2)
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_before)
+
+                    # Invalid home_pose rejected.
+                    bad = await bridge.handle_action(
+                        {"action": "teleop.set_home", "home_pose": [1.0, 2.0]}
+                    )
+                    self.assertFalse(bad["ok"])
+                    self.assertEqual(bad["code"], "BadRequest")
+
+                    # config.set pushes gripper TCP offset live when idle.
+                    tcp_ok = await bridge.handle_action(
+                        {
+                            "action": "config.set",
+                            "config": {"effector": {"gripper_tcp_offset": [0.0, 0.0, 0.1627]}},
+                        }
+                    )
+                    self.assertTrue(tcp_ok["ok"], tcp_ok)
+                    self.assertTrue(tcp_ok["result"]["teleop_updated"])
+                    self.assertEqual(live_state["tcp"], [0.0, 0.0, 0.1627])
+                    self.assertEqual(
+                        bridge.snapshot()["effector"]["tcp_offset"], [0.0, 0.0, 0.1627]
+                    )
+
+                    # Refuses with Busy when teleop rejects tcp_offset mid-grip, leaving disk untouched.
+                    live_state["busy"] = True
+                    disk_tcp = overrides.read_text(encoding="utf-8")
+                    tcp_busy = await bridge.handle_action(
+                        {
+                            "action": "config.set",
+                            "config": {"effector": {"gripper_tcp_offset": [0.0, 0.0, 0.2]}},
+                        }
+                    )
+                    self.assertFalse(tcp_busy["ok"])
+                    self.assertEqual(tcp_busy["code"], "Busy")
+                    self.assertEqual(live_state["tcp"], [0.0, 0.0, 0.1627])
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_tcp)
+                    live_state["busy"] = False
+
+                    # reset=True on teleop.set_home reverts live teleop to default pose.
+                    rep_rst = await bridge.handle_action(
+                        {"action": "teleop.set_home", "reset": True}
+                    )
+                    self.assertTrue(rep_rst["ok"], rep_rst)
+                    self.assertTrue(rep_rst["result"]["teleop_updated"])
+                    self.assertEqual(
+                        live_state["home"], list(bridge.cfg.default_home_pose())
+                    )
+
+                    # config.reset on gripper_tcp_offset reverts live teleop as well.
+                    rst_cfg = await bridge.handle_action(
+                        {"action": "config.reset", "paths": ["effector.gripper_tcp_offset"]}
+                    )
+                    self.assertTrue(rst_cfg["ok"], rst_cfg)
+                    self.assertTrue(rst_cfg["result"]["teleop_updated"])
+                    self.assertEqual(live_state["tcp"], [0.0, 0.0, 0.0])
+                finally:
+                    queryable.undeclare()
+
+
 if __name__ == "__main__":
     unittest.main()

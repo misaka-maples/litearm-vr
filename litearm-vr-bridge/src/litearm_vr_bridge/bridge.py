@@ -22,7 +22,7 @@ from pathlib import Path
 import socket
 import time
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from . import __version__
 from . import ports
@@ -39,6 +39,7 @@ from .config import (
     format_endpoint,
     option_value,
     parse_endpoint,
+    rebuild_teleop_spec,
     reconfigure_effector,
     replace_viewer,
     with_follow_telemetry,
@@ -65,8 +66,8 @@ PROCESS_NAMES = ("teleop", "follow_server", "status_aggregator")
 # "following" = SDK 版 ArmState；"MOVE_JS"/"MOVE_MIT"/"MIT_ALL" = stm32 版逐帧跟随的 mode_name
 MANAGED_ARM_STATES = ("following", "MOVE_JS", "MOVE_MIT", "MIT_ALL")
 
-#: 这些配置项的改动可以留在运行中的桥里（其余都是 restart 档，见 settings）。
-_LIVE_ATTRS = ("log_level",)
+#: 这些配置项的改动可以在运行中的桥里当场生效（其余都是 restart 档，见 settings）。
+_LIVE_ATTRS = ("log_level", "teleop_home_pose", "gripper_tcp_offset")
 
 
 class Bridge:
@@ -146,6 +147,7 @@ class Bridge:
         self._gripper_ready_timeout_s = 5.0
         self._gripper_settle_s = 0.4
         self._gripper_enable_timeout_s = 3.0
+        self._teleop_rpc_timeout_s = 2.5
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -700,10 +702,13 @@ class Bridge:
             return self._action_config_schema()
 
         if action == "config.set":
-            return self._action_config_set(message)
+            return await self._action_config_set(message)
 
         if action == "config.reset":
-            return self._action_config_reset(message)
+            return await self._action_config_reset(message)
+
+        if action in ("teleop.set_home", "home.set"):
+            return await self._action_teleop_set_home(message)
 
         if action in ("ping", "status", "snapshot"):
             self._add_event("info", "pong", "桥在线", {"bridge_version": __version__})
@@ -831,7 +836,7 @@ class Bridge:
             ),
         )
 
-    def _action_config_set(self, message: dict[str, Any]) -> dict[str, Any]:
+    async def _action_config_set(self, message: dict[str, Any]) -> dict[str, Any]:
         patch = message.get("config")
         if not isinstance(patch, dict) or not patch:
             return self._action_refused(
@@ -908,11 +913,42 @@ class Bridge:
         ]
         # 只写改动过的那几项：没改的项不进覆盖层，否则以后改环境变量就压不动它了
         new_file = dict(self._file_overrides)
+        new_effective = dict(self._effective_overrides)
         for path in changed:
             if targets[path] is settings.MISSING:
                 new_file.pop(path, None)
             else:
                 new_file[path] = targets[path]
+        for path in live_changed:
+            if targets[path] is settings.MISSING:
+                new_effective.pop(path, None)
+            else:
+                new_effective[path] = targets[path]
+
+        # 修改夹爪 TCP 偏置时，先在落盘前检查跟随忙态并向运行中 teleop 试推，
+        # 避免 teleop 拒绝（Busy）时覆盖层和内存已被改写。
+        tcp_rpc_reply: dict[str, Any] | None = None
+        push_tcp = (
+            "effector.gripper_tcp_offset" in live_changed
+            and self.cfg.effector_kind == "gripper"
+            and self._teleop_rpc_active()
+        )
+        if push_tcp:
+            if self.governor.following:
+                return self._action_refused(
+                    "Busy", "正在遥操跟随中：请松开 grip 后再修改夹爪 TCP 偏置"
+                )
+            candidate_cfg = self._candidate_config(new_effective, clear_runtime_tcp=True)
+            target_offset, _ = candidate_cfg.effective_tcp_offset(new_effective)
+            tcp_rpc_reply = await self._call_teleop_rpc(
+                {"action": "set_tcp_offset", "tcp_offset": list(target_offset)}
+            )
+            if tcp_rpc_reply is not None and not tcp_rpc_reply.get("ok"):
+                return _receipt_error(
+                    str(tcp_rpc_reply.get("code") or "TeleopUpdateFailed"),
+                    str(tcp_rpc_reply.get("error") or "teleop 拒绝更新 tcp_offset"),
+                )
+
         try:
             settings.save_overrides(self.cfg.overrides_path, new_file)
         except OSError as exc:
@@ -924,12 +960,37 @@ class Bridge:
         # 落盘成功后才改内存：live 档当场生效，restart 档只进覆盖层（等重启）
         self._file_overrides = new_file
         if live_changed:
-            for path in live_changed:
-                if targets[path] is settings.MISSING:
-                    self._effective_overrides.pop(path, None)
-                else:
-                    self._effective_overrides[path] = targets[path]
-            self._apply_live()
+            self._effective_overrides = new_effective
+            self._apply_live(changed_paths=live_changed)
+
+        teleop_updates: dict[str, bool] = {}
+        if push_tcp:
+            ok_tcp = bool(tcp_rpc_reply and tcp_rpc_reply.get("ok"))
+            teleop_updates["tcp_offset"] = ok_tcp
+            if not ok_tcp:
+                self._add_event(
+                    "warn",
+                    "tcp_offset_update_warning",
+                    "运行中的 teleop 未响应 tcp_offset 热更新（可能为旧版本或未接入 zenoh）；配置已保存，下次启动 teleop 时生效",
+                )
+        if "teleop.home_pose" in live_changed and self._teleop_rpc_active():
+            pose, _ = self.cfg.effective_home_pose(self._effective_overrides)
+            home_reply = await self._call_teleop_rpc(
+                {
+                    "action": "set_home",
+                    "home_pose": list(pose),
+                    "mount": self.cfg.teleop_mount,
+                }
+            )
+            ok_home = bool(home_reply and home_reply.get("ok"))
+            teleop_updates["home_pose"] = ok_home
+            if not ok_home:
+                self._add_event(
+                    "warn",
+                    "home_pose_update_warning",
+                    "运行中的 teleop 未响应 home 位姿热更新（可能为旧版本或未接入 zenoh）；配置已保存，下次启动 teleop 时生效",
+                )
+
         pending = self._pending_restart()
         newly_pending = [path for path in pending if path not in previous_pending]
 
@@ -943,20 +1004,25 @@ class Bridge:
                 "applied": live_changed,
                 "pending_restart": pending,
                 **({"newly_pending": newly_pending} if newly_pending else {}),
+                **(
+                    {"teleop_updated": all(teleop_updates.values())}
+                    if teleop_updates
+                    else {}
+                ),
             },
         )
-        return _receipt(
-            "config_set", [],
-            {
-                "changed": changed,
-                "applied": live_changed,
-                "pending_restart": pending,
-                "overrides_file": str(self.cfg.overrides_path),
-                "config": self._config_entries(),
-            },
-        )
+        result_payload: dict[str, Any] = {
+            "changed": changed,
+            "applied": live_changed,
+            "pending_restart": pending,
+            "overrides_file": str(self.cfg.overrides_path),
+            "config": self._config_entries(),
+        }
+        if teleop_updates:
+            result_payload["teleop_updated"] = all(teleop_updates.values())
+        return _receipt("config_set", [], result_payload)
 
-    def _action_config_reset(self, message: dict[str, Any]) -> dict[str, Any]:
+    async def _action_config_reset(self, message: dict[str, Any]) -> dict[str, Any]:
         paths = message.get("paths")
         if not isinstance(paths, list) or not paths:
             return self._action_refused(
@@ -996,6 +1062,29 @@ class Bridge:
             path for path in removed
             if settings.BY_PATH[path].apply == settings.APPLY_LIVE
         ]
+
+        tcp_rpc_reply: dict[str, Any] | None = None
+        push_tcp = (
+            "effector.gripper_tcp_offset" in applied
+            and self.cfg.effector_kind == "gripper"
+            and self._teleop_rpc_active()
+        )
+        if push_tcp:
+            if self.governor.following:
+                return self._action_refused(
+                    "Busy", "正在遥操跟随中：请松开 grip 后再重置夹爪 TCP 偏置"
+                )
+            candidate_cfg = self._candidate_config(new_effective, clear_runtime_tcp=True)
+            target_offset, _ = candidate_cfg.effective_tcp_offset(new_effective)
+            tcp_rpc_reply = await self._call_teleop_rpc(
+                {"action": "set_tcp_offset", "tcp_offset": list(target_offset)}
+            )
+            if tcp_rpc_reply is not None and not tcp_rpc_reply.get("ok"):
+                return _receipt_error(
+                    str(tcp_rpc_reply.get("code") or "TeleopUpdateFailed"),
+                    str(tcp_rpc_reply.get("error") or "teleop 拒绝更新 tcp_offset"),
+                )
+
         try:
             settings.save_overrides(self.cfg.overrides_path, new_file)
         except OSError as exc:
@@ -1007,7 +1096,36 @@ class Bridge:
         self._file_overrides = new_file
         self._effective_overrides = new_effective
         if applied:
-            self._apply_live()
+            self._apply_live(changed_paths=applied)
+
+        teleop_updates: dict[str, bool] = {}
+        if push_tcp:
+            ok_tcp = bool(tcp_rpc_reply and tcp_rpc_reply.get("ok"))
+            teleop_updates["tcp_offset"] = ok_tcp
+            if not ok_tcp:
+                self._add_event(
+                    "warn",
+                    "tcp_offset_update_warning",
+                    "运行中的 teleop 未响应 tcp_offset 热更新（可能为旧版本或未接入 zenoh）；配置已重置，下次启动 teleop 时生效",
+                )
+        if "teleop.home_pose" in applied and self._teleop_rpc_active():
+            pose, _ = self.cfg.effective_home_pose(self._effective_overrides)
+            home_reply = await self._call_teleop_rpc(
+                {
+                    "action": "set_home",
+                    "home_pose": list(pose),
+                    "mount": self.cfg.teleop_mount,
+                }
+            )
+            ok_home = bool(home_reply and home_reply.get("ok"))
+            teleop_updates["home_pose"] = ok_home
+            if not ok_home:
+                self._add_event(
+                    "warn",
+                    "home_pose_update_warning",
+                    "运行中的 teleop 未响应 home 位姿热更新（可能为旧版本或未接入 zenoh）；配置已重置，下次启动 teleop 时生效",
+                )
+
         pending = self._pending_restart()
         self._add_event(
             "info", "config_reset",
@@ -1015,15 +1133,198 @@ class Bridge:
              if removed else "没有需要退回的覆盖项"),
             {"paths": removed, "applied": applied, "pending_restart": pending},
         )
-        return _receipt(
-            "config_reset", [],
-            {
-                "applied": applied,
-                "pending_restart": pending,
-                "overrides_file": str(self.cfg.overrides_path),
-                "config": self._config_entries(),
-            },
+        result_payload: dict[str, Any] = {
+            "applied": applied,
+            "pending_restart": pending,
+            "overrides_file": str(self.cfg.overrides_path),
+            "config": self._config_entries(),
+        }
+        if teleop_updates:
+            result_payload["teleop_updated"] = all(teleop_updates.values())
+        return _receipt("config_reset", [], result_payload)
+
+    async def _action_teleop_set_home(self, message: dict[str, Any]) -> dict[str, Any]:
+        reset = bool(message.get("reset", False))
+        persist = bool(message.get("persist", True))
+        if reset:
+            canonical = ""
+        else:
+            raw: Any = None
+            found = False
+            for key in ("home_pose", "q_home", "pose", "q"):
+                if key in message:
+                    raw = message[key]
+                    found = True
+                    break
+            if not found:
+                return self._action_refused(
+                    "BadRequest",
+                    "teleop.set_home 需要 home_pose（7 个弧度值）或 reset=true",
+                )
+            try:
+                numbers = settings.parse_home_pose(raw)
+            except settings.SettingsError as exc:
+                return self._action_refused("BadRequest", str(exc))
+            canonical = "" if not numbers else json.dumps(numbers)
+
+        next_file = dict(self._file_overrides)
+        next_effective = dict(self._effective_overrides)
+        if reset or (canonical == "" and "TELEOP_HOME_POSE" not in self._base_env):
+            next_file.pop("teleop.home_pose", None)
+            next_effective.pop("teleop.home_pose", None)
+        else:
+            next_file["teleop.home_pose"] = canonical
+            next_effective["teleop.home_pose"] = canonical
+
+        candidate_cfg = self._candidate_config(next_effective)
+        target_pose, target_source = candidate_cfg.effective_home_pose(next_effective)
+
+        teleop_running = self.supervisor.running("teleop") or self.forwarder.subscribed
+        teleop_updated = False
+        if teleop_running and self.session is not None:
+            rpc_reply = await self._call_teleop_rpc(
+                {
+                    "action": "set_home",
+                    "home_pose": list(target_pose),
+                    "mount": self.cfg.teleop_mount,
+                }
+            )
+            if rpc_reply is not None and not rpc_reply.get("ok"):
+                return _receipt_error(
+                    str(rpc_reply.get("code") or "TeleopUpdateFailed"),
+                    str(rpc_reply.get("error") or "teleop 拒绝更新 home 位姿"),
+                )
+            teleop_updated = bool(rpc_reply and rpc_reply.get("ok"))
+
+        persisted = False
+        if persist and self.cfg.overrides_path is not None:
+            try:
+                settings.save_overrides(self.cfg.overrides_path, next_file)
+            except OSError as exc:
+                return self._action_refused(
+                    "ConfigWriteFailed",
+                    f"配置覆盖文件写不进去（{self.cfg.overrides_path}）：{exc}",
+                )
+            self._file_overrides = next_file
+            persisted = True
+
+        self._effective_overrides = next_effective
+        self._apply_live(changed_paths=("teleop.home_pose",))
+
+        result_payload: dict[str, Any] = {
+            "home_pose": list(target_pose),
+            "home_key": self.cfg.home_key(),
+            "mount": self.cfg.teleop_mount,
+            "source": target_source,
+            "persisted": persisted,
+            "teleop_running": teleop_running,
+            "teleop_updated": teleop_updated,
+        }
+        if teleop_running and not teleop_updated:
+            msg = "运行中的 teleop 未响应 home 位姿热更新（可能为旧版本或未接入 zenoh）；配置已保存，下次启动 teleop 时生效"
+            self._add_event("warn", "home_pose_update_warning", msg, result_payload)
+            return _receipt_error("TeleopUpdateFailed", msg, result_payload)
+
+        self._add_event(
+            "info",
+            "home_pose_updated",
+            f"已更新 VR 遥操 home 位姿（{self.cfg.home_key()}）"
+            + ("，已热更新至运行中的 teleop" if teleop_updated else "，下次启动 teleop 生效"),
+            result_payload,
         )
+        return _receipt("home_pose_updated", [], result_payload)
+
+    def _candidate_config(
+        self,
+        effective_overrides: dict[str, Any],
+        *,
+        clear_runtime_tcp: bool = False,
+    ) -> Config:
+        reference = Config.from_env(self._base_env, overrides=effective_overrides)
+        return replace(
+            self.cfg,
+            teleop_home_pose=reference.teleop_home_pose,
+            gripper_tcp_offset=reference.gripper_tcp_offset,
+            teleop_tcp_offset=(
+                reference.teleop_tcp_offset
+                if clear_runtime_tcp
+                else self.cfg.teleop_tcp_offset
+            ),
+            teleop_tcp_offset_runtime=(
+                False if clear_runtime_tcp else self.cfg.teleop_tcp_offset_runtime
+            ),
+            teleop_yaml_loaded=(
+                self.cfg.teleop_yaml_loaded or reference.teleop_yaml_loaded
+            ),
+            teleop_yaml_q_home=(
+                reference.teleop_yaml_q_home
+                if reference.teleop_yaml_loaded
+                else self.cfg.teleop_yaml_q_home
+            ),
+            teleop_yaml_single_q_home=(
+                reference.teleop_yaml_single_q_home
+                if reference.teleop_yaml_loaded
+                else self.cfg.teleop_yaml_single_q_home
+            ),
+            teleop_yaml_tcp_offset=(
+                reference.teleop_yaml_tcp_offset
+                if reference.teleop_yaml_loaded
+                else self.cfg.teleop_yaml_tcp_offset
+            ),
+            teleop_yaml_gripper_tcp_offset=(
+                reference.teleop_yaml_gripper_tcp_offset
+                if reference.teleop_yaml_loaded
+                else self.cfg.teleop_yaml_gripper_tcp_offset
+            ),
+            teleop_yaml_hand_tcp_offset=(
+                reference.teleop_yaml_hand_tcp_offset
+                if reference.teleop_yaml_loaded
+                else self.cfg.teleop_yaml_hand_tcp_offset
+            ),
+        )
+
+    def _teleop_rpc_active(self) -> bool:
+        return bool(
+            self.session is not None
+            and (self.supervisor.running("teleop") or self.forwarder.subscribed)
+        )
+
+    async def _call_teleop_rpc(
+        self, payload: dict[str, Any], *, timeout_s: float | None = None
+    ) -> dict[str, Any] | None:
+        session = self.session
+        if session is None:
+            return None
+        timeout = self._teleop_rpc_timeout_s if timeout_s is None else timeout_s
+        topic = protocol.teleop_rpc_topic(self.cfg.zenoh_arm_id)
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        def _query() -> dict[str, Any] | None:
+            import zenoh
+
+            replies = session.get(
+                topic,
+                payload=encoded,
+                timeout=timeout,
+                consolidation=zenoh.QueryConsolidation(zenoh.ConsolidationMode.NONE),
+            )
+            for reply in replies:
+                ok = getattr(reply, "ok", None)
+                if ok is None:
+                    continue
+                try:
+                    parsed = json.loads(bytes(ok.payload))
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(parsed, dict):
+                    return parsed
+            return None
+
+        try:
+            return await asyncio.to_thread(_query)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("遥操运行态 RPC %s 失败：%s", topic, exc)
+            return None
 
     def _overrides_anywhere(self) -> set[str]:
         return set(self._file_overrides) | set(self._effective_overrides)
@@ -1049,15 +1350,29 @@ class Bridge:
             self._pending_restart(),
         )
 
-    def _apply_live(self) -> None:
-        """把 live 档的值套进运行中的 cfg（今天只有 `log_level`）。"""
+    def _apply_live(self, *, changed_paths: Iterable[str] = ()) -> None:
+        """把 live 档的值套进运行中的 cfg，并重建受管 teleop 启动命令行。"""
+        changed = set(changed_paths)
         reference = Config.from_env(
             self._base_env, overrides=self._effective_overrides
         )
-        self.cfg = replace(
+        updates: dict[str, Any] = {
+            attr: getattr(reference, attr) for attr in _LIVE_ATTRS
+        }
+        if "effector.gripper_tcp_offset" in changed:
+            updates["teleop_tcp_offset_runtime"] = False
+            updates["teleop_tcp_offset"] = reference.teleop_tcp_offset
+        self.cfg = replace(self.cfg, **updates)
+        new_spec = rebuild_teleop_spec(
             self.cfg,
-            **{attr: getattr(reference, attr) for attr in _LIVE_ATTRS},
+            base_env=self._base_env,
+            effective_overrides=self._effective_overrides,
         )
+        if new_spec is not None:
+            specs = dict(self.cfg.processes)
+            specs["teleop"] = new_spec
+            self.cfg = replace(self.cfg, processes=specs)
+            self.supervisor.respec({"teleop": new_spec})
         level = getattr(logging, str(self.cfg.log_level).strip().upper(), logging.INFO)
         logging.getLogger().setLevel(level)
 
@@ -1822,6 +2137,9 @@ class Bridge:
             if (eff_record is not None and eff_record.kind == "gripper")
             else ""
         )
+        eff_tcp, eff_tcp_source = self.cfg.effective_tcp_offset(self._effective_overrides)
+        grip_tcp = self.cfg.effective_gripper_tcp_offset()
+        eff_home, eff_home_source = self.cfg.effective_home_pose(self._effective_overrides)
         return {
             "ts": now_wall_ms,
             # 话题中段就是臂身份；上位机按它把一份快照分到对应那条臂（双臂时一条订阅
@@ -1908,6 +2226,17 @@ class Bridge:
                 "managed": self.supervisor.configured("effector"),
                 "gripper_managed": self.supervisor.configured(GRIPPER_SERVER_PROCESS),
                 "status": self.supervisor.statuses().get("effector", "disabled"),
+                "tcp_offset": list(eff_tcp),
+                "tcp_offset_source": eff_tcp_source,
+                "gripper_tcp_offset": list(grip_tcp) if grip_tcp is not None else None,
+            },
+            "teleop": {
+                "mount": self.cfg.teleop_mount,
+                "home_key": self.cfg.home_key(),
+                "home_pose": list(eff_home),
+                "home_pose_source": eff_home_source,
+                "home_pose_default": list(self.cfg.default_home_pose()),
+                "tcp_offset": list(eff_tcp),
             },
             "processes": processes,
             "processes_detail": self.supervisor.details(),

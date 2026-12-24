@@ -909,6 +909,60 @@ class AnchoredTrackingTests(unittest.TestCase):
                     ee_R @ np.diag(signs),
                 )
 
+    def test_runtime_set_home_and_tcp_offset(self):
+        # Single side -> q_home; changing home mid-homing must not alter in-flight target.
+        side_sim = LiteArmTeleopSim(viewer="rviz", dual=False, side=True, upright=False)
+        self.sims.append(side_sim)
+        self.assertEqual(side_sim.home_key(), "q_home")
+        arm = side_sim.arms()["left"]
+        first_home = np.array([-1.0, 0.2, 0.0, -1.3, 0.0, 0.0, 0.0])
+        side_sim.set_home(first_home)
+        np.testing.assert_allclose(side_sim.active_home(), first_home)
+        arm._set_q(np.array([-1.5, 0.5, 0.0, -1.7, 0.0, 0.0, 0.0]))
+        self.assertTrue(side_sim.start_homing("left", now=0.0))
+
+        # Mutating home mid-homing must only apply to the NEXT homing.
+        second_home = np.array([-0.8, 0.4, 0.1, -1.1, 0.0, 0.2, 0.0])
+        side_sim.set_home(second_home)
+        arm.tick(now=arm._homing_duration + 0.1)
+        self.assertFalse(arm.is_homing())
+        np.testing.assert_allclose(arm._get_q(), first_home, atol=1e-6)
+
+        # Next homing moves to second_home.
+        self.assertTrue(side_sim.start_homing("left", now=10.0))
+        arm.tick(now=10.0 + arm._homing_duration + 0.1)
+        np.testing.assert_allclose(arm._get_q(), second_home, atol=1e-6)
+
+        # TCP offset updates when idle and refuses while actively gripping.
+        self.assertEqual(side_sim.set_tcp_offset([0.0, 0.0, 0.1627]), [0.0, 0.0, 0.1627])
+        self.assertEqual(side_sim.tcp_offset(), [0.0, 0.0, 0.1627])
+        np.testing.assert_allclose(arm._tcp_offset, [0.0, 0.0, 0.1627])
+        arm.start([0.0, 0.0, 0.0], IDENTITY_QUAT, 20.0)
+        with self.assertRaises(RuntimeError):
+            side_sim.set_tcp_offset([0.0, 0.0, 0.2])
+        np.testing.assert_allclose(arm._tcp_offset, [0.0, 0.0, 0.1627])
+        arm.pause()
+        self.assertEqual(side_sim.set_tcp_offset([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0])
+
+        # Single upright -> single_q_home.
+        up_sim = LiteArmTeleopSim(viewer="rviz", dual=False, side=False, upright=True)
+        self.sims.append(up_sim)
+        self.assertEqual(up_sim.home_key(), "single_q_home")
+        up_home = [0.2, -0.4, 0.0, -1.8, 0.0, 0.1, 0.0]
+        self.assertEqual(up_sim.set_home(up_home), up_home)
+        np.testing.assert_allclose(up_sim.arms()["right"]._home, up_home)
+
+        # Dual side mirrors right arm using mirror_signs.
+        dual_sim = LiteArmTeleopSim(viewer="rviz", dual=True, side=True, upright=False)
+        self.sims.append(dual_sim)
+        self.assertEqual(dual_sim.home_key(), "q_home")
+        dual_home = np.array([-1.2, 0.3, 0.2, -1.5, 0.1, 0.2, -0.1])
+        dual_sim.set_home(dual_home)
+        np.testing.assert_allclose(dual_sim.arms()["left"]._home, dual_home)
+        np.testing.assert_allclose(
+            dual_sim.arms()["right"]._home, dual_home * dual_sim._cfg.mirror_signs
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

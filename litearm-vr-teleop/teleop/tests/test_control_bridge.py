@@ -581,6 +581,67 @@ class ControlBridgeTest(unittest.TestCase):
         self.assertEqual(len(keepalives), 1)
         self.assertEqual(keepalives[0]["dq"], [0.0] * 7)
 
+    def test_handle_runtime_command(self):
+        state = {"home": [0.0] * 7, "tcp": [0.0, 0.0, 0.0], "busy": False}
+        self.sim.home_key = lambda: "single_q_home"
+        self.sim.active_home = lambda: list(state["home"])
+        self.sim.tcp_offset = lambda: list(state["tcp"])
+
+        def _set_home(q):
+            if len(q) != 7:
+                raise ValueError("need 7")
+            state["home"] = [float(v) for v in q]
+            return list(state["home"])
+
+        def _set_tcp(off):
+            if state["busy"]:
+                raise RuntimeError("busy")
+            if len(off) != 3:
+                raise ValueError("need 3")
+            state["tcp"] = [float(v) for v in off]
+            return list(state["tcp"])
+
+        self.sim.set_home = _set_home
+        self.sim.set_tcp_offset = _set_tcp
+
+        got = self.bridge.handle_runtime_command({"action": "get_state"})
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["home_key"], "single_q_home")
+        self.assertEqual(got["tcp_offset"], [0.0, 0.0, 0.0])
+
+        res_home = self.bridge.handle_runtime_command(
+            {"action": "set_home", "home_pose": [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0]}
+        )
+        self.assertTrue(res_home["ok"])
+        self.assertEqual(res_home["home_key"], "single_q_home")
+        self.assertEqual(res_home["home_pose"], [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0])
+
+        bad_home = self.bridge.handle_runtime_command(
+            {"action": "set_home", "home_pose": [0.1, 0.2]}
+        )
+        self.assertFalse(bad_home["ok"])
+        self.assertEqual(bad_home["code"], "BadRequest")
+
+        res_tcp = self.bridge.handle_runtime_command(
+            {"action": "set_tcp_offset", "tcp_offset": [0.0, 0.0, 0.1627]}
+        )
+        self.assertTrue(res_tcp["ok"])
+        self.assertEqual(res_tcp["tcp_offset"], [0.0, 0.0, 0.1627])
+
+        state["busy"] = True
+        busy_tcp = self.bridge.handle_runtime_command(
+            {"action": "set_tcp_offset", "tcp_offset": [0.0, 0.0, 0.2]}
+        )
+        self.assertFalse(busy_tcp["ok"])
+        self.assertEqual(busy_tcp["code"], "Busy")
+
+        self.assertEqual(
+            self.bridge.handle_runtime_command("bad")["code"], "BadRequest"
+        )
+        self.assertEqual(
+            self.bridge.handle_runtime_command({"action": "nope"})["code"], "UnknownAction"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

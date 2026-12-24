@@ -17,7 +17,7 @@
 
 | 档位 | 含义 | 今天有哪些 |
 | --- | --- | --- |
-| `live` | 当场生效 | `bridge.log_level` |
+| `live` | 当场生效 | `bridge.log_level`、`effector.gripper_tcp_offset`、`teleop.home_pose` |
 | `restart` | 写进覆盖层，**重启桥**后生效；保存回执里会标明 `pending_restart` | 其余可写项 |
 | `locked` | 不从页面上改（改了会把上位机自己踢下线，或属于部署事实） | `bridge.host/port/...` |
 
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -46,7 +47,10 @@ __all__ = [
     "SettingsError",
     "SETTINGS",
     "BY_PATH",
+    "MOUNT_ENV",
     "coerce",
+    "parse_home_pose",
+    "parse_tcp_offset",
     "config_home",
     "default_overrides_path",
     "default_manifest_path",
@@ -143,6 +147,19 @@ SETTINGS: tuple[Setting, ...] = (
         "machine.gripper", "bool", "teleop_gripper", ("TELEOP_GRIPPER",),
         APPLY_RESTART,
         doc="夹爪开关（本机端点由桥托管 gripper_server，远端端点外部运行；CAN 口在臂映射卡里改）",
+    ),
+    Setting(
+        "effector.gripper_tcp_offset", "text", "gripper_tcp_offset",
+        ("TELEOP_GRIPPER_TCP_OFFSET",),
+        APPLY_LIVE,
+        doc="夹爪法兰系 TCP 偏置 [x, y, z]（米，JSON 数组或逗号/空格分隔，如 [0, 0, 0.1627]）；"
+            "留空 = 回退 TELEOP_TCP_OFFSET / teleop.yaml；松开 grip 时保存立即生效",
+    ),
+    Setting(
+        "teleop.home_pose", "text", "teleop_home_pose", ("TELEOP_HOME_POSE",),
+        APPLY_LIVE,
+        doc="七关节 A 键回零 home 位姿（弧度，JSON 数组或逗号/空格分隔，对应当前构型 "
+            "q_home / single_q_home）；留空 = 用 teleop.yaml 默认；保存立即生效，无需重启桥",
     ),
     # ── 跟随服务怎么跑 ──────────────────────────────────────────────────────
     Setting(
@@ -352,6 +369,59 @@ _TRUE = ("1", "true", "yes", "y", "on")
 _FALSE = ("0", "false", "no", "n", "off")
 
 
+def _parse_float_vector(
+    value: Any, *, path: str, length: int, label: str
+) -> list[float]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            parsed: Any = json.loads(text)
+        except ValueError:
+            parsed = text.replace(",", " ").split()
+    elif isinstance(value, (list, tuple)):
+        parsed = list(value)
+    else:
+        raise SettingsError(f"{path} 得是 {length} 个数字（{label}），拿到 {value!r}")
+    if not isinstance(parsed, (list, tuple)):
+        raise SettingsError(f"{path} 得是 {length} 个数字（{label}），拿到 {value!r}")
+    numbers: list[float] = []
+    for item in parsed:
+        if isinstance(item, bool):
+            raise SettingsError(f"{path} 得是 {length} 个数字（{label}），拿到 {value!r}")
+        try:
+            num = float(item)
+        except (TypeError, ValueError):
+            raise SettingsError(
+                f"{path} 得是 {length} 个数字（{label}），拿到 {value!r}"
+            ) from None
+        if not math.isfinite(num):
+            raise SettingsError(f"{path} 不能包含 NaN / inf")
+        numbers.append(0.0 if num == 0.0 else num)
+    if len(numbers) != length:
+        raise SettingsError(
+            f"{path} 需要 {length} 个数字（{label}），拿到 {len(numbers)} 个"
+        )
+    return numbers
+
+
+def parse_home_pose(value: Any) -> list[float]:
+    """把七关节 home pose 解析成弧度列表；空串 = 未设置。"""
+    return _parse_float_vector(
+        value, path="teleop.home_pose", length=7, label="关节角，弧度"
+    )
+
+
+def parse_tcp_offset(value: Any) -> list[float]:
+    """把夹爪 TCP 偏置解析成 3 维米值列表 [x, y, z]；空串 = 未设置。"""
+    return _parse_float_vector(
+        value, path="effector.gripper_tcp_offset", length=3, label="x/y/z，米"
+    )
+
+
 def coerce(spec: Setting, value: Any) -> Any:
     """把页面交回来的值转成桥内部的值；不认就抛 `SettingsError`（带原话）。"""
     if spec.kind == "bool":
@@ -383,6 +453,14 @@ def coerce(spec: Setting, value: Any) -> Any:
         raise SettingsError(
             f"{spec.path} 只认 {' / '.join(spec.values)}，拿到 {value!r}"
         )
+
+    if spec.path == "teleop.home_pose":
+        numbers = parse_home_pose(value)
+        return "" if not numbers else json.dumps(numbers)
+
+    if spec.path == "effector.gripper_tcp_offset":
+        numbers = parse_tcp_offset(value)
+        return "" if not numbers else json.dumps(numbers)
 
     return str(value)
 
