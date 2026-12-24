@@ -140,19 +140,25 @@ limp（不使能、不发帧），收到第一个目标才按需 re-enable。要
 
 ## 灵巧手服务（`hand_server.py`）
 
-L6 灵巧手由 `hand_server.py` 单独驱动，与臂的 follow server、夹爪服务并列（同属「收指令、驱电机」的硬件层）：
+Linkerbot 灵巧手由 `hand_server.py`（经 `linkerbot_adapter.py`）单独驱动，与臂的 follow server、夹爪服务并列（同属「收指令、驱电机」的硬件层）：
 
 ```bash
-./run_hand_server.sh --can can0 --port 9004            # 真机灵巧手
+./run_hand_server.sh --can can0 --model auto --port 9004   # 自动发现已连接机型
+./run_hand_server.sh --can can0 --model L6 --port 9004     # 显式指定机型
 ```
 
-协议：TCP，一行一条 JSON，`{"cmd":"close","side":"left"}` / `{"cmd":"open","side":"right"}` / `{"cmd":"ping"}`。
-`side` 为 `"left"` / `"right"`，即左右手各自握拳/张开。底层调 `hand_grasp` 的 `left_close/right_close/…`
-（**阻塞**，约 1.5s），故入队后由后台线程串行执行（左右手共用一条 CAN 总线，本就无法并行）。
-依赖 linkerbot SDK（`hand_grasp` + `src/`），由 `run_hand_server.sh` 压进 `PYTHONPATH`（默认
-`$HOME/sl/linkerbot-python-sdk-main`，可用 `LINKERBOT_SDK` 覆盖）。
+- **协议**：TCP，一行一条 JSON，`{"cmd":"close","side":"left"}` / `{"cmd":"open","side":"right"}` / `{"cmd":"ping"}`。`side` 为 `"left"` / `"right"`，握拳默认两段式（先卷四指，延迟 `--thumb-delay` 后再扣拇指），所有指令经后台队列串行执行，避免同一 CAN 总线并发冲突或阻塞 TCP 线程。`ping` 返回 `{"ok":true,"cmd":"ping","can":...,"model":...,"connected":{...}}`。
+- **支持机型**：`auto`（调用 `discover_hands()` 自动发现 SocketCAN 灵巧手）及显式 `L6`、`O6`、`L20Lite`、`L20`、`O20`、`L30`、`O30`、`A30`。可通过 `follow.yaml` 的 `hand` 段或命令行（`--model`、`--transport auto|can|can_fd`、`--protocol auto|legacy|hop|l30_z`、`--hop-request-id`、`--thumb-delay`、`--command-timeout`）配置。`L30` 无需左右侧（`side=None`）且自动调用 `enable()`；显式指定 `A30` 必须传 `--hop-request-id`。
+- **随包 SDK 与依赖**：`vendor/` 内随包携带未修改的 `linkerbot_hand` v1.2.0（`dcdc5af`，MIT）与 `linkerbot_transport` v1.0.2（`2ea1f30`，MIT），详见各自 `VENDORED.md`。可用 `LINKERBOT_SDK` 覆盖（支持 `<dir>` 或 `<dir>/src`）。宿主机需安装 `python-can>=4.6.1,<5.0`：`python3 -m pip install "python-can>=4.6.1,<5.0"`。
 
-⚠️ 灵巧手 CAN 需先 up（1Mbps classic）：`sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up`
+启动前需先拉起 CAN 接口：
+
+```bash
+# 经典 CAN（L6/O6 legacy, L20Lite, L20）
+sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up
+# CAN FD（O20, L30, O30, A30 及 HOP FD 模式）
+sudo ip link set can0 type can bitrate 1000000 dbitrate 5000000 fd on && sudo ip link set can0 up
+```
 
 ## 状态汇总服务（`status_aggregator.py`）
 

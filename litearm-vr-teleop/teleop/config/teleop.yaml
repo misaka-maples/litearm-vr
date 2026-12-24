@@ -337,9 +337,9 @@ effector:
   # 兼容开关：true 等价于 kind: hand（不可与 gripper 同时开启）
   hand: false
   hand_remote: 127.0.0.1:9004    # 灵巧手服务 hand_server.py 地址 host:port
-  # 灵巧手标定 TCP 偏置 [x, y, z]（米，法兰局部系）：~ = 未标定，自动回退 tuning.tcp_offset 并告警。
-  # CAD 参考：L6 四指指根中心沿法兰 +Z 约 ~0.1182 m，须以实机旋转标定为准，勿直接硬编码。
-  hand_tcp_offset: ~
+  # 灵巧手临时 TCP 偏置 [x, y, z]（米，法兰局部系）：实测法兰面到四指指根 84.93 mm（沿法兰 +Z）。
+  # 暂用该游标卡尺测量值，后续须以实机旋转标定为准（可用 --tcp-offset X Y Z 覆盖）。
+  hand_tcp_offset: [0.0, 0.0, 0.08493]
   # 兼容开关：true 等价于 kind: gripper（不可与 hand 同时开启）
   gripper: false
   gripper_remote: 127.0.0.1:9003 # 夹爪服务 gripper_server.py 地址 host:port

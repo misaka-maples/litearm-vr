@@ -313,6 +313,11 @@ def run_checks(
         checks.append(_check_process_contract(name, spec))
     checks.append(_check_hardware(cfg))
     checks.append(_check_effector_config(cfg, world))
+    if (
+        getattr(cfg, "effector_kind", "none") == "hand"
+        and not (getattr(cfg, "effector_conflict", "") or "")
+    ):
+        checks.append(_check_hand_sdk(cfg, world, environ))
     checks.append(_check_follow_tools(cfg, world, environ))
     checks.append(_check_teleop_python(cfg, world, environ))
     checks.append(_check_display(cfg, environ))
@@ -348,6 +353,64 @@ def _check_effector_config(cfg: Config, world: Probes) -> Check:
             f"需要驱动硬件时请启动 litearm-vr-follow/{script}",
         )
     return Check("effector", OK, f"已配置独立末端节点：{kind}")
+
+
+def _check_hand_sdk(cfg: Config, world: Probes, env: dict[str, str]) -> Check:
+    """启用灵巧手时检查 linkerbot_hand SDK 与宿主机 python-can 可用性（不拦启动）。"""
+    searched: list[str] = []
+    source_dir: Path | None = None
+
+    explicit = (env.get("LINKERBOT_SDK") or "").strip()
+    if explicit:
+        base = Path(os.path.expanduser(explicit))
+        for cand in (base, base / "src"):
+            searched.append(str(cand))
+            if (cand / "linkerbot_hand" / "__init__.py").is_file():
+                source_dir = cand
+                break
+
+    if source_dir is None:
+        follow_candidates: list[Path] = []
+        follow_env = (env.get("FOLLOW_REPO") or "").strip()
+        if follow_env:
+            follow_candidates.append(Path(os.path.expanduser(follow_env)))
+        if cfg.repo_root is not None:
+            follow_candidates.append(cfg.repo_root / "submodules" / "litearm-vr-follow")
+            follow_candidates.append(cfg.repo_root / "litearm-vr-follow")
+        for follow_dir in follow_candidates:
+            vendor_dir = follow_dir / "vendor"
+            searched.append(str(vendor_dir))
+            if (vendor_dir / "linkerbot_hand" / "__init__.py").is_file():
+                source_dir = vendor_dir
+                break
+
+    exe = world.which("python3") or "python3"
+    if source_dir is not None:
+        can_ok, can_detail = world.import_probe(exe, ("can",), 10.0)
+        if can_ok:
+            return Check(
+                "hand_sdk",
+                OK,
+                f"linkerbot_hand SDK 在 {source_dir}（{exe} 已装 python-can）",
+            )
+        return Check(
+            "hand_sdk",
+            WARN,
+            f"linkerbot_hand SDK 在 {source_dir}，但 {exe} 缺少 python-can：{can_detail}",
+            'python3 -m pip install "python-can>=4.6.1,<5.0"（或 python3 -m pip install linkerbot-hand）',
+        )
+
+    ok, detail = world.import_probe(exe, ("linkerbot_hand",), 10.0)
+    if ok:
+        return Check("hand_sdk", OK, f"{exe}：{detail}")
+
+    where = "、".join(searched) if searched else "（无可用源码路径）"
+    return Check(
+        "hand_sdk",
+        WARN,
+        f"未找到 linkerbot_hand SDK（查过：{where}；{exe} 也 import 不到：{detail}）",
+        "设 LINKERBOT_SDK=<linkerbot-hand-python-sdk>/src 或 python3 -m pip install linkerbot-hand",
+    )
 
 
 def _check_legacy_env(cfg: Config) -> Check:

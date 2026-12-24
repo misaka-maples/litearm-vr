@@ -193,24 +193,43 @@ Note: the gripper CAN interface must be up first (1 Mbps classic):
 
 ## Dexterous hand service (`hand_server.py`)
 
-The L6 hand is driven by `hand_server.py`, alongside the arm follow server and
-the gripper service (the same "receive command, drive motor" hardware layer):
+Linkerbot dexterous hands are driven by `hand_server.py` (via
+`linkerbot_adapter.py`), alongside the arm follow server and the gripper
+service (the same "receive command, drive motor" hardware layer):
 
 ```bash
-./run_hand_server.sh --can can0 --port 9004            # real hand
+./run_hand_server.sh --can can0 --model auto --port 9004   # auto-detect connected hand
+./run_hand_server.sh --can can0 --model L6 --port 9004     # explicit model
 ```
 
-Protocol: TCP, one JSON object per line: `{"cmd":"close","side":"left"}` /
-`{"cmd":"open","side":"right"}` / `{"cmd":"ping"}`. `side` is `"left"` or
-`"right"`, so the two hands make a fist or open independently. It calls
-`hand_grasp`'s `left_close/right_close/...` (**blocking**, about 1.5 s), so a
-background thread executes queued commands serially (the two hands share one CAN
-bus and cannot run in parallel anyway). Depends on the linkerbot SDK
-(`hand_grasp` + `src/`), which `run_hand_server.sh` adds to `PYTHONPATH`
-(default `$HOME/sl/linkerbot-python-sdk-main`, override with `LINKERBOT_SDK`).
+- **Protocol**: TCP, one JSON object per line: `{"cmd":"close","side":"left"}` /
+  `{"cmd":"open","side":"right"}` / `{"cmd":"ping"}`. `side` is `"left"` or
+  `"right"`, so the two hands close (two-stage grasp: four fingers first, then
+  thumb after `--thumb-delay`) or open independently. `ping` returns
+  `{"ok":true,"cmd":"ping","can":...,"model":...,"connected":{...}}`. All
+  commands share a background FIFO worker queue so concurrent requests never
+  race on the CAN bus or block the TCP threads.
+- **Supported models**: `auto` (SocketCAN discovery via `discover_hands()`) plus
+  explicit `L6`, `O6`, `L20Lite`, `L20`, `O20`, `L30`, `O30`, and `A30`.
+  Configurable via `follow.yaml` (`hand:` section) or CLI flags (`--model`,
+  `--transport auto|can|can_fd`, `--protocol auto|legacy|hop|l30_z`,
+  `--hop-request-id`, `--thumb-delay`, `--command-timeout`).
+  `L30` is side-independent (`side=None`) and automatically calls `enable()`;
+  explicit `A30` requires `--hop-request-id`.
+- **Vendored SDK & dependencies**: ships unmodified `linkerbot_hand` v1.2.0
+  (`dcdc5af`, MIT) and `linkerbot_transport` v1.0.2 (`2ea1f30`, MIT) under
+  `vendor/` (see each `VENDORED.md`). `LINKERBOT_SDK` overrides the SDK path
+  (`<dir>` or `<dir>/src`). The host must install `python-can>=4.6.1,<5.0`:
+  `python3 -m pip install "python-can>=4.6.1,<5.0"`.
 
-Note: the hand CAN interface must be up first (1 Mbps classic):
-`sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up`
+Bring up the CAN interface before starting `run_hand_server.sh`:
+
+```bash
+# Classic CAN (L6/O6 legacy, L20Lite, L20)
+sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up
+# CAN FD (O20, L30, O30, A30, and HOP FD mode)
+sudo ip link set can0 type can bitrate 1000000 dbitrate 5000000 fd on && sudo ip link set can0 up
+```
 
 ## Status aggregator (`status_aggregator.py`)
 

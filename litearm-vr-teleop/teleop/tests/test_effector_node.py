@@ -126,8 +126,17 @@ class EffectorResolutionTest(unittest.TestCase):
         hand = resolve_effector_selection(cfg, cli_hand=True)
         self.assertEqual(hand.kind, "hand")
         self.assertEqual(hand.remote, "127.0.0.1:9004")
-        self.assertEqual(hand.tcp_offset, (0.0, 0.0, 0.0))
-        self.assertIsNotNone(hand.fallback_warning)
+        self.assertEqual(hand.tcp_offset, (0.0, 0.0, 0.08493))
+        self.assertEqual(hand.offset_source, "effector:hand")
+        self.assertIsNone(hand.fallback_warning)
+
+        hand_unset = resolve_effector_selection(
+            {"tuning": {"tcp_offset": [0.0, 0.0, 0.0]}, "effector": {"hand_tcp_offset": None, "hand_remote": "127.0.0.1:9004"}},
+            cli_hand=True,
+        )
+        self.assertEqual(hand_unset.tcp_offset, (0.0, 0.0, 0.0))
+        self.assertIsNotNone(hand_unset.fallback_warning)
+        self.assertIn("hand", hand_unset.fallback_warning or "")
 
     def test_mutual_exclusion_errors_and_precedence(self) -> None:
         cfg = {

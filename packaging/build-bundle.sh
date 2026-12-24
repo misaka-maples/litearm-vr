@@ -392,7 +392,9 @@ cat > "$PKG/build-info.json" <<EOF
   "teleop_frozen_built_from": "this repository's teleop source",
   "bundled_sdk": {
     "litearm-python": "$LITEARM_PYTHON_REF",
-    "litegrip-python": "$LITEGRIP_PYTHON_REF"
+    "litegrip-python": "$LITEGRIP_PYTHON_REF",
+    "linkerbot-hand": "$LINKERBOT_HAND_REF",
+    "linkerbot-transport": "$LINKERBOT_TRANSPORT_REF"
   },
   "wheelhouse": "cp310/abi3 offline wheels (websockets, eclipse-zenoh, tomli, setuptools, wheel, pyserial)"
 }

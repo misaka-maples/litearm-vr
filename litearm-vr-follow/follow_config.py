@@ -90,6 +90,12 @@ SCHEMA = {
     ]),
     "hand": ("hand_server.py", [
         ("can", "can", "scalar"),
+        ("model", "model", "scalar"),
+        ("transport", "transport", "scalar"),
+        ("protocol", "protocol", "scalar"),
+        ("hop_request_id", "hop-request-id", "scalar"),
+        ("thumb_delay", "thumb-delay", "scalar"),
+        ("command_timeout", "command-timeout", "scalar"),
         ("host", "host", "scalar"),
         ("port", "port", "scalar"),
     ]),

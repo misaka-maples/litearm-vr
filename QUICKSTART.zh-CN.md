@@ -24,10 +24,10 @@
 
 **真机（可选）**
 
-- LiteArm V4 七轴臂；可选夹爪与 L6 灵巧手。
+- LiteArm V4 七轴臂；可选夹爪或 Linkerbot 灵巧手（`L6`/`O6`/`L20Lite`/`L20`/`O20`/`L30`/`O30`/`A30`）。
 - 一种臂接口：USB 串口（`/dev/ttyACM*`，STM32 路线）**或** SocketCAN 适配器（`can0`，
   SDK 路线）。两者不能同时使用。
-- CAN 总线配成经典 CAN，1 Mbps。
+- CAN 总线配成经典 CAN，1 Mbps（CAN FD 灵巧手机型如 `O20`/`L30`/`O30`/`A30` 需 1 Mbps / 5 Mbps `fd on`）。
 - 串口权限：把用户加入 `dialout` 组，然后重新登录：
 
   ```bash
@@ -113,8 +113,8 @@ cd ..
 | --- | --- | --- |
 | 臂·STM32 路线（`run_stm32_server.sh`） | `litearm`（litearm-python） | `LITEARM_PY_SRC` |
 | 臂·SDK 路线（`run_sdk_server.sh`） | `pylitearm` | — |
-| 夹爪（`run_gripper_server.sh`） | `litegrip`（litegrip-python） | `LITEGRIP_SDK` |
-| 灵巧手（`run_hand_server.sh`） | linkerbot SDK | `LINKERBOT_SDK` |
+| 夹爪（`run_gripper_server.sh`） | 随包 `litegrip`（litegrip-python） | `LITEGRIP_SDK` |
+| 灵巧手（`run_hand_server.sh`） | 随包 `linkerbot-hand` v1.2.0 + `linkerbot-transport` v1.0.2（MIT）；宿主机需装 `python-can>=4.6.1,<5.0` | `LINKERBOT_SDK` |
 | 状态汇总 | `eclipse-zenoh`（`pip install eclipse-zenoh`） | — |
 
 从源码安装的示例：
@@ -122,9 +122,10 @@ cd ..
 ```bash
 python3 -m pip install -e /path/to/litearm-python        # 提供 `litearm`
 export LITEARM_PY_SRC=/path/to/litearm-python/src        # 不想 pip 安装时走这条
+python3 -m pip install "python-can>=4.6.1,<5.0"          # run_hand_server.sh 运行时依赖
 ```
 
-缺 SDK 时，启动脚本会明确报出缺哪个包、找过哪些路径。
+缺 SDK 或依赖时，启动脚本会明确报出缺哪个包、找过哪些路径。
 
 ### 5.2 起硬件跟随服务
 
@@ -153,10 +154,12 @@ litearm-vr-follow/run_sdk_server.sh --iface can0 --tcp-port 9001
 litearm-vr-follow/run_gripper_server.sh --can can0 --port 9003
 ```
 
-**灵巧手**：
+**灵巧手**——`L6`/`O6` legacy/`L20Lite`/`L20` 用经典 CAN（1 Mbps），`O20`/`L30`/`O30`/`A30` 用 CAN FD（1 Mbps / 5 Mbps，`fd on`）：
 
 ```bash
-litearm-vr-follow/run_hand_server.sh --can can0 --port 9004
+litearm-vr-follow/run_hand_server.sh --can can0 --model auto --port 9004
+# 或显式指定机型，例如：
+litearm-vr-follow/run_hand_server.sh --can can0 --model L6 --port 9004
 ```
 
 **双臂 + 桥托管（捷径）**：两条臂都在本机、且由手工起时，

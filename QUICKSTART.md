@@ -27,10 +27,10 @@ on real hardware.
 
 **Real robot (optional)**
 
-- LiteArm V4 7-DoF arm; optionally a gripper and an L6 dexterous hand.
+- LiteArm V4 7-DoF arm; optionally a gripper or a Linkerbot dexterous hand (`L6`/`O6`/`L20Lite`/`L20`/`O20`/`L30`/`O30`/`A30`).
 - One arm interface: a USB serial port (`/dev/ttyACM*`, STM32 path) **or** a SocketCAN
   adapter (`can0`, SDK path). Both must not be used at the same time.
-- CAN bus configured as classic CAN at 1 Mbps.
+- CAN bus configured as classic CAN at 1 Mbps (or CAN FD 1 Mbps / 5 Mbps for CAN FD hands such as `O20`/`L30`/`O30`/`A30`).
 - Serial permission: add your user to the `dialout` group and log in again:
 
   ```bash
@@ -122,8 +122,8 @@ matching environment variable at the SDK's `src/` directory.
 | --- | --- | --- |
 | Arm, STM32 path (`run_stm32_server.sh`) | `litearm` (litearm-python) | `LITEARM_PY_SRC` |
 | Arm, SDK path (`run_sdk_server.sh`) | `pylitearm` | — |
-| Gripper (`run_gripper_server.sh`) | `litegrip` (litegrip-python) | `LITEGRIP_SDK` |
-| Hand (`run_hand_server.sh`) | linkerbot SDK | `LINKERBOT_SDK` |
+| Gripper (`run_gripper_server.sh`) | vendored `litegrip` (litegrip-python) | `LITEGRIP_SDK` |
+| Hand (`run_hand_server.sh`) | vendored `linkerbot-hand` v1.2.0 + `linkerbot-transport` v1.0.2 (MIT); host `python-can>=4.6.1,<5.0` | `LINKERBOT_SDK` |
 | Status aggregator | `eclipse-zenoh` (`pip install eclipse-zenoh`) | — |
 
 Example, installing from a source checkout:
@@ -131,9 +131,10 @@ Example, installing from a source checkout:
 ```bash
 python3 -m pip install -e /path/to/litearm-python        # provides `litearm`
 export LITEARM_PY_SRC=/path/to/litearm-python/src        # alternative to pip install
+python3 -m pip install "python-can>=4.6.1,<5.0"          # required for run_hand_server.sh
 ```
 
-The launcher prints a clear error naming the missing SDK and the paths it searched.
+The launcher prints a clear error naming the missing SDK or dependency and the paths it searched.
 
 ### 5.2 Start the follow services
 
@@ -163,10 +164,12 @@ If the serial port is not `/dev/ttyACM0`, set `port` in `follow.yaml` (a
 litearm-vr-follow/run_gripper_server.sh --can can0 --port 9003
 ```
 
-**Dexterous hand:**
+**Dexterous hand** — classic CAN (1 Mbps) for `L6`/`O6` legacy/`L20Lite`/`L20`, or CAN FD (1 Mbps / 5 Mbps, `fd on`) for `O20`/`L30`/`O30`/`A30`:
 
 ```bash
-litearm-vr-follow/run_hand_server.sh --can can0 --port 9004
+litearm-vr-follow/run_hand_server.sh --can can0 --model auto --port 9004
+# or specify a model explicitly, e.g.:
+litearm-vr-follow/run_hand_server.sh --can can0 --model L6 --port 9004
 ```
 
 **Dual arm, bridge-managed (shortcut).** When both arms are local and started by hand,

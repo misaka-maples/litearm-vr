@@ -98,10 +98,16 @@ gripper:
 
 
 # -----------------------------------------------------------------------------
-# 灵巧手 L6（run_hand_server.sh）—— CAN 常驻服务
+# 灵巧手（run_hand_server.sh）—— CAN / CAN FD 常驻服务
 # -----------------------------------------------------------------------------
 hand:
-  can: can0               # CAN 接口（需先 up）
+  can: can0               # CAN 接口（需先 up：经典 CAN 1Mbps；CAN FD 机型需 1Mbps/5Mbps fd on）
+  model: auto             # auto=自动发现 | L6 | O6 | L20Lite | L20 | O20 | L30 | O30 | A30
+  transport: auto         # auto | can | can_fd
+  protocol: auto          # auto | legacy | hop | l30_z
+  hop_request_id: ~       # HOP 标准帧请求 ID（如 "0x01"，A30 手动模式必填；auto 发现时留空）
+  thumb_delay: 0.35       # 握拳两段式拇指延迟 s（先卷四指再扣拇指；0 = 同步发送）
+  command_timeout: 1.0    # 单次 SDK 命令下发/ACK 等待超时 s
   host: 0.0.0.0
   port: 9004              # teleop --hand-remote 要连着它
 

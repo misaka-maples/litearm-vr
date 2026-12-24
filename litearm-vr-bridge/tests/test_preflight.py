@@ -315,6 +315,60 @@ class PreflightTest(unittest.TestCase):
         offline_checks = self.run_checks(EFFECTOR_KIND="gripper")
         self.assertEqual(find(offline_checks, "effector").status, INFO)
 
+    def test_hand_sdk_preflight_checks(self) -> None:
+        # Bare arm and gripper must not emit hand_sdk.
+        self.assertFalse([c for c in self.run_checks() if c.name == "hand_sdk"])
+        self.assertFalse(
+            [c for c in self.run_checks(EFFECTOR_KIND="gripper") if c.name == "hand_sdk"]
+        )
+
+        # Vendored SDK present + python-can available -> OK.
+        vendor_hand = self.root / FOLLOW_DIR / "vendor" / "linkerbot_hand"
+        vendor_hand.mkdir(parents=True)
+        (vendor_hand / "__init__.py").write_text("", encoding="utf-8")
+        checks_ok = self.run_checks(EFFECTOR_KIND="hand")
+        self.assertEqual(find(checks_ok, "hand_sdk").status, OK)
+        self.assertIn(str(vendor_hand.parent), find(checks_ok, "hand_sdk").detail)
+
+        # Vendored SDK present + python-can missing -> WARN with install hint.
+        self.probes = probes(
+            import_probe=lambda exe, mods, t: (
+                (False, "No module named 'can'") if "can" in mods else (True, "ok")
+            )
+        )
+        checks_no_can = self.run_checks(EFFECTOR_KIND="hand")
+        no_can = find(checks_no_can, "hand_sdk")
+        self.assertEqual(no_can.status, WARN)
+        self.assertIn("python-can", no_can.hint or "")
+
+        # LINKERBOT_SDK pointing at <repo> with src/linkerbot_hand layout -> OK.
+        self.probes = probes()
+        override = self.root / "override-hand-sdk"
+        (override / "src" / "linkerbot_hand").mkdir(parents=True)
+        (override / "src" / "linkerbot_hand" / "__init__.py").write_text("", encoding="utf-8")
+        checks_override = self.run_checks(
+            EFFECTOR_KIND="hand", LINKERBOT_SDK=str(override)
+        )
+        self.assertEqual(find(checks_override, "hand_sdk").status, OK)
+        self.assertIn(str(override / "src"), find(checks_override, "hand_sdk").detail)
+
+        # No vendor dir -> fallback to site-packages, or WARN with searched paths.
+        shutil.rmtree(vendor_hand.parent)
+        checks_installed = self.run_checks(EFFECTOR_KIND="hand")
+        self.assertEqual(find(checks_installed, "hand_sdk").status, OK)
+        self.assertIn("python3", find(checks_installed, "hand_sdk").detail)
+
+        self.probes = probes(
+            import_probe=lambda exe, mods, t: (False, "No module named 'linkerbot_hand'")
+        )
+        checks_missing = self.run_checks(
+            EFFECTOR_KIND="hand", LINKERBOT_SDK=str(self.root / "missing-sdk")
+        )
+        missing = find(checks_missing, "hand_sdk")
+        self.assertEqual(missing.status, WARN)
+        self.assertIn("LINKERBOT_SDK", missing.hint or "")
+        self.assertIn(str(self.root / "missing-sdk"), missing.detail)
+
     def test_flag_contract_skipped_for_custom_command(self) -> None:
         """FOLLOW_SERVER_CMD 换成非 .py 的东西时不该瞎报。"""
         check = find(
