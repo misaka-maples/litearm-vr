@@ -291,6 +291,55 @@ class ManifestTest(unittest.TestCase):
         specs = manifest.apply_to_processes(cfg)
         self.assertEqual(specs["follow_server"].argv, ("my-follow", "--serial", "/dev/x"))
 
+    def test_apply_rewrites_gripper_server_and_drops_remote(self) -> None:
+        from litearm_vr_bridge.config import KIND_GRIPPER
+
+        cfg = replace(
+            self.cfg,
+            processes={
+                "follow_server": follow_spec(),
+                "gripper_server": ProcessSpec(
+                    name="gripper_server",
+                    argv=("bash", "run_gripper_server.sh", "--can", "can0", "--host", "127.0.0.1", "--port", "9003"),
+                    kind=KIND_GRIPPER,
+                ),
+            },
+        )
+        manifest = Manifest.load(cfg)
+        _, records = manifest.prepare(
+            {},
+            effectors={"armA": {"kind": "gripper", "device": "can5", "endpoint": "127.0.0.1:9015"}},
+        )
+        manifest.commit(records)
+        specs = manifest.apply_to_processes(cfg)
+        argv = specs["gripper_server"].argv
+        self.assertEqual(argv[argv.index("--can") + 1], "can5")
+        self.assertEqual(argv[argv.index("--port") + 1], "9015")
+
+        # Remote endpoint removes managed gripper_server.
+        _, remote_rec = manifest.prepare(
+            {},
+            effectors={"armA": {"kind": "gripper", "device": "can5", "endpoint": "10.0.0.9:9015"}},
+        )
+        manifest.commit(remote_rec)
+        remote_specs = manifest.apply_to_processes(cfg)
+        self.assertNotIn("gripper_server", remote_specs)
+
+        # Custom gripper_server command is untouched.
+        custom_cfg = replace(
+            self.cfg,
+            processes={
+                "follow_server": follow_spec(),
+                "gripper_server": ProcessSpec(
+                    name="gripper_server",
+                    argv=("my-grip", "--can", "can0"),
+                    kind=KIND_CUSTOM,
+                ),
+            },
+        )
+        custom_specs = manifest.apply_to_processes(custom_cfg)
+        self.assertEqual(custom_specs["gripper_server"].argv, ("my-grip", "--can", "can0"))
+
     def test_save_without_path_fails(self) -> None:
         cfg = replace(self.cfg, manifest_path=None)
         manifest = Manifest.load(cfg)

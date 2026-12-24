@@ -486,6 +486,30 @@ class Manifest:
             specs["effector"] = replace(
                 eff_spec, argv=_replace_option(eff_spec.argv, "--effector-remote", eff.endpoint)
             )
+
+        gripper_srv = specs.get("gripper_server")
+        if (
+            gripper_srv is not None
+            and gripper_srv.kind == getattr(bridge_config, "KIND_GRIPPER", "gripper-server")
+            and eff is not None
+            and eff.kind == "gripper"
+        ):
+            argv = gripper_srv.argv
+            if eff.endpoint:
+                try:
+                    ep_host, ep_port = bridge_config.parse_endpoint(
+                        eff.endpoint, getattr(bridge_config, "DEFAULT_GRIPPER_PORT", 9003)
+                    )
+                except ValueError:
+                    pass
+                else:
+                    if not bridge_config.is_local_host(ep_host):
+                        specs.pop("gripper_server", None)
+                        return specs
+                    argv = _replace_option(argv, "--port", str(ep_port))
+            if eff.device:
+                argv = _replace_option(argv, "--can", eff.device)
+            specs["gripper_server"] = replace(gripper_srv, argv=argv)
         return specs
 
     @staticmethod

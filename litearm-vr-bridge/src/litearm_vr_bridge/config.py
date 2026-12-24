@@ -35,10 +35,13 @@ __all__ = [
     "TELEOP_RECORDER_SCRIPT",
     "TELEOP_EFFECTOR_SCRIPT",
     "RECORDER_PROCESS",
+    "GRIPPER_SERVER_PROCESS",
+    "DEFAULT_GRIPPER_PORT",
     "DEFAULT_TELEOP_TELEMETRY_TCP",
     "DEFAULT_FOLLOW_TELEMETRY_TCP",
     "KIND_TELEOP",
     "KIND_EFFECTOR",
+    "KIND_GRIPPER",
     "KIND_FOLLOW_STM32",
     "KIND_FOLLOW_SDK",
     "KIND_AGGREGATOR",
@@ -47,6 +50,7 @@ __all__ = [
     "repo_root",
     "parse_endpoint",
     "format_endpoint",
+    "is_local_host",
     "LEGACY_ENV_PREFIX",
     "VIEWERS",
     "replace_viewer",
@@ -77,9 +81,11 @@ DEFAULT_BRIDGE_HOST = "0.0.0.0"
 DEFAULT_BRIDGE_PORT = 8765
 DEFAULT_TELEOP_PORT = 8766
 DEFAULT_FOLLOW_SERVER_PORT = 9001
+DEFAULT_GRIPPER_PORT = 9003
 DEFAULT_TELEOP_TELEMETRY_TCP = "127.0.0.1:9101"
 DEFAULT_FOLLOW_TELEMETRY_TCP = "127.0.0.1:9102"
 RECORDER_PROCESS = "telemetry_recorder"
+GRIPPER_SERVER_PROCESS = "gripper_server"
 
 # ── 上游 submodule 在仓库里的位置（见 .gitmodules） ─────────────────────────
 
@@ -115,6 +121,7 @@ SUBMODULES: tuple[str, ...] = (TELEOP_DIR, FOLLOW_DIR)
 # 受管进程是哪一种上游：preflight 按它决定该去查什么（串口？CAN？conda 环境？）
 KIND_TELEOP = "teleop"
 KIND_EFFECTOR = "effector"
+KIND_GRIPPER = "gripper-server"
 KIND_FOLLOW_STM32 = "follow-stm32"
 KIND_FOLLOW_SDK = "follow-sdk"
 KIND_AGGREGATOR = "aggregator"
@@ -126,12 +133,20 @@ KIND_CUSTOM = "custom"
 #: `AGGREGATOR_PUBLISH_HZ` 时才覆盖它。0 = 不传，交给 follow.yaml。
 DEFAULT_AGGREGATOR_LAUNCHER = "run_status_aggregator.sh"
 DEFAULT_AGGREGATOR_SCRIPT = "status_aggregator.py"
+DEFAULT_GRIPPER_LAUNCHER = "run_gripper_server.sh"
+DEFAULT_GRIPPER_SCRIPT = "gripper_server.py"
 
 # 上游 follow_server 的 --mode 默认是 jf（固件内伺服环 + 重力前馈，需板上固件 ≥ 1.9.0）；
 # 桥默认与之保持一致，使 follow.yaml 的分级增益开箱生效。旧固件或换控制律用 FOLLOW_SERVER_CTRL_MODE 覆盖。
 DEFAULT_FOLLOW_CTRL_MODE = "jf"
 
 _SCHEMES = ("ws://", "wss://", "tcp://", "http://", "https://")
+_LOCAL_HOSTS = ("", "127.0.0.1", "localhost", "::1", "0.0.0.0", "::", "*")
+
+
+def is_local_host(host: str) -> bool:
+    """Return True if `host` refers to this machine (local managed service)."""
+    return (host or "").strip().lower() in _LOCAL_HOSTS
 
 
 def parse_endpoint(value: str, default_port: int) -> tuple[str, int]:
@@ -610,6 +625,9 @@ def _build_processes(env: dict[str, str], cfg: Config) -> dict[str, ProcessSpec]
     follow = _follow_spec(env, cfg, follow_dir)
     if follow is not None:
         specs["follow_server"] = follow
+    gripper_srv = _gripper_server_spec(env, cfg, follow_dir)
+    if gripper_srv is not None:
+        specs[GRIPPER_SERVER_PROCESS] = gripper_srv
     aggregator = _aggregator_spec(env, cfg, follow_dir)
     if aggregator is not None:
         specs["status_aggregator"] = aggregator
@@ -815,6 +833,16 @@ def reconfigure_effector(
     else:
         next_tcp = cfg.teleop_tcp_offset
 
+    next_gripper_can = (env.get("GRIPPER_CAN") or "").strip()
+    if norm_kind == "gripper":
+        next_gripper_can = next_gripper_can or cfg.gripper_can or "can0"
+        next_gripper_endpoint = eff_remote
+    else:
+        next_gripper_endpoint = (
+            _str(env, "TELEOP_GRIPPER_REMOTE", f"{cfg.follow_host}:{DEFAULT_GRIPPER_PORT}")
+            if next_gripper_can else ""
+        )
+
     updated = replace(
         cfg,
         effector_kind=norm_kind,
@@ -824,10 +852,13 @@ def reconfigure_effector(
         effector_conflict="",
         teleop_gripper=(norm_kind == "gripper"),
         teleop_hand=(norm_kind == "hand"),
+        gripper_can=next_gripper_can,
+        gripper_endpoint=next_gripper_endpoint,
         teleop_tcp_offset=next_tcp,  # type: ignore[arg-type]
         base_env=env,
     )
     teleop_dir = _repo_dir(env, "TELEOP_REPO", TELEOP_DIR)
+    follow_dir = _repo_dir(env, "FOLLOW_REPO", FOLLOW_DIR)
     specs = dict(updated.processes)
     if (teleop := _teleop_spec(env, updated, teleop_dir)) is not None:
         specs["teleop"] = teleop
@@ -835,6 +866,10 @@ def reconfigure_effector(
         specs["effector"] = eff
     else:
         specs.pop("effector", None)
+    if (grip_srv := _gripper_server_spec(env, updated, follow_dir)) is not None:
+        specs[GRIPPER_SERVER_PROCESS] = grip_srv
+    else:
+        specs.pop(GRIPPER_SERVER_PROCESS, None)
     return replace(updated, processes=specs)
 
 
@@ -1002,6 +1037,74 @@ def _aggregator_spec(
         argv=tuple(argv),
         kind=KIND_AGGREGATOR,
         probe_script=str(follow_dir / DEFAULT_AGGREGATOR_SCRIPT),
+    )
+
+
+def _gripper_child_env(env: dict[str, str]) -> dict[str, str]:
+    out = _child_env(env)
+    for key in ("LITEGRIP_SDK", "LITEGRIP_CALIB"):
+        value = (env.get(key) or "").strip()
+        if value:
+            out[key] = value
+    return out
+
+
+def _gripper_server_spec(
+    env: dict[str, str], cfg: Config, follow_dir: Path | None
+) -> ProcessSpec | None:
+    custom = _split_cmd(env.get("GRIPPER_SERVER_CMD"))
+    if custom:
+        return ProcessSpec(
+            name=GRIPPER_SERVER_PROCESS,
+            argv=tuple(custom),
+            cwd=_str(env, "GRIPPER_SERVER_CWD", "") or None,
+            env=_gripper_child_env(env),
+            kind=KIND_CUSTOM,
+        )
+    if env.get("GRIPPER_SERVER_CMD") is not None:
+        return None
+    if cfg.effector_conflict or cfg.effector_kind != "gripper":
+        return None
+    if follow_dir is None:
+        return None
+    launcher = follow_dir / DEFAULT_GRIPPER_LAUNCHER
+    if not launcher.exists():
+        return None
+
+    endpoint = (
+        cfg.effector_remote
+        or cfg.gripper_endpoint
+        or f"{cfg.follow_host}:{DEFAULT_GRIPPER_PORT}"
+    )
+    try:
+        host, port = parse_endpoint(endpoint, DEFAULT_GRIPPER_PORT)
+    except ValueError:
+        return None
+    if not is_local_host(host):
+        return None
+
+    argv = [
+        "bash", str(launcher),
+        "--can", cfg.gripper_can or "can0",
+        "--host", _str(env, "GRIPPER_SERVER_BIND_HOST", "127.0.0.1"),
+        "--port", str(port),
+    ]
+    can_id = (env.get("GRIPPER_CAN_ID") or "").strip()
+    if can_id:
+        argv += ["--can-id", can_id]
+    mount = (env.get("GRIPPER_MOUNT") or "").strip().lower()
+    if mount in ("normal", "reverse"):
+        argv += ["--mount", mount]
+    calib = (env.get("GRIPPER_CALIB") or "").strip()
+    if calib:
+        argv += ["--calib", calib]
+    return ProcessSpec(
+        name=GRIPPER_SERVER_PROCESS,
+        argv=tuple(argv),
+        cwd=_str(env, "GRIPPER_SERVER_CWD", "") or None,
+        env=_gripper_child_env(env),
+        kind=KIND_GRIPPER,
+        probe_script=str(follow_dir / DEFAULT_GRIPPER_SCRIPT),
     )
 
 

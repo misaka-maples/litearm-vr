@@ -1070,5 +1070,307 @@ class EffectorLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 await bridge.close()
 
 
+FAKE_GRIPPER_SERVER = """
+import json, socket, sys, threading, time
+
+port = int(sys.argv[1])
+state_file = sys.argv[2]
+initial_enabled = sys.argv[3] == "1"
+open_enables = sys.argv[4] == "1"
+
+state = {"enabled": initial_enabled, "opens": 0, "cmds": []}
+lock = threading.Lock()
+
+def flush_state():
+    with lock:
+        data = json.dumps(state)
+    with open(state_file, "w", encoding="utf-8") as f:
+        f.write(data)
+
+flush_state()
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(8)
+
+def serve_conn(conn):
+    with conn:
+        buf = b""
+        while True:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\\n" in buf:
+                line, buf = buf.split(b"\\n", 1)
+                if not line.strip():
+                    continue
+                msg = json.loads(line.decode("utf-8"))
+                cmd = msg.get("cmd")
+                with lock:
+                    state["cmds"].append(cmd)
+                    if cmd == "open":
+                        state["opens"] += 1
+                        if open_enables:
+                            state["enabled"] = True
+                    resp = {
+                        "ok": True,
+                        "cmd": cmd,
+                        "enabled": state["enabled"],
+                        "error_code": 1 if state["enabled"] else 0,
+                        "fault_code": 0,
+                        "fresh": True,
+                        "can": "can0",
+                    }
+                flush_state()
+                conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
+
+while True:
+    conn, _ = srv.accept()
+    threading.Thread(target=serve_conn, args=(conn,), daemon=True).start()
+"""
+
+
+class GripperServerSupervisionTest(unittest.IsolatedAsyncioTestCase):
+    async def _run_fake_gripper_bridge(
+        self,
+        tmp: Path,
+        *,
+        initial_enabled: bool,
+        open_enables: bool = True,
+    ) -> tuple[Bridge, FakeFollowServer, int, Path]:
+        follow = FakeFollowServer()
+        await follow.start()
+        grip_port = free_port()
+        state_file = tmp / "grip_state.json"
+        script = tmp / "fake_gripper.py"
+        script.write_text(FAKE_GRIPPER_SERVER, encoding="utf-8")
+        grip_spec = ProcessSpec(
+            name="gripper_server",
+            argv=(
+                sys.executable,
+                str(script),
+                str(grip_port),
+                str(state_file),
+                "1" if initial_enabled else "0",
+                "1" if open_enables else "0",
+            ),
+            kind="gripper-server",
+        )
+        manifest_path = tmp / "arms.json"
+        cfg = Config(
+            bridge_host="127.0.0.1",
+            bridge_port=free_port(),
+            zenoh_listen_endpoints=(zenoh_endpoint(free_port()),),
+            follow_host="127.0.0.1",
+            follow_port=follow.port,
+            effector_kind="gripper",
+            effector_explicit=True,
+            effector_remote=f"127.0.0.1:{grip_port}",
+            gripper_can="can0",
+            gripper_endpoint=f"127.0.0.1:{grip_port}",
+            processes={"gripper_server": grip_spec},
+            process_log_dir=tmp / "logs",
+            manifest_path=manifest_path,
+        )
+        bridge = Bridge(cfg)
+        bridge._gripper_ready_timeout_s = 3.0
+        bridge._gripper_settle_s = 0.2
+        bridge._gripper_enable_timeout_s = 1.0
+        await bridge.start()
+        return bridge, follow, grip_port, state_file
+
+    async def test_teleop_start_opens_limp_gripper_once_and_reports_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bridge, follow, _port, state_file = await self._run_fake_gripper_bridge(
+                Path(td), initial_enabled=False, open_enables=True
+            )
+            try:
+                rep = await bridge.handle_action({"action": "teleop.start"})
+                self.assertTrue(rep["ok"], rep)
+                snap = bridge.snapshot()
+                self.assertTrue(snap["effector"]["gripper_managed"])
+                self.assertEqual(snap["processes"]["gripper_server"], "running")
+                self.assertIsNone(snap["processes_detail"]["gripper_server"]["last_error"])
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertTrue(state["enabled"])
+                self.assertEqual(state["opens"], 1)
+            finally:
+                await bridge.close()
+                await follow.stop()
+
+    async def test_teleop_start_skips_open_when_already_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bridge, follow, _port, state_file = await self._run_fake_gripper_bridge(
+                Path(td), initial_enabled=True, open_enables=True
+            )
+            try:
+                rep = await bridge.handle_action({"action": "teleop.start"})
+                self.assertTrue(rep["ok"], rep)
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertTrue(state["enabled"])
+                self.assertEqual(state["opens"], 0)
+            finally:
+                await bridge.close()
+                await follow.stop()
+
+    async def test_process_stop_restart_recheck_and_arms_set_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bridge, follow, _port, state_file = await self._run_fake_gripper_bridge(
+                Path(td), initial_enabled=False, open_enables=False
+            )
+            try:
+                # Start teleop: gripper stays limp -> non-critical warning, arm teleop still ok.
+                rep = await bridge.handle_action({"action": "teleop.start"})
+                self.assertTrue(rep["ok"], rep)
+                snap = bridge.snapshot()
+                self.assertEqual(snap["processes"]["gripper_server"], "running")
+                self.assertIn(
+                    "未使能",
+                    snap["processes_detail"]["gripper_server"]["last_error"] or "",
+                )
+                self.assertTrue(
+                    any(e["code"] == "gripper_start_warning" for e in snap["events"])
+                )
+
+                # Calling process.start while already running re-checks and returns clean error receipt.
+                recheck = await bridge.handle_action(
+                    {"action": "process.start", "processes": ["gripper_server"]}
+                )
+                self.assertFalse(recheck["ok"])
+                self.assertEqual(recheck["code"], "ProcessFailed")
+                self.assertIn("未使能", recheck["error"]["message"])
+
+                # arms.set is rejected while gripper_server holds the CAN port.
+                busy_rep = await bridge.handle_action(
+                    {"action": "arms.set", "grippers": {"armA": "can1"}}
+                )
+                self.assertFalse(busy_rep["ok"])
+                self.assertEqual(busy_rep["code"], "Busy")
+
+                # process.stop stops gripper_server cleanly; arms.set then succeeds and updates --can.
+                stop_rep = await bridge.handle_action(
+                    {"action": "process.stop", "processes": ["gripper_server"]}
+                )
+                self.assertTrue(stop_rep["ok"], stop_rep)
+                self.assertEqual(
+                    bridge.snapshot()["processes"]["gripper_server"], "stopped"
+                )
+                set_rep = await bridge.handle_action(
+                    {"action": "arms.set", "grippers": {"armA": "can1"}}
+                )
+                self.assertTrue(set_rep["ok"], set_rep)
+                self.assertEqual(bridge.manifest.effector("armA").device, "can1")
+
+                # Swap to a healthy script that enables on open, then restart via process.start.
+                args = list(bridge.cfg.processes["gripper_server"].argv)
+                self.assertEqual(args[5], "0")
+                args[5] = "1"  # open_enables = "1"
+                spec = ProcessSpec(
+                    name="gripper_server", argv=tuple(args), kind="gripper-server"
+                )
+                bridge.cfg = Config(**{**bridge.cfg.__dict__, "processes": {"gripper_server": spec}})
+                bridge.supervisor.respec({"gripper_server": spec})
+
+                start_rep = await bridge.handle_action(
+                    {"action": "process.start", "processes": ["gripper_server"]}
+                )
+                self.assertTrue(start_rep["ok"], start_rep)
+                self.assertEqual(
+                    bridge.snapshot()["processes"]["gripper_server"], "running"
+                )
+                self.assertIsNone(
+                    bridge.snapshot()["processes_detail"]["gripper_server"]["last_error"]
+                )
+                self.assertTrue(json.loads(state_file.read_text(encoding="utf-8"))["enabled"])
+            finally:
+                await bridge.close()
+                await follow.stop()
+
+    async def test_crashed_gripper_server_surfaces_error_and_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            follow = FakeFollowServer()
+            await follow.start()
+            grip_port = free_port()
+            script = tmp / "crash_then_ok.py"
+            script.write_text(
+                "import sys\nprint('CAN init boom', file=sys.stderr, flush=True)\nsys.exit(2)\n",
+                encoding="utf-8",
+            )
+            grip_spec = ProcessSpec(
+                name="gripper_server",
+                argv=(sys.executable, str(script), str(grip_port)),
+                kind="gripper-server",
+            )
+            cfg = Config(
+                bridge_host="127.0.0.1",
+                bridge_port=free_port(),
+                zenoh_listen_endpoints=(zenoh_endpoint(free_port()),),
+                follow_host="127.0.0.1",
+                follow_port=follow.port,
+                effector_kind="gripper",
+                effector_explicit=True,
+                effector_remote=f"127.0.0.1:{grip_port}",
+                gripper_can="can0",
+                gripper_endpoint=f"127.0.0.1:{grip_port}",
+                processes={"gripper_server": grip_spec},
+                process_log_dir=tmp / "logs",
+            )
+            bridge = Bridge(cfg)
+            bridge._gripper_ready_timeout_s = 2.0
+            bridge._gripper_settle_s = 0.1
+            bridge._gripper_enable_timeout_s = 0.5
+            await bridge.start()
+            try:
+                rep = await bridge.handle_action({"action": "teleop.start"})
+                self.assertTrue(rep["ok"], rep)
+                snap = bridge.snapshot()
+                self.assertEqual(snap["processes"]["gripper_server"], "crashed")
+                self.assertIn(
+                    "CAN init boom",
+                    snap["processes_detail"]["gripper_server"]["last_error"] or "",
+                )
+                retry_fail = await bridge.handle_action(
+                    {"action": "process.start", "processes": ["gripper_server"]}
+                )
+                self.assertFalse(retry_fail["ok"])
+                self.assertEqual(retry_fail["code"], "ProcessFailed")
+                self.assertIn("CAN init boom", retry_fail["error"]["message"])
+
+                # Replace with healthy fake server -> retry succeeds.
+                state_file = tmp / "ok_state.json"
+                script.write_text(FAKE_GRIPPER_SERVER, encoding="utf-8")
+                ok_spec = ProcessSpec(
+                    name="gripper_server",
+                    argv=(sys.executable, str(script), str(grip_port), str(state_file), "1", "1"),
+                    kind="gripper-server",
+                )
+                bridge.supervisor.respec({"gripper_server": ok_spec})
+                bridge.cfg = Config(**{**bridge.cfg.__dict__, "processes": {"gripper_server": ok_spec}})
+                retry_ok = await bridge.handle_action(
+                    {"action": "process.start", "processes": ["gripper_server"]}
+                )
+                self.assertTrue(retry_ok["ok"], retry_ok)
+                self.assertEqual(
+                    bridge.snapshot()["processes"]["gripper_server"], "running"
+                )
+            finally:
+                await bridge.close()
+                await follow.stop()
+
+    async def test_unmanaged_modes_report_gripper_managed_false(self) -> None:
+        for extra in (
+            {"effector_kind": "none"},
+            {"effector_kind": "hand", "effector_remote": "127.0.0.1:9004"},
+            {"effector_kind": "gripper", "effector_remote": "192.168.31.9:9003"},
+        ):
+            with self.subTest(extra=extra):
+                async with running_bridge(wait_teleop=False, **extra) as stack:
+                    snap = stack.bridge.snapshot()
+                    self.assertFalse(snap["effector"]["gripper_managed"])
+                    self.assertNotIn("gripper_server", snap["processes"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -126,6 +126,19 @@ class ProcessSupervisor:
                 rt.spec = spec
             self._specs[name] = spec
 
+    def unconfigure(self, name: str) -> None:
+        """移除不再托管的进程定义；未运行时一并清掉过期运行态。"""
+        self._specs.pop(name, None)
+        rt = self._runtime.get(name)
+        if rt is not None and (rt.proc is None or rt.proc.returncode is not None):
+            self._runtime.pop(name, None)
+
+    def set_error(self, name: str, error: str | None) -> None:
+        """更新进程的 last_error（用于崩溃日志尾部或使能校验诊断）。"""
+        rt = self._runtime.get(name)
+        if rt is not None:
+            rt.last_error = error
+
     def refresh(self) -> list[tuple[str, int | None, bool]]:
         """收割已退出的子进程；返回 [(name, exit_code, expected), ...]。"""
         exits: list[tuple[str, int | None, bool]] = []

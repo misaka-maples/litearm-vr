@@ -315,6 +315,33 @@ class PreflightTest(unittest.TestCase):
         offline_checks = self.run_checks(EFFECTOR_KIND="gripper")
         self.assertEqual(find(offline_checks, "effector").status, INFO)
 
+    def test_managed_gripper_server_preflight(self) -> None:
+        (self.root / FOLLOW_DIR / "run_gripper_server.sh").write_text(
+            "#!/usr/bin/env bash\n", encoding="utf-8"
+        )
+        (self.root / FOLLOW_DIR / "gripper_server.py").write_text(
+            "import argparse\n"
+            "p = argparse.ArgumentParser()\n"
+            'p.add_argument("--can")\n'
+            'p.add_argument("--host")\n'
+            'p.add_argument("--port", type=int)\n'
+            "p.parse_args()\n",
+            encoding="utf-8",
+        )
+        self.probes = probes(connect_ok=lambda host, port: False)
+        checks = self.run_checks(EFFECTOR_KIND="gripper")
+        self.assertEqual(find(checks, "process:gripper_server").status, OK)
+        self.assertEqual(find(checks, "flags:gripper_server").status, OK)
+        eff = find(checks, "effector")
+        self.assertEqual(eff.status, INFO)
+        self.assertIn("已托管 gripper_server", eff.detail)
+
+        remote_checks = self.run_checks(
+            EFFECTOR_KIND="gripper", TELEOP_GRIPPER_REMOTE="192.168.31.9:9003"
+        )
+        self.assertFalse([c for c in remote_checks if c.name == "process:gripper_server"])
+        self.assertIn("run_gripper_server.sh", find(remote_checks, "effector").hint or "")
+
     def test_flag_contract_skipped_for_custom_command(self) -> None:
         """FOLLOW_SERVER_CMD 换成非 .py 的东西时不该瞎报。"""
         check = find(
