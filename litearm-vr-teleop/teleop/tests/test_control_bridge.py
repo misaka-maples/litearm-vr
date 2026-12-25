@@ -583,6 +583,7 @@ class ControlBridgeTest(unittest.TestCase):
 
     def test_handle_runtime_command(self):
         state = {"home": [0.0] * 7, "tcp": [0.0, 0.0, 0.0], "busy": False}
+        self.sim.mount = lambda: "single_upright"
         self.sim.home_key = lambda: "single_q_home"
         self.sim.active_home = lambda: list(state["home"])
         self.sim.tcp_offset = lambda: list(state["tcp"])
@@ -606,15 +607,64 @@ class ControlBridgeTest(unittest.TestCase):
 
         got = self.bridge.handle_runtime_command({"action": "get_state"})
         self.assertTrue(got["ok"])
+        self.assertEqual(got["mount"], "single_upright")
         self.assertEqual(got["home_key"], "single_q_home")
         self.assertEqual(got["tcp_offset"], [0.0, 0.0, 0.0])
 
         res_home = self.bridge.handle_runtime_command(
-            {"action": "set_home", "home_pose": [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0]}
+            {
+                "action": "set_home",
+                "mount": "single_upright",
+                "home_key": "single_q_home",
+                "home_pose": [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0],
+            }
         )
         self.assertTrue(res_home["ok"])
+        self.assertEqual(res_home["mount"], "single_upright")
         self.assertEqual(res_home["home_key"], "single_q_home")
         self.assertEqual(res_home["home_pose"], [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0])
+
+        bad_mount = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "mount": "single_side",
+                "home_pose": [0.9] * 7,
+            }
+        )
+        self.assertFalse(bad_mount["ok"])
+        self.assertEqual(bad_mount["code"], "MountMismatch")
+        self.assertEqual(state["home"], [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0])
+
+        bad_key = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "home_key": "q_home",
+                "home_pose": [0.9] * 7,
+            }
+        )
+        self.assertFalse(bad_key["ok"])
+        self.assertEqual(bad_key["code"], "MountMismatch")
+        self.assertEqual(state["home"], [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0])
+
+        unknown_mount = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "mount": "bogus",
+                "home_pose": [0.9] * 7,
+            }
+        )
+        self.assertFalse(unknown_mount["ok"])
+        self.assertEqual(unknown_mount["code"], "BadRequest")
+
+        unknown_key = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "home_key": "bogus",
+                "home_pose": [0.9] * 7,
+            }
+        )
+        self.assertFalse(unknown_key["ok"])
+        self.assertEqual(unknown_key["code"], "BadRequest")
 
         bad_home = self.bridge.handle_runtime_command(
             {"action": "set_home", "home_pose": [0.1, 0.2]}

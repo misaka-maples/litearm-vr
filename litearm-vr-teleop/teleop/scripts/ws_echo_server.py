@@ -68,6 +68,13 @@ except Exception:
 
 # 客户端 controller 字段名 → 遥操 side（左手→left 臂，右手→right 臂）
 HAND_TO_SIDE = {"leftController": "left", "rightController": "right"}
+# 构型名 → 对应的 teleop.yaml home 配置键
+MOUNT_HOME_KEYS = {
+    "single_side": "q_home",
+    "single_upright": "single_q_home",
+    "dual_side": "q_home",
+    "dual_upright": "single_q_home",
+}
 
 # 兼容配置键（实际 trigger 边沿状态机已迁至独立 effector_node.py）
 TRIGGER_THRESHOLD = 0.5
@@ -198,6 +205,8 @@ class TeleopBridge:
         action = str(request.get("action") or "").strip()
         if action == "get_state":
             state = {"ok": True}
+            if hasattr(self._sim, "mount"):
+                state["mount"] = self._sim.mount()
             if hasattr(self._sim, "home_key"):
                 state["home_key"] = self._sim.home_key()
             if hasattr(self._sim, "active_home"):
@@ -213,15 +222,62 @@ class TeleopBridge:
                 return {"ok": False, "code": "BadRequest", "error": "set_home 需要 home_pose（7 个弧度值）"}
             if not hasattr(self._sim, "set_home"):
                 return {"ok": False, "code": "Unsupported", "error": "当前仿真实例不支持热更新 home_pose"}
+            actual_mount = self._sim.mount() if hasattr(self._sim, "mount") else None
+            actual_key = self._sim.home_key() if hasattr(self._sim, "home_key") else None
+            if actual_key is None and actual_mount in MOUNT_HOME_KEYS:
+                actual_key = MOUNT_HOME_KEYS[actual_mount]
+            req_mount = request.get("mount")
+            if req_mount is not None:
+                req_mount = str(req_mount).strip()
+                if req_mount not in MOUNT_HOME_KEYS:
+                    return {
+                        "ok": False,
+                        "code": "BadRequest",
+                        "error": f"未知 mount：{req_mount!r}",
+                    }
+                if actual_mount is not None and req_mount != actual_mount:
+                    return {
+                        "ok": False,
+                        "code": "MountMismatch",
+                        "error": f"请求构型 {req_mount} 与运行中 teleop 构型 {actual_mount} 不一致",
+                    }
+                if (
+                    actual_mount is None
+                    and actual_key is not None
+                    and MOUNT_HOME_KEYS[req_mount] != actual_key
+                ):
+                    return {
+                        "ok": False,
+                        "code": "MountMismatch",
+                        "error": f"请求构型 {req_mount} 与运行中 teleop home_key={actual_key} 不一致",
+                    }
+            req_key = request.get("home_key")
+            if req_key is not None:
+                req_key = str(req_key).strip()
+                if req_key not in ("q_home", "single_q_home"):
+                    return {
+                        "ok": False,
+                        "code": "BadRequest",
+                        "error": f"未知 home_key：{req_key!r}",
+                    }
+                if actual_key is not None and req_key != actual_key:
+                    return {
+                        "ok": False,
+                        "code": "MountMismatch",
+                        "error": f"请求 home_key={req_key} 与运行中 teleop {actual_key} 不一致",
+                    }
             try:
                 updated = self._sim.set_home(raw)
             except (TypeError, ValueError) as exc:
                 return {"ok": False, "code": "BadRequest", "error": str(exc)}
-            return {
+            reply = {
                 "ok": True,
-                "home_key": self._sim.home_key() if hasattr(self._sim, "home_key") else "q_home",
+                "home_key": actual_key if actual_key is not None else "q_home",
                 "home_pose": updated,
             }
+            if actual_mount is not None:
+                reply["mount"] = actual_mount
+            return reply
         if action == "set_tcp_offset":
             raw = request.get("tcp_offset")
             if raw is None:

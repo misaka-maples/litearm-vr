@@ -1411,11 +1411,21 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap0["effector"]["tcp_offset"], [0.0, 0.0, 0.15])
             self.assertEqual(snap0["effector"]["tcp_offset_source"], "yaml")
             self.assertEqual(snap0["effector"]["gripper_tcp_offset"], [0.0, 0.0, 0.15])
+            self.assertIsNone(snap0["teleop"]["pending_mount"])
             self.assertEqual(snap0["teleop"]["home_key"], "q_home")
+            self.assertEqual(snap0["teleop"]["home_setting"], "teleop.q_home")
             self.assertEqual(
                 snap0["teleop"]["home_pose"], [-1.1, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0]
             )
             self.assertEqual(snap0["teleop"]["home_pose_source"], "yaml")
+            self.assertEqual(
+                snap0["teleop"]["q_home"], [-1.1, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0]
+            )
+            self.assertEqual(snap0["teleop"]["q_home_source"], "yaml")
+            self.assertEqual(
+                snap0["teleop"]["single_q_home"], [0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0]
+            )
+            self.assertEqual(snap0["teleop"]["single_q_home_source"], "yaml")
 
             new_home = [-1.2, 0.3, 0.0, -1.4, 0.0, 0.1, 0.0]
             rep = await bridge.handle_action(
@@ -1423,14 +1433,14 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     "action": "config.set",
                     "config": {
                         "effector": {"gripper_tcp_offset": [0.0, 0.0, 0.1627]},
-                        "teleop": {"home_pose": new_home},
+                        "teleop": {"q_home": new_home},
                     },
                 }
             )
             self.assertTrue(rep["ok"], rep)
             self.assertEqual(
                 sorted(rep["result"]["applied"]),
-                ["effector.gripper_tcp_offset", "teleop.home_pose"],
+                ["effector.gripper_tcp_offset", "teleop.q_home"],
             )
             self.assertEqual(rep["result"]["pending_restart"], [])
 
@@ -1439,6 +1449,12 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap1["effector"]["tcp_offset_source"], "override")
             self.assertEqual(snap1["teleop"]["home_pose"], new_home)
             self.assertEqual(snap1["teleop"]["home_pose_source"], "override")
+            self.assertEqual(snap1["teleop"]["q_home"], new_home)
+            self.assertEqual(snap1["teleop"]["q_home_source"], "override")
+            self.assertEqual(
+                snap1["teleop"]["single_q_home"], [0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0]
+            )
+            self.assertEqual(snap1["teleop"]["single_q_home_source"], "yaml")
 
             argv = bridge.cfg.processes["teleop"].argv
             tcp_idx = argv.index("--tcp-offset")
@@ -1448,19 +1464,51 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                 list(argv[home_idx + 1:home_idx + 8]),
                 ["-1.2", "0.3", "0", "-1.4", "0", "0.1", "0"],
             )
+            self.assertNotIn("--single-q-home", argv)
 
-            # Persistence across Config reload.
+            # Persistence across Config reload (and isolation when switching mount).
             reloaded = Config.from_env(base_env, overrides_path=overrides)
             self.assertEqual(
                 reloaded.effective_tcp_offset(), ((0.0, 0.0, 0.1627), "override")
             )
             self.assertEqual(reloaded.effective_home_pose(), (tuple(new_home), "override"))
+            reloaded_up = Config.from_env(
+                {**base_env, "TELEOP_UPRIGHT": "1", "TELEOP_SIDE": "0"},
+                overrides_path=overrides,
+            )
+            self.assertEqual(reloaded_up.teleop_mount, "single_upright")
+            self.assertEqual(
+                reloaded_up.effective_home_pose(),
+                ((0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0), "yaml"),
+            )
+            self.assertNotIn("--q-home", reloaded_up.processes["teleop"].argv)
+            self.assertNotIn("--single-q-home", reloaded_up.processes["teleop"].argv)
+
+            # Editing inactive mount's home setting updates snapshot without touching active argv.
+            up_home = [0.2, -0.4, 0.0, -1.8, 0.0, 0.1, 0.0]
+            rep_up = await bridge.handle_action(
+                {
+                    "action": "config.set",
+                    "config": {"teleop": {"single_q_home": up_home}},
+                }
+            )
+            self.assertTrue(rep_up["ok"], rep_up)
+            snap_inact = bridge.snapshot()
+            self.assertEqual(snap_inact["teleop"]["home_pose"], new_home)
+            self.assertEqual(snap_inact["teleop"]["single_q_home"], up_home)
+            self.assertEqual(snap_inact["teleop"]["single_q_home_source"], "override")
+            self.assertIn("--q-home", bridge.cfg.processes["teleop"].argv)
+            self.assertNotIn("--single-q-home", bridge.cfg.processes["teleop"].argv)
 
             # Reset restores teleop.yaml defaults and drops CLI overrides.
             reset_rep = await bridge.handle_action(
                 {
                     "action": "config.reset",
-                    "paths": ["effector.gripper_tcp_offset", "teleop.home_pose"],
+                    "paths": [
+                        "effector.gripper_tcp_offset",
+                        "teleop.q_home",
+                        "teleop.single_q_home",
+                    ],
                 }
             )
             self.assertTrue(reset_rep["ok"], reset_rep)
@@ -1471,6 +1519,10 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                 snap2["teleop"]["home_pose"], [-1.1, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0]
             )
             self.assertEqual(snap2["teleop"]["home_pose_source"], "yaml")
+            self.assertEqual(
+                snap2["teleop"]["single_q_home"], [0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0]
+            )
+            self.assertEqual(snap2["teleop"]["single_q_home_source"], "yaml")
             self.assertNotIn("--tcp-offset", bridge.cfg.processes["teleop"].argv)
             self.assertNotIn("--q-home", bridge.cfg.processes["teleop"].argv)
 
@@ -1499,6 +1551,8 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
 
                 # Attach real Zenoh queryable on vr_teleop_rpc simulating teleop.
                 live_state: dict[str, Any] = {
+                    "mount": "single_side",
+                    "home_key": "q_home",
                     "home": list(warn_home),
                     "tcp": [0.0, 0.0, 0.0],
                     "busy": False,
@@ -1510,8 +1564,32 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     live_state["calls"].append(req)
                     act = req.get("action")
                     if act == "set_home":
-                        live_state["home"] = list(req["home_pose"])
-                        resp = {"ok": True, "home_pose": live_state["home"]}
+                        if (
+                            req.get("mount") is not None
+                            and req["mount"] != live_state["mount"]
+                        ):
+                            resp = {
+                                "ok": False,
+                                "code": "MountMismatch",
+                                "error": f"mount {req['mount']} != {live_state['mount']}",
+                            }
+                        elif (
+                            req.get("home_key") is not None
+                            and req["home_key"] != live_state["home_key"]
+                        ):
+                            resp = {
+                                "ok": False,
+                                "code": "MountMismatch",
+                                "error": f"home_key {req['home_key']} != {live_state['home_key']}",
+                            }
+                        else:
+                            live_state["home"] = list(req["home_pose"])
+                            resp = {
+                                "ok": True,
+                                "mount": live_state["mount"],
+                                "home_key": live_state["home_key"],
+                                "home_pose": live_state["home"],
+                            }
                     elif act == "set_tcp_offset":
                         if live_state["busy"]:
                             resp = {"ok": False, "code": "Busy", "error": "gripping"}
@@ -1532,16 +1610,59 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     # teleop.set_home hot-updates live teleop and persists.
                     home1 = [-0.9, 0.25, 0.0, -1.35, 0.0, 0.05, 0.0]
                     rep1 = await bridge.handle_action(
-                        {"action": "teleop.set_home", "home_pose": home1}
+                        {
+                            "action": "teleop.set_home",
+                            "mount": "single_side",
+                            "home_key": "q_home",
+                            "home_pose": home1,
+                        }
                     )
                     self.assertTrue(rep1["ok"], rep1)
                     self.assertTrue(rep1["result"]["teleop_updated"])
                     self.assertTrue(rep1["result"]["persisted"])
+                    self.assertEqual(rep1["result"]["setting"], "teleop.q_home")
                     self.assertEqual(live_state["home"], home1)
                     self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], home1)
+                    self.assertEqual(live_state["calls"][-1]["mount"], "single_side")
+                    self.assertEqual(live_state["calls"][-1]["home_key"], "q_home")
+
+                    # Caller-side MountMismatch / BadRequest rejected without touching disk or teleop.
+                    disk_before = overrides.read_text(encoding="utf-8")
+                    bad_mount = await bridge.handle_action(
+                        {
+                            "action": "teleop.set_home",
+                            "mount": "single_upright",
+                            "home_pose": [0.2] * 7,
+                        }
+                    )
+                    self.assertFalse(bad_mount["ok"])
+                    self.assertEqual(bad_mount["code"], "MountMismatch")
+                    self.assertEqual(live_state["home"], home1)
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_before)
+
+                    bad_key = await bridge.handle_action(
+                        {
+                            "action": "teleop.set_home",
+                            "home_key": "single_q_home",
+                            "home_pose": [0.2] * 7,
+                        }
+                    )
+                    self.assertFalse(bad_key["ok"])
+                    self.assertEqual(bad_key["code"], "MountMismatch")
+                    self.assertEqual(live_state["home"], home1)
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_before)
+
+                    unknown_mount = await bridge.handle_action(
+                        {
+                            "action": "teleop.set_home",
+                            "mount": "bogus",
+                            "home_pose": [0.2] * 7,
+                        }
+                    )
+                    self.assertFalse(unknown_mount["ok"])
+                    self.assertEqual(unknown_mount["code"], "BadRequest")
 
                     # home.set alias with persist=False updates live without touching disk.
-                    disk_before = overrides.read_text(encoding="utf-8")
                     home2 = [-0.8, 0.3, 0.1, -1.2, 0.0, 0.1, 0.0]
                     rep2 = await bridge.handle_action(
                         {"action": "home.set", "home_pose": home2, "persist": False}
@@ -1558,6 +1679,57 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertFalse(bad["ok"])
                     self.assertEqual(bad["code"], "BadRequest")
+
+                    # Editing inactive mount setting via config.set must NOT call set_home RPC.
+                    calls_before = len(live_state["calls"])
+                    up_pose = [0.2, -0.4, 0.0, -1.8, 0.0, 0.1, 0.0]
+                    inact_rep = await bridge.handle_action(
+                        {
+                            "action": "config.set",
+                            "config": {"teleop": {"single_q_home": up_pose}},
+                        }
+                    )
+                    self.assertTrue(inact_rep["ok"], inact_rep)
+                    self.assertEqual(len(live_state["calls"]), calls_before)
+                    self.assertEqual(live_state["home"], home2)
+                    self.assertEqual(bridge.snapshot()["teleop"]["single_q_home"], up_pose)
+                    await bridge.handle_action(
+                        {"action": "config.reset", "paths": ["teleop.single_q_home"]}
+                    )
+
+                    # External teleop mount mismatch rejects teleop.set_home, config.set, and config.reset
+                    # BEFORE touching overrides.json or snapshot home_pose.
+                    live_state["mount"] = "single_upright"
+                    live_state["home_key"] = "single_q_home"
+                    disk_mismatch = overrides.read_text(encoding="utf-8")
+                    mm_set_home = await bridge.handle_action(
+                        {"action": "teleop.set_home", "home_pose": [-0.7] * 7}
+                    )
+                    self.assertFalse(mm_set_home["ok"])
+                    self.assertEqual(mm_set_home["code"], "MountMismatch")
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_mismatch)
+                    self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], home2)
+
+                    mm_cfg_set = await bridge.handle_action(
+                        {
+                            "action": "config.set",
+                            "config": {"teleop": {"q_home": [-0.7] * 7}},
+                        }
+                    )
+                    self.assertFalse(mm_cfg_set["ok"])
+                    self.assertEqual(mm_cfg_set["code"], "MountMismatch")
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_mismatch)
+                    self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], home2)
+
+                    mm_cfg_rst = await bridge.handle_action(
+                        {"action": "config.reset", "paths": ["teleop.q_home"]}
+                    )
+                    self.assertFalse(mm_cfg_rst["ok"])
+                    self.assertEqual(mm_cfg_rst["code"], "MountMismatch")
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_mismatch)
+                    self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], home2)
+                    live_state["mount"] = "single_side"
+                    live_state["home_key"] = "q_home"
 
                     # config.set pushes gripper TCP offset live when idle.
                     tcp_ok = await bridge.handle_action(
@@ -1587,6 +1759,54 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(live_state["tcp"], [0.0, 0.0, 0.1627])
                     self.assertEqual(overrides.read_text(encoding="utf-8"), disk_tcp)
                     live_state["busy"] = False
+
+                    # Pending machine.mount restart + teleop.set_home warns and leaves upright default intact.
+                    pend_rep = await bridge.handle_action(
+                        {
+                            "action": "config.set",
+                            "config": {"machine": {"mount": "single_upright"}},
+                        }
+                    )
+                    self.assertTrue(pend_rep["ok"], pend_rep)
+                    self.assertIn("machine.mount", pend_rep["result"]["pending_restart"])
+                    self.assertEqual(
+                        bridge.snapshot()["teleop"]["pending_mount"], "single_upright"
+                    )
+                    side_after_pend = [-1.05, 0.15, 0.0, -1.45, 0.0, 0.05, 0.0]
+                    rep_pend_home = await bridge.handle_action(
+                        {"action": "teleop.set_home", "home_pose": side_after_pend}
+                    )
+                    self.assertTrue(rep_pend_home["ok"], rep_pend_home)
+                    self.assertEqual(
+                        rep_pend_home["result"]["setting"], "teleop.q_home"
+                    )
+                    self.assertEqual(
+                        rep_pend_home["result"]["pending_mount"], "single_upright"
+                    )
+                    self.assertEqual(
+                        rep_pend_home["result"]["pending_home_key"], "single_q_home"
+                    )
+                    self.assertTrue(rep_pend_home["result"]["warning"])
+                    warn_events = [
+                        e
+                        for e in bridge.snapshot()["events"]
+                        if e["code"] == "home_pose_pending_mount_warning"
+                    ]
+                    self.assertTrue(warn_events)
+                    saved_json = json.loads(overrides.read_text(encoding="utf-8"))
+                    self.assertIn("teleop.q_home", saved_json)
+                    self.assertNotIn("teleop.single_q_home", saved_json)
+                    restarted_cfg = Config.from_env(
+                        bridge._base_env, overrides_path=overrides
+                    )
+                    self.assertEqual(restarted_cfg.teleop_mount, "single_upright")
+                    self.assertEqual(
+                        restarted_cfg.effective_home_pose(),
+                        (
+                            restarted_cfg.default_home_pose("single_q_home"),
+                            "yaml" if restarted_cfg.teleop_yaml_loaded else "default",
+                        ),
+                    )
 
                     # reset=True on teleop.set_home reverts live teleop to default pose.
                     rep_rst = await bridge.handle_action(

@@ -2102,6 +2102,16 @@ class LiteArmTeleopSim:
             started = arm.start_homing(now) or started
         return started
 
+    def mount(self):
+        """返回当前构型名称（single_side / single_upright / dual_side / dual_upright）。"""
+        if self._dual:
+            return "dual_upright" if self._upright else "dual_side"
+        return (
+            "single_upright"
+            if (self._upright or not self._effective_side)
+            else "single_side"
+        )
+
     def home_key(self):
         """返回当前构型对应的配置键名（single_q_home 或 q_home）。"""
         return (

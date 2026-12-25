@@ -778,9 +778,10 @@ class ConfigFromEnvTest(unittest.TestCase):
                 ((0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0), "yaml"),
             )
 
-            # TELEOP_HOME_POSE routes to --q-home (side) / --single-q-home (upright).
-            pose = "[-1.57, 0.6, 0, -1.7, 0, 0, 0]"
-            side_env = Config.from_env({**base_env, "TELEOP_HOME_POSE": pose})
+            # TELEOP_Q_HOME routes only to side mounts; TELEOP_SINGLE_Q_HOME routes only to upright mounts.
+            side_pose = "[-1.57, 0.6, 0, -1.7, 0, 0, 0]"
+            up_pose = "[0.2, -0.4, 0, -1.8, 0, 0.1, 0]"
+            side_env = Config.from_env({**base_env, "TELEOP_Q_HOME": side_pose})
             argv = side_env.processes["teleop"].argv
             idx = argv.index("--q-home")
             self.assertEqual(
@@ -790,24 +791,53 @@ class ConfigFromEnvTest(unittest.TestCase):
             self.assertNotIn("--single-q-home", argv)
             self.assertEqual(side_env.effective_home_pose()[1], "env")
 
+            # Switching mount to single_upright must NOT inherit side override.
+            switched_up = Config.from_env(
+                base_env,
+                overrides={"machine.mount": "single_upright", "teleop.q_home": side_pose},
+            )
+            self.assertEqual(switched_up.home_key(), "single_q_home")
+            self.assertEqual(
+                switched_up.effective_home_pose(),
+                ((0.1, -0.3, 0.0, -1.9, 0.0, 0.0, 0.0), "yaml"),
+            )
+            self.assertNotIn("--q-home", switched_up.processes["teleop"].argv)
+            self.assertNotIn("--single-q-home", switched_up.processes["teleop"].argv)
+
+            # Switching mount to single_side must NOT inherit upright override.
+            switched_side = Config.from_env(
+                base_env,
+                overrides={"machine.mount": "single_side", "teleop.single_q_home": up_pose},
+            )
+            self.assertEqual(switched_side.home_key(), "q_home")
+            self.assertEqual(switched_side.effective_home_pose()[1], "yaml")
+            self.assertNotIn("--q-home", switched_side.processes["teleop"].argv)
+            self.assertNotIn("--single-q-home", switched_side.processes["teleop"].argv)
+
             upright_ov = Config.from_env(
                 base_env,
-                overrides={"machine.mount": "single_upright", "teleop.home_pose": pose},
+                overrides={"machine.mount": "single_upright", "teleop.single_q_home": up_pose},
             )
             argv = upright_ov.processes["teleop"].argv
             idx = argv.index("--single-q-home")
             self.assertEqual(
                 list(argv[idx + 1:idx + 8]),
-                ["-1.57", "0.6", "0", "-1.7", "0", "0", "0"],
+                ["0.2", "-0.4", "0", "-1.8", "0", "0.1", "0"],
             )
             self.assertNotIn("--q-home", argv)
             self.assertEqual(upright_ov.effective_home_pose()[1], "override")
 
-            # Invalid TELEOP_HOME_POSE / TELEOP_GRIPPER_TCP_OFFSET fall back safely.
+            # Invalid TELEOP_Q_HOME / TELEOP_SINGLE_Q_HOME / TELEOP_GRIPPER_TCP_OFFSET fall back safely.
             bad_cfg = Config.from_env(
-                {**base_env, "TELEOP_HOME_POSE": "1,2,3", "TELEOP_GRIPPER_TCP_OFFSET": "nan,0,0"}
+                {
+                    **base_env,
+                    "TELEOP_Q_HOME": "1,2,3",
+                    "TELEOP_SINGLE_Q_HOME": "bad",
+                    "TELEOP_GRIPPER_TCP_OFFSET": "nan,0,0",
+                }
             )
-            self.assertEqual(bad_cfg.teleop_home_pose, "")
+            self.assertEqual(bad_cfg.teleop_q_home, "")
+            self.assertEqual(bad_cfg.teleop_single_q_home, "")
             self.assertEqual(bad_cfg.gripper_tcp_offset, "")
             self.assertNotIn("--q-home", bad_cfg.processes["teleop"].argv)
 

@@ -68,6 +68,7 @@ __all__ = [
     "build_recorder_spec",
     "reconfigure_effector",
     "rebuild_teleop_spec",
+    "home_key_for_mount",
 ]
 
 # ── 环境变量的旧名字（metavr → teleop 改名留下的） ──────────────────────────
@@ -287,8 +288,10 @@ class Config:
     teleop_side: bool = True          # 默认单臂水平侧装（origin/main 起的构型）
     #: 整机构型：single_side / single_upright / dual_side / dual_upright
     teleop_mount: str = "single_side"
-    #: 七关节 home 位姿覆盖（JSON 数组字符串）；空 = 用 teleop.yaml 默认
-    teleop_home_pose: str = ""
+    #: 侧装七关节 home 位姿覆盖（single_side / dual_side，JSON 数组字符串）；空 = 用 teleop.yaml q_home
+    teleop_q_home: str = ""
+    #: 正装七关节 home 位姿覆盖（single_upright / dual_upright，JSON 数组字符串）；空 = 用 teleop.yaml single_q_home
+    teleop_single_q_home: str = ""
     teleop_viewer: str = "gui"
     teleop_hand: bool = False
     teleop_gripper: bool = False
@@ -395,34 +398,46 @@ class Config:
 
     def home_key(self) -> str:
         """当前构型对应的 teleop.yaml home 键名。"""
-        return (
-            "single_q_home"
-            if self.teleop_mount in ("single_upright", "dual_upright")
-            else "q_home"
-        )
+        return home_key_for_mount(self.teleop_mount)
 
-    def default_home_pose(self) -> tuple[float, ...]:
-        """不设覆盖时当前构型生效的 home 位姿（优先 teleop.yaml，否则出厂常量）。"""
+    def home_setting_path(self, key: str | None = None) -> str:
+        """返回 home 键（默认当前构型）对应的 settings 路径。"""
+        target = self.home_key() if key is None else key
+        return "teleop.single_q_home" if target == "single_q_home" else "teleop.q_home"
+
+    def default_home_pose(self, key: str | None = None) -> tuple[float, ...]:
+        """不设覆盖时指定构型（默认当前构型）生效的 home 位姿（优先 teleop.yaml，否则出厂常量）。"""
+        target = self.home_key() if key is None else key
         return (
             self.teleop_yaml_single_q_home
-            if self.home_key() == "single_q_home"
+            if target == "single_q_home"
             else self.teleop_yaml_q_home
         )
+
+    def home_pose_for_key(
+        self,
+        key: str,
+        effective_overrides: Mapping[str, Any] | None = None,
+    ) -> tuple[tuple[float, ...], str]:
+        """返回指定 home 键的 `(7 关节弧度 tuple, source)`，source 为 override/env/yaml/default。"""
+        overrides = self.overrides if effective_overrides is None else effective_overrides
+        setting_path = self.home_setting_path(key)
+        raw = self.teleop_single_q_home if key == "single_q_home" else self.teleop_q_home
+        if raw:
+            try:
+                parsed = settings.parse_home_pose(raw, path=setting_path)
+            except settings.SettingsError:
+                parsed = []
+            if len(parsed) == 7:
+                src = "override" if setting_path in overrides else "env"
+                return tuple(parsed), src
+        return self.default_home_pose(key), ("yaml" if self.teleop_yaml_loaded else "default")
 
     def effective_home_pose(
         self, effective_overrides: Mapping[str, Any] | None = None
     ) -> tuple[tuple[float, ...], str]:
-        """返回 `(7 关节弧度 tuple, source)`，source 为 override/env/yaml/default。"""
-        overrides = self.overrides if effective_overrides is None else effective_overrides
-        if self.teleop_home_pose:
-            try:
-                parsed = settings.parse_home_pose(self.teleop_home_pose)
-            except settings.SettingsError:
-                parsed = []
-            if len(parsed) == 7:
-                src = "override" if "teleop.home_pose" in overrides else "env"
-                return tuple(parsed), src
-        return self.default_home_pose(), ("yaml" if self.teleop_yaml_loaded else "default")
+        """返回当前构型生效的 `(7 关节弧度 tuple, source)`，source 为 override/env/yaml/default。"""
+        return self.home_pose_for_key(self.home_key(), effective_overrides)
 
     def effective_gripper_tcp_offset(self) -> tuple[float, float, float] | None:
         """返回夹爪 TCP 偏置（覆盖优先，其次 teleop.yaml 的 effector.gripper_tcp_offset）。"""
@@ -537,14 +552,24 @@ class Config:
             else "single_upright" if single_upright
             else "single_side"
         )
-        teleop_home_pose = _str(e, "TELEOP_HOME_POSE", "")
-        if teleop_home_pose:
+        teleop_q_home = _str(e, "TELEOP_Q_HOME", "")
+        if teleop_q_home:
             try:
-                parsed_home = settings.parse_home_pose(teleop_home_pose)
-                teleop_home_pose = "" if not parsed_home else json.dumps(parsed_home)
+                parsed_q = settings.parse_home_pose(teleop_q_home, path="teleop.q_home")
+                teleop_q_home = "" if not parsed_q else json.dumps(parsed_q)
             except settings.SettingsError as exc:
-                log.warning("TELEOP_HOME_POSE 不合规，回退到 teleop.yaml：%s", exc)
-                teleop_home_pose = ""
+                log.warning("TELEOP_Q_HOME 不合规，回退到 teleop.yaml：%s", exc)
+                teleop_q_home = ""
+        teleop_single_q_home = _str(e, "TELEOP_SINGLE_Q_HOME", "")
+        if teleop_single_q_home:
+            try:
+                parsed_sq = settings.parse_home_pose(
+                    teleop_single_q_home, path="teleop.single_q_home"
+                )
+                teleop_single_q_home = "" if not parsed_sq else json.dumps(parsed_sq)
+            except settings.SettingsError as exc:
+                log.warning("TELEOP_SINGLE_Q_HOME 不合规，回退到 teleop.yaml：%s", exc)
+                teleop_single_q_home = ""
         gripper_tcp_offset = _str(e, "TELEOP_GRIPPER_TCP_OFFSET", "")
         if gripper_tcp_offset:
             try:
@@ -583,7 +608,8 @@ class Config:
             teleop_real=bool(_arm_host(e, follow_endpoint)),
             teleop_side=(_bool(e, "TELEOP_SIDE", True) if dual else not single_upright),
             teleop_mount=teleop_mount,
-            teleop_home_pose=teleop_home_pose,
+            teleop_q_home=teleop_q_home,
+            teleop_single_q_home=teleop_single_q_home,
             teleop_viewer=_viewer(e),
             teleop_hand=teleop_hand,
             teleop_gripper=teleop_gripper,
@@ -829,19 +855,21 @@ def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[s
     else:
         argv.append("--side")
 
-    if cfg.teleop_home_pose:
+    upright = (
+        dual and (
+            _bool(env, "TELEOP_UPRIGHT", False)
+            or _bool(env, "TELEOP_DUAL_UPRIGHT", False)
+        )
+    ) or (not dual and single_upright)
+    home_setting = "teleop.single_q_home" if upright else "teleop.q_home"
+    raw_home = cfg.teleop_single_q_home if upright else cfg.teleop_q_home
+    if raw_home:
         try:
-            home_pose = settings.parse_home_pose(cfg.teleop_home_pose)
+            home_pose = settings.parse_home_pose(raw_home, path=home_setting)
         except settings.SettingsError as exc:
-            log.warning("teleop.home_pose 不合规，忽略：%s", exc)
+            log.warning("%s 不合规，忽略：%s", home_setting, exc)
             home_pose = []
         if home_pose:
-            upright = (
-                dual and (
-                    _bool(env, "TELEOP_UPRIGHT", False)
-                    or _bool(env, "TELEOP_DUAL_UPRIGHT", False)
-                )
-            ) or (not dual and single_upright)
             argv += ["--single-q-home" if upright else "--q-home"] + [
                 f"{v:g}" for v in home_pose
             ]
@@ -1022,6 +1050,11 @@ def reconfigure_effector(
     return replace(updated, processes=specs)
 
 
+def home_key_for_mount(mount: str) -> str:
+    """构型名 → 对应的 teleop.yaml home 键名。"""
+    return "single_q_home" if mount in ("single_upright", "dual_upright") else "q_home"
+
+
 def rebuild_teleop_spec(
     cfg: Config,
     *,
@@ -1048,10 +1081,14 @@ def rebuild_teleop_spec(
                 e["TELEOP_GRIPPER_REMOTE"] = cfg.effector_remote
             elif cfg.effector_kind == "hand":
                 e["TELEOP_HAND_REMOTE"] = cfg.effector_remote
-    if cfg.teleop_home_pose:
-        e["TELEOP_HOME_POSE"] = cfg.teleop_home_pose
+    if cfg.teleop_q_home:
+        e["TELEOP_Q_HOME"] = cfg.teleop_q_home
     else:
-        e.pop("TELEOP_HOME_POSE", None)
+        e.pop("TELEOP_Q_HOME", None)
+    if cfg.teleop_single_q_home:
+        e["TELEOP_SINGLE_Q_HOME"] = cfg.teleop_single_q_home
+    else:
+        e.pop("TELEOP_SINGLE_Q_HOME", None)
     if cfg.gripper_tcp_offset:
         e["TELEOP_GRIPPER_TCP_OFFSET"] = cfg.gripper_tcp_offset
     else:

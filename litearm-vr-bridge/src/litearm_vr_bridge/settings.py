@@ -17,7 +17,7 @@
 
 | 档位 | 含义 | 今天有哪些 |
 | --- | --- | --- |
-| `live` | 当场生效 | `bridge.log_level`、`effector.gripper_tcp_offset`、`teleop.home_pose` |
+| `live` | 当场生效 | `bridge.log_level`、`effector.gripper_tcp_offset`、`teleop.q_home`、`teleop.single_q_home` |
 | `restart` | 写进覆盖层，**重启桥**后生效；保存回执里会标明 `pending_restart` | 其余可写项 |
 | `locked` | 不从页面上改（改了会把上位机自己踢下线，或属于部署事实） | `bridge.host/port/...` |
 
@@ -156,10 +156,16 @@ SETTINGS: tuple[Setting, ...] = (
             "留空 = 回退 TELEOP_TCP_OFFSET / teleop.yaml；松开 grip 时保存立即生效",
     ),
     Setting(
-        "teleop.home_pose", "text", "teleop_home_pose", ("TELEOP_HOME_POSE",),
+        "teleop.q_home", "text", "teleop_q_home", ("TELEOP_Q_HOME",),
         APPLY_LIVE,
-        doc="七关节 A 键回零 home 位姿（弧度，JSON 数组或逗号/空格分隔，对应当前构型 "
-            "q_home / single_q_home）；留空 = 用 teleop.yaml 默认；保存立即生效，无需重启桥",
+        doc="侧装七关节 A 键回零 home 位姿（single_side / dual_side，弧度，JSON 数组或逗号/空格分隔）；"
+            "留空 = 用 teleop.yaml 的 q_home；保存立即生效，无需重启桥",
+    ),
+    Setting(
+        "teleop.single_q_home", "text", "teleop_single_q_home", ("TELEOP_SINGLE_Q_HOME",),
+        APPLY_LIVE,
+        doc="正装七关节 A 键回零 home 位姿（single_upright / dual_upright，弧度，JSON 数组或逗号/空格分隔）；"
+            "留空 = 用 teleop.yaml 的 single_q_home；保存立即生效，无需重启桥",
     ),
     # ── 跟随服务怎么跑 ──────────────────────────────────────────────────────
     Setting(
@@ -408,10 +414,10 @@ def _parse_float_vector(
     return numbers
 
 
-def parse_home_pose(value: Any) -> list[float]:
+def parse_home_pose(value: Any, *, path: str = "teleop.q_home") -> list[float]:
     """把七关节 home pose 解析成弧度列表；空串 = 未设置。"""
     return _parse_float_vector(
-        value, path="teleop.home_pose", length=7, label="关节角，弧度"
+        value, path=path, length=7, label="关节角，弧度"
     )
 
 
@@ -454,8 +460,8 @@ def coerce(spec: Setting, value: Any) -> Any:
             f"{spec.path} 只认 {' / '.join(spec.values)}，拿到 {value!r}"
         )
 
-    if spec.path == "teleop.home_pose":
-        numbers = parse_home_pose(value)
+    if spec.path in ("teleop.q_home", "teleop.single_q_home"):
+        numbers = parse_home_pose(value, path=spec.path)
         return "" if not numbers else json.dumps(numbers)
 
     if spec.path == "effector.gripper_tcp_offset":

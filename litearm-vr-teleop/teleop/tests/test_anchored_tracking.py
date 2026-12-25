@@ -913,6 +913,7 @@ class AnchoredTrackingTests(unittest.TestCase):
         # Single side -> q_home; changing home mid-homing must not alter in-flight target.
         side_sim = LiteArmTeleopSim(viewer="rviz", dual=False, side=True, upright=False)
         self.sims.append(side_sim)
+        self.assertEqual(side_sim.mount(), "single_side")
         self.assertEqual(side_sim.home_key(), "q_home")
         arm = side_sim.arms()["left"]
         first_home = np.array([-1.0, 0.2, 0.0, -1.3, 0.0, 0.0, 0.0])
@@ -947,6 +948,7 @@ class AnchoredTrackingTests(unittest.TestCase):
         # Single upright -> single_q_home.
         up_sim = LiteArmTeleopSim(viewer="rviz", dual=False, side=False, upright=True)
         self.sims.append(up_sim)
+        self.assertEqual(up_sim.mount(), "single_upright")
         self.assertEqual(up_sim.home_key(), "single_q_home")
         up_home = [0.2, -0.4, 0.0, -1.8, 0.0, 0.1, 0.0]
         self.assertEqual(up_sim.set_home(up_home), up_home)
@@ -955,6 +957,7 @@ class AnchoredTrackingTests(unittest.TestCase):
         # Dual side mirrors right arm using mirror_signs.
         dual_sim = LiteArmTeleopSim(viewer="rviz", dual=True, side=True, upright=False)
         self.sims.append(dual_sim)
+        self.assertEqual(dual_sim.mount(), "dual_side")
         self.assertEqual(dual_sim.home_key(), "q_home")
         dual_home = np.array([-1.2, 0.3, 0.2, -1.5, 0.1, 0.2, -0.1])
         dual_sim.set_home(dual_home)
