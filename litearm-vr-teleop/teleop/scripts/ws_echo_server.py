@@ -50,8 +50,9 @@ from litearm_teleop.effector_node import (EffectorConfigError,
 from litearm_teleop.joint_stream import (AsyncJointPublisher, STREAM_IK,
                                          STREAM_SIM_COMMAND, STREAM_SIM_CURRENT,
                                          joints_topic)
-from litearm_teleop.teleop_sim import (DEFAULT_TCP_OFFSET, LiteArmTeleopSim,
-                                       sim_config_from_config, tuning_from_config)
+from litearm_teleop.teleop_sim import (DEFAULT_TCP_OFFSET, HomeOutOfRangeError,
+                                       LiteArmTeleopSim, sim_config_from_config,
+                                       tuning_from_config)
 from litearm_teleop.vr_source import (DEFAULT_ARM_ID, DEFAULT_SOURCE,
                                       DEFAULT_ZENOH_CONNECT, DEFAULT_ZENOH_LISTEN,
                                       DEFAULT_ZENOH_MODE, ZenohFrameSource,
@@ -213,6 +214,10 @@ class TeleopBridge:
                 state["home_pose"] = self._sim.active_home()
             if hasattr(self._sim, "tcp_offset"):
                 state["tcp_offset"] = self._sim.tcp_offset()
+            if hasattr(self._sim, "joint_limits"):
+                limits = self._sim.joint_limits()
+                if limits is not None:
+                    state["q_min"], state["q_max"] = limits
             return state
         if action == "set_home":
             raw = request.get("home_pose")
@@ -268,6 +273,8 @@ class TeleopBridge:
                     }
             try:
                 updated = self._sim.set_home(raw)
+            except HomeOutOfRangeError as exc:
+                return {"ok": False, "code": "OutOfRange", "error": str(exc)}
             except (TypeError, ValueError) as exc:
                 return {"ok": False, "code": "BadRequest", "error": str(exc)}
             reply = {
@@ -404,10 +411,14 @@ class TeleopBridge:
                         except ValueError as error:
                             self.hold(side, f"A 回零前实机同步失败: {error}")
                             continue
-                if hasattr(self._sim, "start_homing"):
-                    self._sim.start_homing(side, now)
-                elif hasattr(arm, "start_homing"):
-                    arm.start_homing(now)
+                try:
+                    if hasattr(self._sim, "start_homing"):
+                        self._sim.start_homing(side, now)
+                    elif hasattr(arm, "start_homing"):
+                        arm.start_homing(now)
+                except HomeOutOfRangeError as error:
+                    self.hold(side, f"A 回零被拒绝（home 超限）: {error}")
+                    continue
                 # 本桥发起的回零在按下这一刻已确认过新鲜反馈；回零期间的单拍
                 # 反馈超时不应把它打断（否则要按两下），仅在一直拿不到反馈时由
                 # 主循环的超时保护兜底。

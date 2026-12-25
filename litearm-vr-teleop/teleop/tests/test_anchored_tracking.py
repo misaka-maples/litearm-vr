@@ -10,7 +10,12 @@ import numpy as np
 import pybullet as p
 from scipy.spatial.transform import Rotation as R
 
-from litearm_teleop.teleop_sim import LiteArmTeleopSim, Tuning
+from litearm_teleop.teleop_sim import (
+    HomeOutOfRangeError,
+    LiteArmTeleopSim,
+    SimConfig,
+    Tuning,
+)
 
 
 IDENTITY_QUAT = [0., 0., 0., 1.]
@@ -965,6 +970,87 @@ class AnchoredTrackingTests(unittest.TestCase):
         np.testing.assert_allclose(
             dual_sim.arms()["right"]._home, dual_home * dual_sim._cfg.mirror_signs
         )
+
+    def test_home_pose_joint_limit_validation(self):
+        # Single arm: exact boundaries accepted; out-of-range rejected without mutation.
+        side_sim = LiteArmTeleopSim(viewer="rviz", dual=False, side=True, upright=False)
+        self.sims.append(side_sim)
+        arm = side_sim.arms()["left"]
+        lo, hi = side_sim.joint_limits()
+        np.testing.assert_allclose(lo, arm._lower)
+        np.testing.assert_allclose(hi, arm._upper)
+        side_sim.set_home(lo)
+        np.testing.assert_allclose(arm._home, lo)
+        side_sim.set_home(hi)
+        np.testing.assert_allclose(arm._home, hi)
+
+        valid_home = np.array([-1.2, 0.4, 0.0, -1.5, 0.0, 0.0, 0.0])
+        side_sim.set_home(valid_home)
+        bad_home = valid_home.copy()
+        bad_home[3] = hi[3] + 0.05
+        with self.assertRaises(HomeOutOfRangeError) as ctx:
+            side_sim.set_home(bad_home)
+        msg = str(ctx.exception)
+        self.assertIn("left", msg)
+        self.assertIn("J4", msg)
+        np.testing.assert_allclose(side_sim._cfg.q_home, valid_home)
+        np.testing.assert_allclose(arm._home, valid_home)
+
+        # Startup validation rejects out-of-range initial home.
+        with self.assertRaises(HomeOutOfRangeError):
+            bad_sim = LiteArmTeleopSim(
+                viewer="rviz",
+                dual=False,
+                side=True,
+                upright=False,
+                sim_config=SimConfig(q_home=np.array([6.0, 0.0, 0.0, -1.5, 0.0, 0.0, 0.0])),
+            )
+            self.sims.append(bad_sim)
+
+        # Hardware limits tightened after set_home(): start_homing() refuses without moving.
+        tight_lo = arm._model_lower.copy()
+        tight_hi = arm._model_upper.copy()
+        tight_lo[0] = -0.5
+        arm.set_hardware_limits(tight_lo, tight_hi)
+        q_before = arm._get_q().copy()
+        with self.assertRaises(HomeOutOfRangeError) as h_ctx:
+            side_sim.start_homing("left", now=1.0)
+        self.assertIn("J1", str(h_ctx.exception))
+        self.assertFalse(arm.is_homing())
+        np.testing.assert_allclose(arm._get_q(), q_before)
+
+        # Dual arm: asymmetric right-arm limit rejects mirrored violation atomically.
+        dual_sim = LiteArmTeleopSim(viewer="rviz", dual=True, side=True, upright=False)
+        self.sims.append(dual_sim)
+        left = dual_sim.arms()["left"]
+        right = dual_sim.arms()["right"]
+        r_lo = right._model_lower.copy()
+        r_hi = right._model_upper.copy()
+        # Right J1 upper limit 0.8 => mirrored left J1 lower limit becomes -0.8.
+        r_hi[0] = 0.8
+        right.set_hardware_limits(r_lo, r_hi)
+        eff_lo, eff_hi = dual_sim.joint_limits()
+        self.assertAlmostEqual(eff_lo[0], -0.8)
+        self.assertAlmostEqual(eff_hi[0], float(left._upper[0]))
+
+        prev_left = left._home.copy()
+        prev_right = right._home.copy()
+        prev_cfg = dual_sim._cfg.q_home.copy()
+        mirrored_bad = np.array([-1.0, 0.5, 0.0, -1.6, 0.0, 0.0, 0.0])
+        with self.assertRaises(HomeOutOfRangeError) as d_ctx:
+            dual_sim.set_home(mirrored_bad)
+        self.assertIn("right", str(d_ctx.exception))
+        self.assertIn("J1", str(d_ctx.exception))
+        np.testing.assert_allclose(dual_sim._cfg.q_home, prev_cfg)
+        np.testing.assert_allclose(left._home, prev_left)
+        np.testing.assert_allclose(right._home, prev_right)
+
+        # All-arm start_homing validates every arm before starting any arm.
+        left._set_q(np.array([-0.5, 0.4, 0.0, -1.6, 0.0, 0.0, 0.0]))
+        with self.assertRaises(HomeOutOfRangeError):
+            dual_sim.start_homing(now=2.0)
+        self.assertFalse(left.is_homing())
+        self.assertFalse(right.is_homing())
 
 
 if __name__ == "__main__":

@@ -546,6 +546,46 @@ def _vector7(value, name):
     return vector
 
 
+class HomeOutOfRangeError(ValueError):
+    """Home 位姿超出当前生效的关节限位（URDF 与硬件限位交集）。"""
+
+    def __init__(self, message, arm=None, violations=None):
+        super().__init__(message)
+        self.arm = arm
+        self.violations = list(violations or ())
+
+
+def _fmt_limit_val(value, bound):
+    if abs(value - bound) < 1e-6:
+        return repr(float(value))
+    return f"{float(value):.6f}".rstrip("0").rstrip(".") or "0"
+
+
+def _check_home_limits(vec, lower, upper, arm_name):
+    violations = []
+    parts = []
+    for idx in range(7):
+        val = float(vec[idx])
+        lo = float(lower[idx])
+        hi = float(upper[idx])
+        if val < lo or val > hi:
+            bound = lo if val < lo else hi
+            violations.append(
+                {"joint": idx + 1, "value": val, "lower": lo, "upper": hi}
+            )
+            parts.append(
+                f"{arm_name} J{idx + 1}={_fmt_limit_val(val, bound)} rad "
+                f"不在允许范围 [{_fmt_limit_val(lo, val)}, {_fmt_limit_val(hi, val)}]"
+            )
+    if violations:
+        raise HomeOutOfRangeError(
+            "home 位姿超出关节限位：" + "；".join(parts),
+            arm=arm_name,
+            violations=violations,
+        )
+    return vec
+
+
 def _matrix3(value, name):
     matrix = np.asarray(value, float)
     if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
@@ -834,6 +874,7 @@ class Arm:
                   for i in self._joint_ids]
         self._model_lower, self._model_upper = np.asarray(limits, float).T
         self._lower, self._upper = self._model_lower, self._model_upper
+        self._home = self.validate_home(self._home).copy()
         self._j4_escape_enabled = True
         self._reset_j4_state()
         # 末端 link：ee_joint（fixed）的子 link <prefix><ee_link_name>
@@ -974,9 +1015,14 @@ class Arm:
         self._reset_j4_state()
         self.update_marker()
 
+    def validate_home(self, q_home):
+        """校验 home 位姿是否为 7 维有限弧度且处于本臂当前生效关节限位内。"""
+        vec = _vector7(q_home, "q_home")
+        return _check_home_limits(vec, self._lower, self._upper, self.name)
+
     def set_home(self, q_home):
         """更新本臂下次 A 键回零目标（不影响正在进行的回零或跟随）。"""
-        vec = _vector7(q_home, "q_home")
+        vec = self.validate_home(q_home)
         self._home = vec.copy()
         return self._home.copy()
 
@@ -1156,9 +1202,11 @@ class Arm:
     def start_homing(self, now=None, max_joint_vel=None):
         """平滑回零（S-curve Cosine Profile）。"""
         now = time.monotonic() if now is None else now
+        home_checked = self.validate_home(self._home)
         self._reset_j4_state()
         q_cur = np.clip(self._get_q(), self._lower, self._upper)
-        home = np.clip(self._home, self._lower, self._upper)
+        # validate_home 已拦截超限目标；这里保留 np.clip 仅作底层安全兜底。
+        home = np.clip(home_checked, self._lower, self._upper)
         delta = home - q_cur
         max_diff = float(np.max(np.abs(delta)))
         if max_diff < 1e-3:
@@ -2074,7 +2122,10 @@ class LiteArmTeleopSim:
             for k, v in keys.items():
                 if k in (ord('a'), ord('A')) and (v & p.KEY_WAS_TRIGGERED):
                     for side in self._arms:
-                        self.start_homing(side)
+                        try:
+                            self.start_homing(side)
+                        except HomeOutOfRangeError as exc:
+                            self._arms[side].hold(f"A 回零被拒绝（home 超限）: {exc}")
         except Exception:
             pass
 
@@ -2097,6 +2148,8 @@ class LiteArmTeleopSim:
             if side in self._arms:
                 return self._arms[side].start_homing(now)
             return False
+        for arm in self._arms.values():
+            arm.validate_home(arm._home)
         started = False
         for arm in self._arms.values():
             started = arm.start_homing(now) or started
@@ -2120,6 +2173,22 @@ class LiteArmTeleopSim:
             else "q_home"
         )
 
+    def joint_limits(self):
+        """返回允许的 home 位姿范围 (q_min[7], q_max[7])（弧度；双臂已与右臂镜像限位求交）。"""
+        if not self._arms:
+            return None
+        if self._dual and "left" in self._arms and "right" in self._arms:
+            left = self._arms["left"]
+            right = self._arms["right"]
+            signs = np.asarray(self._cfg.mirror_signs, float)
+            r_lo = np.minimum(right._lower / signs, right._upper / signs)
+            r_hi = np.maximum(right._lower / signs, right._upper / signs)
+            lo = np.maximum(left._lower, r_lo)
+            hi = np.minimum(left._upper, r_hi)
+            return [float(v) for v in lo], [float(v) for v in hi]
+        arm = next(iter(self._arms.values()))
+        return [float(v) for v in arm._lower], [float(v) for v in arm._upper]
+
     def active_home(self):
         """返回当前主臂（双臂取左臂）的 7 关节 home 位姿（弧度）。"""
         key = self.home_key()
@@ -2129,6 +2198,14 @@ class LiteArmTeleopSim:
     def set_home(self, q_home):
         """热更新 home 位姿（弧度），仅影响下次 A 键回零；双臂右臂按 mirror_signs 镜像。"""
         vec = _vector7(q_home, "q_home")
+        if self._dual:
+            if "left" in self._arms:
+                self._arms["left"].validate_home(vec)
+            if "right" in self._arms:
+                self._arms["right"].validate_home(vec * self._cfg.mirror_signs)
+        else:
+            for arm in self._arms.values():
+                arm.validate_home(vec)
         if self.home_key() == "single_q_home":
             self._cfg.single_q_home = vec.copy()
         else:

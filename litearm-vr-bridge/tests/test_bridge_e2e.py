@@ -1554,6 +1554,8 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     "mount": "single_side",
                     "home_key": "q_home",
                     "home": list(warn_home),
+                    "q_min": [-2.8, -1.7, -2.8, -3.0, -2.8, -1.5, -1.5],
+                    "q_max": [2.8, 1.7, 2.8, 0.03, 2.8, 1.5, 1.5],
                     "tcp": [0.0, 0.0, 0.0],
                     "busy": False,
                     "calls": [],
@@ -1564,6 +1566,7 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     live_state["calls"].append(req)
                     act = req.get("action")
                     if act == "set_home":
+                        pose = req["home_pose"]
                         if (
                             req.get("mount") is not None
                             and req["mount"] != live_state["mount"]
@@ -1582,8 +1585,19 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                                 "code": "MountMismatch",
                                 "error": f"home_key {req['home_key']} != {live_state['home_key']}",
                             }
+                        elif any(
+                            val < lo or val > hi
+                            for val, lo, hi in zip(
+                                pose, live_state["q_min"], live_state["q_max"]
+                            )
+                        ):
+                            resp = {
+                                "ok": False,
+                                "code": "OutOfRange",
+                                "error": "home 位姿超出关节限位",
+                            }
                         else:
-                            live_state["home"] = list(req["home_pose"])
+                            live_state["home"] = list(pose)
                             resp = {
                                 "ok": True,
                                 "mount": live_state["mount"],
@@ -1730,6 +1744,29 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], home2)
                     live_state["mount"] = "single_side"
                     live_state["home_key"] = "q_home"
+
+                    # Out-of-range rejected by live teleop RPC before persisting or mutating snapshot.
+                    disk_oor = overrides.read_text(encoding="utf-8")
+                    oor_set_home = await bridge.handle_action(
+                        {"action": "teleop.set_home", "home_pose": [6.0, 0.3, 0.0, -1.2, 0.0, 0.0, 0.0]}
+                    )
+                    self.assertFalse(oor_set_home["ok"])
+                    self.assertEqual(oor_set_home["code"], "OutOfRange")
+                    self.assertEqual(live_state["home"], home2)
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_oor)
+                    self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], home2)
+
+                    oor_cfg_set = await bridge.handle_action(
+                        {
+                            "action": "config.set",
+                            "config": {"teleop": {"q_home": [0.0, 0.3, 0.0, 0.5, 0.0, 0.0, 0.0]}},
+                        }
+                    )
+                    self.assertFalse(oor_cfg_set["ok"])
+                    self.assertEqual(oor_cfg_set["code"], "OutOfRange")
+                    self.assertEqual(live_state["home"], home2)
+                    self.assertEqual(overrides.read_text(encoding="utf-8"), disk_oor)
+                    self.assertEqual(bridge.snapshot()["teleop"]["home_pose"], home2)
 
                     # config.set pushes gripper TCP offset live when idle.
                     tcp_ok = await bridge.handle_action(
